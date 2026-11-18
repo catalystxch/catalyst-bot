@@ -83,7 +83,8 @@ def test_crossing_guard_holds_at_edges():
 
 def test_progress_counts_only_active_usable_time():
     s = close_gap.start(ASSET, 3600, now=1000.0)
-    s = close_gap.tick(s, now=1900.0, bot_running=True, market_usable=True)
+    for t in range(1100, 1901, 100):  # +900 in capped steps
+        s = close_gap.tick(s, now=float(t), bot_running=True, market_usable=True)
     s = close_gap.tick(s, now=2800.0, bot_running=True, market_usable=False)
     s = close_gap.tick(s, now=3700.0, bot_running=False, market_usable=True)
     assert close_gap.progress(s) == D("0.25")
@@ -113,12 +114,9 @@ def test_stop_clears_counters():
 
 def test_restart_after_downtime_keeps_progress(monkeypatch):
     _store(monkeypatch)
-    s = close_gap.tick(
-        close_gap.start(ASSET, 3600, now=0.0),
-        now=600.0,
-        bot_running=True,
-        market_usable=True,
-    )
+    s = close_gap.start(ASSET, 3600, now=0.0)
+    for t in range(100, 601, 100):  # +600 in capped steps
+        s = close_gap.tick(s, now=float(t), bot_running=True, market_usable=True)
     close_gap.save_state(s)
     loaded = close_gap.load_state(ASSET)
     # First tick after a 10-hour gap must not count the gap.
@@ -168,3 +166,56 @@ def test_rails_and_priced_round_trip(monkeypatch):
     assert loaded.last_priced["buy"] == "0.0001"
     assert loaded.last_requote_at["buy"] == 5.0
     assert loaded.state == "running" and loaded.last_tick_at is None
+
+
+def test_rail_with_crossing_guard_respects_hard_limits():
+    # Inverted limits drive the railed targets across (buy 0.00009 > sell
+    # 0.00008), so the guard falls back to the edges; the fallback buy edge
+    # (0.0001) breaches hard_max and must be re-clamped, with matching flags.
+    buy, sell, rails = close_gap.inner_targets(
+        bid_edge=D("0.0001"),
+        ask_edge=D("0.0002"),
+        trusted_bid=D("0.00006"),
+        trusted_ask=D("0.00008"),
+        p=D("1"),
+        min_spread_bps=D("-5000"),
+        hard_min=D("0.00008"),
+        hard_max=D("0.00009"),
+    )
+    assert buy <= D("0.00009") and sell >= D("0.00008")
+    assert (buy, sell) == (D("0.00009"), D("0.0002"))
+    assert rails == {"buy": True, "sell": False}
+    # Unrailed fallback: crossing guard alone reports no rails.
+    _, _, rails = close_gap.inner_targets(
+        bid_edge=D("0.0001"),
+        ask_edge=D("0.000101"),
+        trusted_bid=D("0.0001"),
+        trusted_ask=D("0.000101"),
+        p=D("1"),
+        min_spread_bps=D("-5000"),
+        hard_min=D("0"),
+        hard_max=D("0"),
+    )
+    assert rails == {"buy": False, "sell": False}
+
+
+def test_tick_caps_credited_gap():
+    s = close_gap.start(ASSET, 100000, now=0.0)
+    s = close_gap.tick(s, now=0.0, bot_running=True, market_usable=True)
+    before = s.active_seconds
+    s = close_gap.tick(s, now=10000.0, bot_running=True, market_usable=True)
+    assert s.active_seconds - before == close_gap.MAX_TICK_GAP_SECONDS == 120
+
+
+def test_tight_outside_spread_never_moves_away_from_market():
+    buy, sell, _ = close_gap.inner_targets(
+        bid_edge=D("0.0001"),
+        ask_edge=D("0.00010050"),
+        trusted_bid=D("0.0001"),
+        trusted_ask=D("0.00010050"),
+        p=D("1"),
+        min_spread_bps=D("100"),
+        hard_min=D("0"),
+        hard_max=D("0"),
+    )
+    assert buy >= D("0.0001") and sell <= D("0.00010050")

@@ -17,6 +17,8 @@ import database
 
 STATES = ("off", "running", "paused", "holding")
 MAX_DURATION_SECONDS = 30 * 86400
+# Longest gap one tick may credit (bot restarts and machine sleep are not progress).
+MAX_TICK_GAP_SECONDS = 120
 
 _HELD_REASONS = ("holding_last_trusted_price", "using_manual_reference_price")
 
@@ -149,7 +151,7 @@ def tick(
         and market_usable
         and state.last_tick_at is not None
     ):
-        active += max(0.0, now - state.last_tick_at)
+        active += min(float(MAX_TICK_GAP_SECONDS), max(0.0, now - state.last_tick_at))
     new = replace(state, active_seconds=active, last_tick_at=now, updated_at=now)
     if new.state == "running" and progress(new) >= 1:
         new = replace(new, state="holding")
@@ -191,13 +193,22 @@ def inner_targets(
     mid = (trusted_bid + trusted_ask) / 2
     buy = bid_edge + (mid * (1 - floor / 2) - bid_edge) * p
     sell = ask_edge - (ask_edge - mid * (1 + floor / 2)) * p
-    railed_buy = railed_sell = False
-    if hard_max > 0 and buy > hard_max:
-        buy, railed_buy = hard_max, True
-    if hard_min > 0 and sell < hard_min:
-        sell, railed_sell = hard_min, True
+    # Never move away from the market: stay inside the outside edges.
+    buy = max(buy, bid_edge)
+    sell = min(sell, ask_edge)
+
+    def _rail(b: Decimal, a: Decimal):
+        rb = ra = False
+        if hard_max > 0 and b > hard_max:
+            b, rb = hard_max, True
+        if hard_min > 0 and a < hard_min:
+            a, ra = hard_min, True
+        return b, a, rb, ra
+
+    buy, sell, railed_buy, railed_sell = _rail(buy, sell)
     if buy >= sell:
-        buy, sell = bid_edge, ask_edge
+        # Refuse the step; hold at the edges, still honouring the hard limits.
+        buy, sell, railed_buy, railed_sell = _rail(bid_edge, ask_edge)
     return buy, sell, {"buy": railed_buy, "sell": railed_sell}
 
 
