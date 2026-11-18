@@ -29,6 +29,8 @@ import requests
 import database
 import mutation_gate
 import uuid
+import close_gap
+from dataclasses import replace as _dataclass_replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_CEILING
 from typing import Dict, Optional
@@ -1855,6 +1857,15 @@ class BotLoop:
             ) + timedelta(seconds=30)
         self._market_refresh_failure_since = None
         self._sync_thin_market_edges(result.confidence)
+        try:
+            self._close_gap_cycle(result.confidence, now=time.time())
+        except Exception as exc:
+            self._close_gap_requote_sides = []
+            log_event(
+                "warning",
+                "close_gap_cycle_failed",
+                f"Close the Gap could not update the inner tier: {exc}",
+            )
         self._apply_market_withdrawal(result.degraded)
         dexie_snapshot = self.market_intel.get_attributable_orderbook()
         splash_snapshot = self._get_fresh_splash_confidence_offers(
@@ -3349,6 +3360,12 @@ class BotLoop:
                 f"Could not read resumed offers for the requote baseline: {exc}",
             )
             return
+        # Close the Gap prices the inner tier inside the edge on purpose, so
+        # those offers say nothing about where the ladder's edge was quoted.
+        try:
+            skip_inner = close_gap.load_state(self._close_gap_asset_id()).state != "off"
+        except Exception:
+            skip_inner = False
         for side in ("buy", "sell"):
             current_mid = self._get_thin_market_side_mid(side)
             if current_mid is None:
@@ -3356,6 +3373,8 @@ class BotLoop:
             prices = []
             for row in rows:
                 if str(row.get("side") or "").lower() != side:
+                    continue
+                if skip_inner and str(row.get("tier") or "").lower() == "inner":
                     continue
                 try:
                     price = Decimal(str(row.get("price_xch") or "0"))
@@ -3410,6 +3429,342 @@ class BotLoop:
                 "thin_market_edges_sync_failed",
                 f"Could not update thin-market ladder edges: {exc}",
             )
+
+    # ---- Close the Gap ---------------------------------------------------
+
+    @staticmethod
+    def _close_gap_asset_id() -> str:
+        return str(getattr(cfg, "CAT_ASSET_ID", "") or "").strip().lower()
+
+    def _close_gap_load(self):
+        """Load the persisted state, keeping this process's last tick time.
+
+        ``close_gap.load_state`` never trusts a persisted tick time, so the
+        in-memory one is carried over while the record is still the one this
+        loop last wrote (an API start/stop/resume writes a new ``updated_at``).
+        """
+        asset_id = self._close_gap_asset_id()
+        state = close_gap.load_state(asset_id)
+        cached = getattr(self, "_close_gap_state", None)
+        if (
+            cached is not None
+            and cached.asset_id == asset_id
+            and cached.state == state.state
+            and cached.updated_at == state.updated_at
+        ):
+            state = _dataclass_replace(state, last_tick_at=cached.last_tick_at)
+        return state
+
+    def _close_gap_store(self, new, *, loaded) -> bool:
+        """Save ``new`` unless the record changed since ``loaded`` was read."""
+        current = close_gap.load_state(new.asset_id)
+        if current.state != loaded.state or current.updated_at != loaded.updated_at:
+            self._close_gap_state = None
+            return False
+        if not close_gap.save_state(new):
+            log_event(
+                "warning",
+                "close_gap_save_failed",
+                "Could not save Close the Gap state",
+            )
+            return False
+        self._close_gap_state = new
+        return True
+
+    def _close_gap_push(self, buy, sell, *, refill_at_edge: bool) -> None:
+        setter = getattr(
+            getattr(self, "offer_manager", None), "set_close_gap_inner_edges", None
+        )
+        if setter is None:
+            return
+        try:
+            setter(buy, sell, refill_at_edge=bool(refill_at_edge))
+        except Exception as exc:
+            log_event(
+                "warning",
+                "close_gap_edges_sync_failed",
+                f"Could not update Close the Gap inner prices: {exc}",
+            )
+
+    @staticmethod
+    def _close_gap_side_due(state, side: str, target, edge, now: float) -> bool:
+        """Has this side's target moved far enough, and long enough ago?"""
+        try:
+            raw = (state.last_priced or {}).get(side)
+            base = Decimal(str(raw)) if raw is not None else Decimal(str(edge))
+            step_bps = Decimal(str(getattr(cfg, "CLOSE_GAP_REQUOTE_STEP_BPS", 50)))
+            cooldown = float(getattr(cfg, "REQUOTE_COOLDOWN_SECS", 60) or 0)
+            last = float((state.last_requote_at or {}).get(side, 0.0) or 0.0)
+        except (ArithmeticError, TypeError, ValueError):
+            return False
+        if not base.is_finite() or base <= 0:
+            return False
+        moved_bps = abs(Decimal(target) - base) / base * Decimal("10000")
+        return moved_bps >= step_bps and (now - last) >= cooldown
+
+    def _close_gap_cycle(self, confidence, *, now: float) -> dict:
+        """Advance Close the Gap and tell the offer manager the inner prices.
+
+        Runs inside the market refresh. It only decides: sides whose inner
+        tier should be requoted are stored in ``_close_gap_requote_sides``
+        for the requote phase, which owns the wallet effects.
+        """
+        self._close_gap_requote_sides = []
+        previous = dict(
+            getattr(self, "_close_gap_targets", None) or {"buy": None, "sell": None}
+        )
+        thin = bool(getattr(cfg, "THIN_MARKET_MODE", False))
+        state = self._close_gap_load()
+        if not thin or state.state == "off":
+            self._close_gap_targets = {"buy": None, "sell": None}
+            self._close_gap_push(None, None, refill_at_edge=False)
+            return {
+                "state": state.state,
+                "targets": {"buy": None, "sell": None},
+                "requote_sides": [],
+            }
+
+        usable = close_gap.market_usable(confidence)
+        edges = None
+        if usable:
+            try:
+                edges = thin_market_edges(
+                    trusted_bid=getattr(confidence, "trusted_bid", None),
+                    trusted_ask=getattr(confidence, "trusted_ask", None),
+                    step_bps=getattr(cfg, "THIN_MARKET_EDGE_STEP_BPS", Decimal("10")),
+                )
+            except (ArithmeticError, TypeError, ValueError):
+                edges = None
+        new = close_gap.tick(
+            state,
+            now=now,
+            bot_running=bool(getattr(self, "_running", False)),
+            market_usable=usable and edges is not None,
+        )
+
+        if edges is None:
+            # No usable book: hold the last Close the Gap prices (or the
+            # normal edges if there are none) and do not advance.
+            if not self._close_gap_store(new, loaded=state):
+                return {"state": state.state, "targets": previous, "requote_sides": []}
+            if previous.get("buy") is not None or previous.get("sell") is not None:
+                self._close_gap_push(
+                    previous.get("buy"),
+                    previous.get("sell"),
+                    refill_at_edge=new.state == "paused",
+                )
+            return {"state": new.state, "targets": previous, "requote_sides": []}
+
+        buy_edge, sell_edge = edges
+        buy, sell, rails = close_gap.inner_targets(
+            bid_edge=buy_edge,
+            ask_edge=sell_edge,
+            trusted_bid=Decimal(str(confidence.trusted_bid)),
+            trusted_ask=Decimal(str(confidence.trusted_ask)),
+            p=close_gap.progress(new),
+            min_spread_bps=Decimal(
+                str(getattr(cfg, "CLOSE_GAP_MIN_SPREAD_BPS", "100") or "0")
+            ),
+            hard_min=Decimal(str(getattr(cfg, "HARD_MIN_PRICE_XCH", "0") or "0")),
+            hard_max=Decimal(str(getattr(cfg, "HARD_MAX_PRICE_XCH", "0") or "0")),
+        )
+        new = close_gap.with_rails(new, rails)
+        if new.state == "running" and rails.get("buy") and rails.get("sell"):
+            new = _dataclass_replace(new, state="holding")
+            log_event(
+                "info",
+                "close_gap_holding_at_rails",
+                "Close the Gap is holding: both sides are at your price limits",
+            )
+        sides = []
+        if new.state in ("running", "holding"):
+            sides = [
+                side
+                for side, target, edge in (
+                    ("buy", buy, buy_edge),
+                    ("sell", sell, sell_edge),
+                )
+                if self._close_gap_side_due(new, side, target, edge, now)
+            ]
+        if not self._close_gap_store(new, loaded=state):
+            # The operator changed Close the Gap meanwhile; act next refresh.
+            return {"state": state.state, "targets": previous, "requote_sides": []}
+        targets = {"buy": buy, "sell": sell}
+        self._close_gap_targets = dict(targets)
+        self._close_gap_push(buy, sell, refill_at_edge=new.state == "paused")
+        self._close_gap_requote_sides = sides
+        return {"state": new.state, "targets": targets, "requote_sides": list(sides)}
+
+    def _close_gap_mark_requoted(self, side: str, *, priced: bool) -> None:
+        """Record that this side's inner tier was (or tried to be) repriced."""
+        target = (getattr(self, "_close_gap_targets", None) or {}).get(side)
+        if target is None:
+            return
+        try:
+            state = self._close_gap_load()
+            if state.state == "off":
+                return
+            now = time.time()
+            if priced:
+                new = close_gap.with_priced(state, side, target, now)
+            else:
+                requoted = dict(state.last_requote_at)
+                requoted[side] = now
+                new = _dataclass_replace(state, last_requote_at=requoted)
+            self._close_gap_store(new, loaded=state)
+        except Exception as exc:
+            log_event(
+                "warning",
+                "close_gap_mark_requoted_failed",
+                f"Could not record the Close the Gap {side} requote: {exc}",
+            )
+
+    def _close_gap_on_fills(self, fills, *, now: float) -> None:
+        """A confirmed inner-tier fill pauses a running or holding campaign."""
+        inner = [
+            fill
+            for fill in (fills or [])
+            if str(fill.get("tier") or "").lower() == "inner"
+            and str(fill.get("side") or "").lower() in ("buy", "sell")
+        ]
+        if not inner:
+            return
+        state = self._close_gap_load()
+        if state.state not in ("running", "holding"):
+            return
+        fill = max(inner, key=lambda f: float(f.get("timestamp") or 0))
+        side = str(fill.get("side")).lower()
+        try:
+            price = Decimal(str(fill.get("price")))
+        except (ArithmeticError, TypeError, ValueError):
+            price = Decimal("0")
+        new = close_gap.record_inner_fill(state, side=side, price=price, at=now)
+        if not self._close_gap_store(new, loaded=state):
+            return
+        self._close_gap_requote_sides = []
+        targets = getattr(self, "_close_gap_targets", None) or {}
+        if targets.get("buy") is not None or targets.get("sell") is not None:
+            # Refill the slot that just filled at the normal edge right away.
+            self._close_gap_push(
+                targets.get("buy"), targets.get("sell"), refill_at_edge=True
+            )
+        log_event(
+            "info",
+            "close_gap_paused_on_fill",
+            f"Close the Gap paused: inner {side} offer filled at {price:.8f}",
+            data={"side": side, "price": str(price)},
+        )
+
+    def _handle_close_gap_requotes(
+        self,
+        mid_price: Decimal,
+        current_buy_ids: set,
+        current_sell_ids: set,
+        *,
+        probe_sides_blocked=frozenset(),
+        requote_start_time: Optional[float] = None,
+    ) -> None:
+        """Requote only the inner tier on sides Close the Gap has moved.
+
+        Called from the requote phase after the normal drift requotes, so the
+        same global gates already passed; the per-side gates are repeated.
+        """
+        sides = list(getattr(self, "_close_gap_requote_sides", None) or [])
+        self._close_gap_requote_sides = []
+        if not sides or not bool(getattr(cfg, "THIN_MARKET_MODE", False)):
+            return
+        budget = float(getattr(cfg, "REQUOTE_TIME_BUDGET_SECS", 30) or 30)
+        for side in sides:
+            if not self._config_enables_side(side):
+                continue
+            if (
+                requote_start_time is not None
+                and time.time() - requote_start_time > budget
+            ):
+                break
+            if side in probe_sides_blocked or side in self._requoted_this_cycle:
+                continue
+            try:
+                if not self.risk_manager.should_enable_side(side, mid_price):
+                    continue
+            except Exception as _e:
+                log_event(
+                    "warning",
+                    "requote_cb_check_failed",
+                    f"should_enable_side({side}) raised {_e} — proceeding",
+                )
+            if self._loop_count <= 5 or self.fill_tracker.should_protect_side(side):
+                continue
+            if self._requote_backoff_remaining(side) > 0:
+                continue
+            if sum(self._pending_cancel_settle_counts().values()) > 0:
+                continue
+            if self._pending_cancel_wallet_ids(side):
+                continue
+            if self._recent_tibet_shock_guard(side):
+                continue
+            if "inner" in (self._defensive_cancel_active_tiers(side=side) or set()):
+                continue
+
+            requote_mid = self._get_probe_anchored_mid(side, mid_price)
+            log_event(
+                "info",
+                "close_gap_requoting",
+                f"Close the Gap: requoting the {side} inner tier",
+            )
+            if not self._enter_runtime_effect_phase("requote"):
+                return
+            requote_result = self.offer_manager.requote_side(
+                side,
+                requote_mid,
+                dexie_manager=self.dexie_manager,
+                risk_manager=self.risk_manager,
+                spread_fraction=self.risk_manager.get_adjusted_spread(side),
+                price_cap=(
+                    self._get_probe_price_boundary(side) if side == "buy" else None
+                ),
+                price_floor=(
+                    self._get_probe_price_boundary(side) if side == "sell" else None
+                ),
+                live_offer_ids=(current_buy_ids if side == "buy" else current_sell_ids),
+                max_offers=getattr(cfg, "CYCLE_MAX_CANCELS", 6),
+                allowed_tiers={"inner"},
+                force_cancel_storm=False,
+                market_confidence=self._market_confidence_result,
+            )
+            new_offers = []
+            priced = False
+            if isinstance(requote_result, dict):
+                new_offers = requote_result.get("offers", []) or []
+                replaced = int(requote_result.get("replaced_count", 0) or 0)
+                lineage = int(requote_result.get("lineage_pending_count", 0) or 0)
+                priced = (
+                    (replaced > 0 or len(new_offers) > 0) and lineage == 0
+                ) or bool(requote_result.get("tier_filter_drained", False))
+            elif isinstance(requote_result, list):
+                new_offers = requote_result
+                priced = bool(new_offers)
+            # Without progress only the attempt time is kept, so the cooldown
+            # spaces out retries and the price move stays visible.
+            self._close_gap_mark_requoted(side, priced=priced)
+            if new_offers:
+                self._requoted_this_cycle.add(side)
+                if getattr(cfg, "SPLASH_ENABLED", False):
+                    for offer in new_offers:
+                        bech32 = offer.get("offer_bech32", "")
+                        trade_id = offer.get("trade_id", "")
+                        if bech32 and trade_id:
+                            try:
+                                self.splash_manager.queue_post(bech32, trade_id)
+                            except Exception as _se:
+                                log_event(
+                                    "warning",
+                                    "requote_splash_queue_failed",
+                                    f"Splash queue failed for {trade_id}: {_se}",
+                                )
+                self.coin_manager.snapshot_coins("offer_requoted")
+                self._emit_coin_update("offer_requoted")
+                self._last_bulk_create_time = time.time()
 
     def _get_thin_market_side_mid(self, side: str) -> Optional[Decimal]:
         """Thin-market mode: anchor each side just inside its outside book edge."""
@@ -5782,6 +6137,11 @@ class BotLoop:
                 "runtime_state_reset_skipped",
                 f"Runtime reset skipped {component}: {exc}",
             )
+
+        # Close the Gap: a stopped bot's time never counts as progress, and
+        # no requote decision survives into a new session.
+        self._close_gap_state = None
+        self._close_gap_requote_sides = []
 
         # Reset probe state to empty initial value (lock for thread safety)
         with self._probe_lock:
@@ -10525,6 +10885,14 @@ class BotLoop:
         sell_fills = fill_result.get("sell_fills", [])
 
         if buy_fills or sell_fills:
+            try:
+                self._close_gap_on_fills(buy_fills + sell_fills, now=time.time())
+            except Exception as exc:
+                log_event(
+                    "warning",
+                    "close_gap_fill_check_failed",
+                    f"Close the Gap could not check this cycle's fills: {exc}",
+                )
             print(
                 f" [FILL] {len(buy_fills)} buys, {len(sell_fills)} sells FILLED!",
                 flush=True,
@@ -12970,6 +13338,14 @@ class BotLoop:
                     )
                 if new_offers:
                     self._requoted_this_cycle.add(side)
+                # A drift requote that covered the inner tier priced it at the
+                # Close the Gap target too; record that so it is not redone.
+                if made_progress and (
+                    severity in (RequoteSeverity.FULL, RequoteSeverity.EMERGENCY)
+                    or not _allowed_tiers
+                    or "inner" in _allowed_tiers
+                ):
+                    self._close_gap_mark_requoted(side, priced=True)
                 # Splash broadcast — requote_side queues to Dexie internally,
                 # but does NOT know about splash. Mirror the bot_loop create
                 # path (line ~4844) so requoted offers are also broadcast over
@@ -12997,6 +13373,14 @@ class BotLoop:
                 self.coin_manager.snapshot_coins("offer_requoted")
                 self._emit_coin_update("offer_requoted")
                 self._last_bulk_create_time = time.time()
+
+        self._handle_close_gap_requotes(
+            mid_price,
+            current_buy_ids,
+            current_sell_ids,
+            probe_sides_blocked=probe_sides_blocked,
+            requote_start_time=_requote_start_time,
+        )
 
     # -------------------------------------------------------------------
     # Offer creation
