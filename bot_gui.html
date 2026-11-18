@@ -9847,7 +9847,7 @@
                             <option value="604800">7 days</option>
                             <option value="custom">Custom (hours)</option>
                         </select>
-                        <input type="number" id="cgCustomHours" min="0.25" step="0.25" value="12" style="width: 90px;" hidden aria-label="Custom duration in hours">
+                        <input type="number" id="cgCustomHours" min="0.25" max="720" step="0.25" value="12" style="width: 90px;" hidden aria-label="Custom duration in hours">
                         <button class="btn" id="cgStartBtn" type="button">Start</button>
                         <button class="btn" id="cgResumeBtn" type="button" hidden>Resume</button>
                         <button class="btn" id="cgStopBtn" type="button">Stop</button>
@@ -33370,8 +33370,15 @@
             const prices = document.getElementById('cgPricesText');
             if (prices) {
                 const parts = [];
-                if (data && data.inner_buy) parts.push('Best buy ' + data.inner_buy);
-                if (data && data.inner_sell) parts.push('Best sell ' + data.inner_sell);
+                // Live best inner offers; the target is where Close the Gap is steering them.
+                const withTarget = (label, live, target) => {
+                    if (!live && !target) return;
+                    let text = label + ' ' + (live ? String(live) : '–');
+                    if (target && String(target) !== String(live)) text += ' (target ' + String(target) + ')';
+                    parts.push(text);
+                };
+                withTarget('Best buy', data && data.inner_buy, data && data.target_buy);
+                withTarget('Best sell', data && data.inner_sell, data && data.target_sell);
                 if (data && data.meet_point) parts.push('Meet point ' + data.meet_point);
                 prices.textContent = parts.join('   ');
             }
@@ -33423,9 +33430,12 @@
             await cgRefresh();
         }
 
+        const CG_MIN_SECONDS = 900;
+        const CG_MAX_SECONDS = 30 * 86400;
+
         async function cgStart() {
             const seconds = cgDurationSeconds();
-            if (seconds <= 0) {
+            if (!(seconds >= CG_MIN_SECONDS && seconds <= CG_MAX_SECONDS)) {
                 cgSetNote(CG_REASONS.INVALID_DURATION);
                 return;
             }

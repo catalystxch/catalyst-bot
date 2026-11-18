@@ -91,3 +91,18 @@ def test_panel_uses_reason_spreads_and_rail_prices():
     assert "rail_prices" in body
     assert "innerHTML" not in body
     assert "Close the Gap also needs thin-market mode" not in HTML
+
+
+def test_panel_shows_live_prices_and_the_target():
+    body = _function_body("cgRender")
+    assert "data.inner_buy" in body and "data.target_buy" in body
+    assert "data.inner_sell" in body and "data.target_sell" in body
+    assert "(target " in body
+
+
+def test_start_enforces_the_server_duration_bounds():
+    assert "const CG_MIN_SECONDS = 900;" in HTML
+    assert "const CG_MAX_SECONDS = 30 * 86400;" in HTML
+    body = _function_body("cgStart")
+    assert "CG_MIN_SECONDS" in body and "CG_MAX_SECONDS" in body
+    assert 'max="720"' in _panel()

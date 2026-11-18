@@ -16,6 +16,7 @@ from flask import Blueprint, jsonify, request
 
 import api_server
 import close_gap
+import database
 import ladder_sizing
 from config import cfg
 from super_log import slog
@@ -57,6 +58,53 @@ def _audit(action: str, state) -> None:
     )
 
 
+def _max_fill_id() -> Optional[int]:
+    """Highest recorded fill id now, or None (the bot loop then reads it)."""
+    try:
+        return int(database.get_max_fill_id(_asset_id()))
+    except Exception as exc:
+        slog(
+            "CLOSE_GAP",
+            f"Could not read the latest fill id: {exc}",
+            level="warning",
+        )
+        return None
+
+
+def _live_inner_prices():
+    """Best open inner-tier offer per side: highest buy, lowest sell."""
+    best = {"buy": None, "sell": None}
+    try:
+        rows = database.get_open_offers(cat_asset_id=cfg.CAT_ASSET_ID) or []
+    except Exception as exc:
+        slog(
+            "CLOSE_GAP",
+            f"Could not read open offers for the Close the Gap state: {exc}",
+            level="warning",
+        )
+        return best
+    for row in rows:
+        if str(row.get("tier") or "").lower() != "inner":
+            continue
+        side = str(row.get("side") or "").lower()
+        if side not in best:
+            continue
+        try:
+            price = Decimal(str(row.get("price_xch")))
+        except Exception:
+            continue
+        if not price.is_finite() or price <= 0:
+            continue
+        current = best[side]
+        if (
+            current is None
+            or (side == "buy" and price > current)
+            or (side == "sell" and price < current)
+        ):
+            best[side] = price
+    return best
+
+
 def _price_str(value) -> Optional[str]:
     if value is None:
         return None
@@ -88,10 +136,23 @@ def api_close_gap_start():
         asset = _asset_id()
         try:
             duration = float(raw)
-            new_state = close_gap.start(asset, duration, now=time.time())
         except ValueError:
             return _refuse("INVALID_DURATION")
+        if not (
+            close_gap.MIN_DURATION_SECONDS <= duration <= close_gap.MAX_DURATION_SECONDS
+        ):
+            return _refuse("INVALID_DURATION")
+        watermark = _max_fill_id()
         with close_gap.STATE_LOCK:
+            # A restart keeps where the inner tier was last quoted, so the bot
+            # moves tightened offers back to the edge at p=0.
+            new_state = close_gap.start(
+                asset,
+                duration,
+                now=time.time(),
+                previous=close_gap.load_state(asset),
+                fill_watermark=watermark,
+            )
             if not close_gap.save_state(new_state):
                 return _refuse("SAVE_FAILED", 500)
         state = new_state
@@ -104,11 +165,13 @@ def api_close_gap_start():
 @bp.route("/api/close-gap/resume", methods=["POST"])
 def api_close_gap_resume():
     try:
+        watermark = _max_fill_id()
         with close_gap.STATE_LOCK:
             state = close_gap.load_state(_asset_id())
             if state.state != "paused":
                 return _refuse("NOT_PAUSED")
-            state = close_gap.resume(state, now=time.time())
+            # Fills already recorded while paused do not pause it again.
+            state = close_gap.resume(state, now=time.time(), fill_watermark=watermark)
             if not close_gap.save_state(state):
                 return _refuse("SAVE_FAILED", 500)
         _audit("resume", state)
@@ -140,8 +203,11 @@ def api_close_gap_state():
         if bot is not None:
             om = getattr(bot, "offer_manager", None)
             edges = getattr(om, "_close_gap_inner_edges", None) or {}
-        inner_buy = edges.get("buy")
-        inner_sell = edges.get("sell")
+        # inner_buy/inner_sell are the live book; target_* what Close the Gap
+        # is steering the inner tier to.
+        live = _live_inner_prices()
+        inner_buy = live["buy"]
+        inner_sell = live["sell"]
 
         meet_point = None
         conf = getattr(bot, "_market_confidence_result", None) if bot else None
@@ -189,6 +255,8 @@ def api_close_gap_state():
                 "seconds_left": max(0, state.duration_seconds - state.active_seconds),
                 "inner_buy": _price_str(inner_buy),
                 "inner_sell": _price_str(inner_sell),
+                "target_buy": _price_str(edges.get("buy")),
+                "target_sell": _price_str(edges.get("sell")),
                 "inner_spread_pct": _price_str(spread_pct),
                 "meet_point": _price_str(meet_point),
                 "rails": dict(state.rails),

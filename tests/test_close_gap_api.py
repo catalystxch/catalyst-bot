@@ -17,6 +17,8 @@ from config import cfg  # noqa: E402
 
 ASSET = "ab" * 32
 D = Decimal
+OPEN = []
+MAX_FILL = {"id": 0}
 
 
 def _confidence(valid=True, reasons=()):
@@ -48,6 +50,12 @@ def client(monkeypatch):
         "set_setting",
         lambda key, value: store.__setitem__(key, value) or True,
     )
+    OPEN.clear()
+    MAX_FILL["id"] = 0
+    monkeypatch.setattr(
+        database, "get_open_offers", lambda **kwargs: [dict(r) for r in OPEN]
+    )
+    monkeypatch.setattr(database, "get_max_fill_id", lambda asset: MAX_FILL["id"])
     monkeypatch.setattr(cfg, "CAT_ASSET_ID", ASSET, raising=False)
     monkeypatch.setattr(cfg, "THIN_MARKET_MODE", True, raising=False)
     monkeypatch.setattr(cfg, "AUTO_REQUOTE", True, raising=False)
@@ -114,10 +122,43 @@ def test_start_refused_on_held_price(client, monkeypatch):
     assert body["success"] is False and body["reason"] == "MARKET_NOT_USABLE"
 
 
-@pytest.mark.parametrize("bad", [0, -5, 10**9, "abc", None, True])
+@pytest.mark.parametrize(
+    "bad", [0, -5, 60, 899, 30 * 86400 + 1, 10**9, "abc", "nan", None, True]
+)
 def test_start_refused_on_bad_duration(client, bad):
     body = _start(client, bad).get_json()
     assert body["success"] is False and body["reason"] == "INVALID_DURATION"
+
+
+@pytest.mark.parametrize("good", [900, 30 * 86400])
+def test_start_accepts_the_duration_bounds(client, good):
+    assert _start(client, good).get_json()["success"] is True
+
+
+def test_restart_keeps_last_priced_and_sets_the_fill_watermark(client):
+    _start(client)
+    st = close_gap.with_priced(close_gap.load_state(ASSET), "sell", D("0.0001"), 5.0)
+    close_gap.save_state(st)
+    MAX_FILL["id"] = 12
+    assert _post(client, "/api/close-gap/stop").get_json()["success"] is True
+    stopped = close_gap.load_state(ASSET)
+    assert stopped.state == "off" and stopped.last_priced["sell"] == "0.0001"
+
+    assert _start(client, 7200).get_json()["success"] is True
+    restarted = close_gap.load_state(ASSET)
+    assert restarted.active_seconds == 0 and restarted.last_priced["sell"] == "0.0001"
+    assert restarted.fill_watermark == 12
+
+
+def test_resume_moves_the_fill_watermark(client):
+    _start(client)
+    st = close_gap.record_inner_fill(
+        close_gap.load_state(ASSET), side="buy", price=D("1"), at=1.0
+    )
+    close_gap.save_state(st)
+    MAX_FILL["id"] = 30
+    assert _post(client, "/api/close-gap/resume").get_json()["success"] is True
+    assert close_gap.load_state(ASSET).fill_watermark == 30
 
 
 def test_start_accepted_runs(client):
@@ -161,8 +202,18 @@ def test_stop_sets_off(client):
 
 
 def test_state_shape_with_string_prices(client, monkeypatch):
-    edges = {"buy": D("0.00009500"), "sell": D("0.00010500")}
+    edges = {"buy": D("0.00009400"), "sell": D("0.00010600")}
     monkeypatch.setattr(api_server, "bot", _bot(edges=edges))
+    OPEN.extend(
+        [
+            {"side": "buy", "tier": "inner", "price_xch": "0.000095"},
+            {"side": "buy", "tier": "inner", "price_xch": "0.000093"},
+            {"side": "buy", "tier": "mid", "price_xch": "0.0000999"},
+            {"side": "sell", "tier": "inner", "price_xch": "0.000105"},
+            {"side": "sell", "tier": "inner", "price_xch": "0.000107"},
+            {"side": "sell", "tier": "mid", "price_xch": "0.0001001"},
+        ]
+    )
     _start(client, 1000)
     body = _get(client, "/api/close-gap/state").get_json()
     assert body["success"] is True
@@ -180,8 +231,11 @@ def test_state_shape_with_string_prices(client, monkeypatch):
     ):
         assert key in body
     assert body["available"] is True
+    # Live best inner offers, not the targets.
     assert body["inner_buy"] == "0.000095"
     assert body["inner_sell"] == "0.000105"
+    assert body["target_buy"] == "0.000094"
+    assert body["target_sell"] == "0.000106"
     assert body["meet_point"] == "0.0001"
     assert D(body["inner_spread_pct"]) == D("10")
     assert body["seconds_left"] == 1000
@@ -194,6 +248,7 @@ def test_state_without_bot_is_unavailable(client, monkeypatch):
     assert body["success"] is True
     assert body["available"] is False
     assert body["inner_buy"] is None and body["inner_spread_pct"] is None
+    assert body["target_buy"] is None and body["target_sell"] is None
     assert body["state"]["state"] == "off"
 
 
@@ -280,3 +335,22 @@ def test_state_rail_prices(client, monkeypatch):
     monkeypatch.setattr(cfg, "HARD_MIN_PRICE_XCH", D("0"), raising=False)
     body = _get(client, "/api/close-gap/state").get_json()
     assert body["rail_prices"] == {"buy": "0.0002", "sell": None}
+
+
+def test_state_live_prices_without_targets_and_read_failure(client, monkeypatch):
+    OPEN.extend(
+        [
+            {"side": "buy", "tier": "inner", "price_xch": "0.00008"},
+            {"side": "sell", "tier": "inner", "price_xch": "bad"},
+        ]
+    )
+    body = _get(client, "/api/close-gap/state").get_json()
+    assert body["inner_buy"] == "0.00008" and body["inner_sell"] is None
+    assert body["target_buy"] is None and body["inner_spread_pct"] is None
+
+    def boom(**kwargs):
+        raise RuntimeError("db")
+
+    monkeypatch.setattr(database, "get_open_offers", boom)
+    body = _get(client, "/api/close-gap/state").get_json()
+    assert body["success"] is True and body["inner_buy"] is None
