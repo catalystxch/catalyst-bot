@@ -1,0 +1,157 @@
+"""Close the Gap routes: start, resume, stop and read the campaign state.
+
+The campaign itself lives in ``close_gap`` (persisted per asset) and is driven
+by the bot loop; these routes only change the operator-facing state. Every
+read-modify-write holds ``close_gap.STATE_LOCK`` so an API call is never lost
+to a concurrent bot-loop save.
+"""
+
+from __future__ import annotations
+
+import time
+from decimal import Decimal
+from typing import Optional
+
+from flask import Blueprint, jsonify, request
+
+import api_server
+import close_gap
+from config import cfg
+
+bp = Blueprint("close_gap", __name__)
+
+
+def _asset_id() -> str:
+    return str(cfg.CAT_ASSET_ID or "").strip().lower()
+
+
+def _state_dict(state) -> dict:
+    return {
+        "state": state.state,
+        "duration_seconds": state.duration_seconds,
+        "active_seconds": state.active_seconds,
+        "last_fill": state.last_fill,
+        "last_priced": dict(state.last_priced),
+        "rails": dict(state.rails),
+        "updated_at": state.updated_at,
+    }
+
+
+def _refuse(reason: str, status: int = 200):
+    return jsonify({"success": False, "reason": reason}), status
+
+
+def _price_str(value) -> Optional[str]:
+    if value is None:
+        return None
+    try:
+        return format(Decimal(str(value)).normalize(), "f")
+    except Exception:
+        return None
+
+
+@bp.route("/api/close-gap/start", methods=["POST"])
+def api_close_gap_start():
+    try:
+        bot = api_server.bot
+        if bot is None or not getattr(bot, "_running", False):
+            return _refuse("BOT_NOT_RUNNING")
+        if not cfg.THIN_MARKET_MODE:
+            return _refuse("THIN_MARKET_MODE_OFF")
+        if not cfg.AUTO_REQUOTE:
+            return _refuse("AUTO_REQUOTE_OFF")
+        if not close_gap.market_usable(getattr(bot, "_market_confidence_result", None)):
+            return _refuse("MARKET_NOT_USABLE")
+
+        body = request.get_json(silent=True)
+        raw = body.get("duration_seconds") if isinstance(body, dict) else None
+        if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+            return _refuse("INVALID_DURATION")
+        try:
+            duration = float(raw)
+            with close_gap.STATE_LOCK:
+                state = close_gap.start(_asset_id(), duration, now=time.time())
+                if not close_gap.save_state(state):
+                    return _refuse("SAVE_FAILED", 500)
+        except ValueError:
+            return _refuse("INVALID_DURATION")
+        return jsonify({"success": True, "state": _state_dict(state)})
+    except Exception as exc:
+        return jsonify({"success": False, "reason": "ERROR", "error": str(exc)}), 500
+
+
+@bp.route("/api/close-gap/resume", methods=["POST"])
+def api_close_gap_resume():
+    try:
+        with close_gap.STATE_LOCK:
+            state = close_gap.load_state(_asset_id())
+            if state.state != "paused":
+                return _refuse("NOT_PAUSED")
+            state = close_gap.resume(state, now=time.time())
+            if not close_gap.save_state(state):
+                return _refuse("SAVE_FAILED", 500)
+        return jsonify({"success": True, "state": _state_dict(state)})
+    except Exception as exc:
+        return jsonify({"success": False, "reason": "ERROR", "error": str(exc)}), 500
+
+
+@bp.route("/api/close-gap/stop", methods=["POST"])
+def api_close_gap_stop():
+    try:
+        with close_gap.STATE_LOCK:
+            state = close_gap.stop(close_gap.load_state(_asset_id()), now=time.time())
+            if not close_gap.save_state(state):
+                return _refuse("SAVE_FAILED", 500)
+        return jsonify({"success": True, "state": _state_dict(state)})
+    except Exception as exc:
+        return jsonify({"success": False, "reason": "ERROR", "error": str(exc)}), 500
+
+
+@bp.route("/api/close-gap/state")
+def api_close_gap_state():
+    try:
+        bot = api_server.bot
+        state = close_gap.load_state(_asset_id())
+
+        edges = {}
+        if bot is not None:
+            om = getattr(bot, "offer_manager", None)
+            edges = getattr(om, "_close_gap_inner_edges", None) or {}
+        inner_buy = edges.get("buy")
+        inner_sell = edges.get("sell")
+
+        meet_point = None
+        conf = getattr(bot, "_market_confidence_result", None) if bot else None
+        bid = getattr(conf, "trusted_bid", None)
+        ask = getattr(conf, "trusted_ask", None)
+        if bid is not None and ask is not None:
+            meet_point = (Decimal(str(bid)) + Decimal(str(ask))) / 2
+
+        spread_pct = None
+        if (
+            inner_buy is not None
+            and inner_sell is not None
+            and meet_point is not None
+            and meet_point > 0
+        ):
+            spread_pct = (
+                (Decimal(str(inner_sell)) - Decimal(str(inner_buy))) / meet_point * 100
+            )
+
+        return jsonify(
+            {
+                "success": True,
+                "state": _state_dict(state),
+                "progress": str(close_gap.progress(state)),
+                "seconds_left": max(0, state.duration_seconds - state.active_seconds),
+                "inner_buy": _price_str(inner_buy),
+                "inner_sell": _price_str(inner_sell),
+                "inner_spread_pct": _price_str(spread_pct),
+                "meet_point": _price_str(meet_point),
+                "rails": dict(state.rails),
+                "last_fill": state.last_fill,
+                "available": bool(cfg.THIN_MARKET_MODE and bot is not None),
+            }
+        )
+    except Exception as exc:
+        return jsonify({"success": False, "reason": "ERROR", "error": str(exc)}), 500

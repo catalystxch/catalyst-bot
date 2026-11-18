@@ -1,0 +1,191 @@
+"""Close the Gap API contract tests (start/resume/stop/state)."""
+
+import os
+import sys
+from decimal import Decimal
+from types import SimpleNamespace
+
+import pytest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import api_server  # noqa: E402
+import close_gap  # noqa: E402
+import database  # noqa: E402
+from config import cfg  # noqa: E402
+
+ASSET = "ab" * 32
+D = Decimal
+
+
+def _confidence(valid=True, reasons=()):
+    return SimpleNamespace(
+        data_valid=valid,
+        reason_codes=tuple(reasons),
+        trusted_bid=D("0.00009"),
+        trusted_ask=D("0.00011"),
+    )
+
+
+def _bot(running=True, confidence=None, edges=None):
+    om = SimpleNamespace(_close_gap_inner_edges=edges or {})
+    return SimpleNamespace(
+        _running=running,
+        _market_confidence_result=confidence or _confidence(),
+        offer_manager=om,
+    )
+
+
+@pytest.fixture
+def client(monkeypatch):
+    store = {}
+    monkeypatch.setattr(
+        database, "get_setting", lambda key, default=None: store.get(key, default)
+    )
+    monkeypatch.setattr(
+        database,
+        "set_setting",
+        lambda key, value: store.__setitem__(key, value) or True,
+    )
+    monkeypatch.setattr(cfg, "CAT_ASSET_ID", ASSET, raising=False)
+    monkeypatch.setattr(cfg, "THIN_MARKET_MODE", True, raising=False)
+    monkeypatch.setattr(cfg, "AUTO_REQUOTE", True, raising=False)
+    monkeypatch.setattr(api_server, "bot", _bot())
+    api_server.app.testing = True
+    api_server._rate_limit_log.clear()
+    c = api_server.app.test_client()
+    yield c
+    api_server._rate_limit_log.clear()
+
+
+_ENV = {"REMOTE_ADDR": "127.0.0.1"}
+
+
+def _hdr():
+    return {"X-Bot-Local-Token": api_server._LOCAL_API_TOKEN}
+
+
+def _post(client, path, json=None, **kw):
+    return client.post(path, json=json, headers=_hdr(), environ_base=_ENV, **kw)
+
+
+def _get(client, path):
+    return client.get(path, headers=_hdr(), environ_base=_ENV)
+
+
+def _start(client, duration=3600):
+    return _post(client, "/api/close-gap/start", {"duration_seconds": duration})
+
+
+def test_start_refused_when_bot_missing(client, monkeypatch):
+    monkeypatch.setattr(api_server, "bot", None)
+    body = _start(client).get_json()
+    assert body["success"] is False and body["reason"] == "BOT_NOT_RUNNING"
+
+
+def test_start_refused_when_bot_not_running(client, monkeypatch):
+    monkeypatch.setattr(api_server, "bot", _bot(running=False))
+    body = _start(client).get_json()
+    assert body["success"] is False and body["reason"] == "BOT_NOT_RUNNING"
+
+
+def test_start_refused_when_thin_market_off(client, monkeypatch):
+    monkeypatch.setattr(cfg, "THIN_MARKET_MODE", False, raising=False)
+    body = _start(client).get_json()
+    assert body["success"] is False and body["reason"] == "THIN_MARKET_MODE_OFF"
+
+
+def test_start_refused_when_auto_requote_off(client, monkeypatch):
+    monkeypatch.setattr(cfg, "AUTO_REQUOTE", False, raising=False)
+    body = _start(client).get_json()
+    assert body["success"] is False and body["reason"] == "AUTO_REQUOTE_OFF"
+
+
+def test_start_refused_on_held_price(client, monkeypatch):
+    conf = _confidence(reasons=("holding_last_trusted_price",))
+    monkeypatch.setattr(api_server, "bot", _bot(confidence=conf))
+    body = _start(client).get_json()
+    assert body["success"] is False and body["reason"] == "MARKET_NOT_USABLE"
+
+
+@pytest.mark.parametrize("bad", [0, -5, 10**9, "abc", None, True])
+def test_start_refused_on_bad_duration(client, bad):
+    body = _start(client, bad).get_json()
+    assert body["success"] is False and body["reason"] == "INVALID_DURATION"
+
+
+def test_start_accepted_runs(client):
+    body = _start(client, 3600).get_json()
+    assert body["success"] is True
+    assert body["state"]["state"] == "running"
+    assert close_gap.load_state(ASSET).state == "running"
+
+
+def test_bad_json_is_not_a_500(client):
+    resp = client.post(
+        "/api/close-gap/start",
+        data="{not json",
+        content_type="application/json",
+        headers=_hdr(),
+        environ_base=_ENV,
+    )
+    assert resp.status_code < 500
+    assert resp.get_json()["success"] is False
+
+
+def test_resume_only_from_paused(client):
+    _start(client)
+    body = _post(client, "/api/close-gap/resume").get_json()
+    assert body["success"] is False
+    assert close_gap.load_state(ASSET).state == "running"
+
+    st = close_gap.record_inner_fill(
+        close_gap.load_state(ASSET), side="buy", price=D("1"), at=1.0
+    )
+    close_gap.save_state(st)
+    body = _post(client, "/api/close-gap/resume").get_json()
+    assert body["success"] is True and body["state"]["state"] == "running"
+
+
+def test_stop_sets_off(client):
+    _start(client)
+    body = _post(client, "/api/close-gap/stop").get_json()
+    assert body["success"] is True and body["state"]["state"] == "off"
+    assert close_gap.load_state(ASSET).state == "off"
+
+
+def test_state_shape_with_string_prices(client, monkeypatch):
+    edges = {"buy": D("0.00009500"), "sell": D("0.00010500")}
+    monkeypatch.setattr(api_server, "bot", _bot(edges=edges))
+    _start(client, 1000)
+    body = _get(client, "/api/close-gap/state").get_json()
+    assert body["success"] is True
+    for key in (
+        "state",
+        "progress",
+        "seconds_left",
+        "inner_buy",
+        "inner_sell",
+        "inner_spread_pct",
+        "meet_point",
+        "rails",
+        "last_fill",
+        "available",
+    ):
+        assert key in body
+    assert body["available"] is True
+    assert body["inner_buy"] == "0.000095"
+    assert body["inner_sell"] == "0.000105"
+    assert body["meet_point"] == "0.0001"
+    assert D(body["inner_spread_pct"]) == D("10")
+    assert body["seconds_left"] == 1000
+    assert isinstance(body["progress"], str)
+
+
+def test_state_without_bot_is_unavailable(client, monkeypatch):
+    monkeypatch.setattr(api_server, "bot", None)
+    body = _get(client, "/api/close-gap/state").get_json()
+    assert body["success"] is True
+    assert body["available"] is False
+    assert body["inner_buy"] is None and body["inner_spread_pct"] is None
+    assert body["state"]["state"] == "off"

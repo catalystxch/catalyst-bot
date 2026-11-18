@@ -242,6 +242,7 @@ _PRIVATE_READ_ROUTES = frozenset(
         "/api/bot/state",
         "/api/bot/price",
         "/api/boost/state",
+        "/api/close-gap/state",
         "/api/health/runtime",
         "/api/diagnostics/runtime",
         "/api/diagnostics/api-stats",
@@ -389,6 +390,9 @@ _CONTROL_WRITE_API_ENDPOINTS = {
     "api_open_data_folder",
     "api_open_external",
     "bot.api_bot_stop",
+    "close_gap.api_close_gap_resume",
+    "close_gap.api_close_gap_start",
+    "close_gap.api_close_gap_stop",
     "bot.api_shutdown",
     "coin_prep.api_coin_prep_cancel",
     # Cancel All performs proof-only reconciliation while an earlier cancel
@@ -6565,6 +6569,7 @@ from blueprints.boost import (
     api_boost_deactivate,
     api_boost_state,
 )
+from blueprints.close_gap import bp as _close_gap_bp
 from blueprints.session import (
     bp as _session_bp,
     api_session_fresh_start,
@@ -6719,6 +6724,7 @@ app.register_blueprint(_diagnostics_bp)
 app.register_blueprint(_superlog_bp)
 app.register_blueprint(_watchdog_bp)
 app.register_blueprint(_boost_bp)
+app.register_blueprint(_close_gap_bp)
 app.register_blueprint(_session_bp)
 app.register_blueprint(_system_bp)
 app.register_blueprint(_spacescan_bp)
