@@ -4644,10 +4644,14 @@ class OfferManager:
             #     mid has drifted. Falls back to the grid formula when
             #     the target tier is empty or the surrounding data is
             #     insufficient.
+            # A Close the Gap inner slot is priced by _get_ladder_price (the
+            # campaign price, or the normal edge for a paused refill), never
+            # interpolated between surviving tightened inner offers.
             if (
                 interpolate_refill_prices
                 and slot_sequence is not None
                 and existing_prices_by_tier
+                and not self._close_gap_owns_slot(slot, side, total_slots)
             ):
                 price = self._interpolate_refill_price(
                     slot,
@@ -5494,15 +5498,20 @@ class OfferManager:
         """
         thin_mode = bool(getattr(cfg, "THIN_MARKET_MODE", False))
         cg_edge = (getattr(self, "_close_gap_inner_edges", None) or {}).get(side)
-        if (
-            cg_edge is not None
-            and thin_mode
-            and (
-                not getattr(self, "_close_gap_refill_at_edge", False)
-                or getattr(self, "_close_gap_requote_in_progress", False)
-            )
-            and self._classify_tier(slot, max_offers, side) == "inner"
-        ):
+        use_cg_price = False
+        if self._close_gap_owns_slot(slot, side, max_offers):
+            edge_slots = self._close_gap_edge_slot_set(side)
+            if not getattr(self, "_close_gap_refill_at_edge", False):
+                use_cg_price = True
+            elif getattr(self, "_close_gap_requote_in_progress", False):
+                # Paused: a requote keeps the unfilled inner offers at the
+                # Close the Gap price, but a slot refilled at the edge during
+                # this pause stays at the edge.
+                use_cg_price = slot not in edge_slots
+            else:
+                # Paused refill of a filled slot: the normal edge price.
+                edge_slots.add(slot)
+        if use_cg_price:
             cg_price = thin_market_slot_price(
                 slot,
                 side,
@@ -5566,6 +5575,25 @@ class OfferManager:
             edges["sell"] = sell
         self._close_gap_inner_edges = edges
         self._close_gap_refill_at_edge = bool(refill_at_edge)
+        if not edges or not refill_at_edge:
+            # Not paused any more: refilled slots rejoin the campaign price.
+            self._close_gap_edge_slots = {"buy": set(), "sell": set()}
+
+    def _close_gap_owns_slot(self, slot: int, side: str, total_slots: int) -> bool:
+        """Is this an inner slot whose price Close the Gap decides?"""
+        if not bool(getattr(cfg, "THIN_MARKET_MODE", False)):
+            return False
+        if (getattr(self, "_close_gap_inner_edges", None) or {}).get(side) is None:
+            return False
+        return self._classify_tier(slot, total_slots, side) == "inner"
+
+    def _close_gap_edge_slot_set(self, side: str) -> set:
+        """Inner slots refilled at the normal edge during the current pause."""
+        slots = getattr(self, "_close_gap_edge_slots", None)
+        if not isinstance(slots, dict):
+            slots = {"buy": set(), "sell": set()}
+            self._close_gap_edge_slots = slots
+        return slots.setdefault(side, set())
 
     def _interpolate_refill_price(
         self,
@@ -6207,6 +6235,11 @@ class OfferManager:
             refresh_parent_ids = {
                 slot: parent["intent_id"] for _offer, parent, slot in staged
             }
+            # Children are created while their parents are still open, so
+            # interpolating between surviving offers would recreate each child
+            # at its parent's price. Thin-market refresh children are priced
+            # from the current grid (_get_ladder_price) instead.
+            thin_refresh = bool(getattr(cfg, "THIN_MARKET_MODE", False))
             new_offers = self.create_ladder(
                 current_price,
                 side,
@@ -6222,6 +6255,7 @@ class OfferManager:
                 coin_ids_enabled=cfg.COIN_IDS_ENABLED,
                 price_cap=price_cap,
                 price_floor=price_floor,
+                interpolate_refill_prices=not thin_refresh,
                 refresh_parent_ids=refresh_parent_ids,
                 market_confidence=market_confidence,
             )
