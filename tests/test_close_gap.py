@@ -135,7 +135,8 @@ def test_resume_moves_the_fill_watermark():
     s = close_gap.start(ASSET, 3600, now=0.0, fill_watermark=3)
     s = close_gap.record_inner_fill(s, side="buy", price=D("1"), at=1.0)
     assert close_gap.resume(s, now=2.0, fill_watermark=7).fill_watermark == 7
-    assert close_gap.resume(s, now=2.0).fill_watermark == 3
+    # Unknown: the bot loop re-reads the current highest fill id.
+    assert close_gap.resume(s, now=2.0).fill_watermark is None
 
 
 def test_fill_watermark_round_trips(monkeypatch):
@@ -316,3 +317,45 @@ def test_close_gap_settings_are_clamped_with_a_warning(monkeypatch):
         got = config._clamped_decimal("CLOSE_GAP_REQUOTE_STEP_BPS", "50", "10", "1000")
         assert got == D(want), raw
     assert logged == [("CONFIG", "warning")] * 5
+
+
+def test_inner_fills_after_watermark_reads_the_fills_table(monkeypatch, tmp_path):
+    import importlib
+
+    db = importlib.import_module("database")
+    db.close_connection()
+    monkeypatch.setattr(db, "DB_PATH", str(tmp_path / "cg.db"))
+    try:
+        db.init_database()
+        conn = db.get_connection()
+        rows = [
+            ("t-inner-old", "buy", "inner", ASSET),
+            ("t-mid", "sell", "mid", ASSET),
+            ("t-inner-new", "sell", "inner", ASSET.upper()),
+            ("t-other-asset", "buy", "inner", "ef" * 32),
+            ("t-unknown-tier", "buy", "unknown", ASSET),
+        ]
+        for trade_id, side, tier, asset in rows:
+            conn.execute(
+                """INSERT INTO fills (
+                       trade_id, side, price_xch, size_xch, size_cat,
+                       filled_at, cat_asset_id, tier, verification_status
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (trade_id, side, "0.0001", "1", "10000",
+                 "2026-11-18 00:00:00", asset, tier, "legacy"),
+            )
+        conn.execute(
+            """INSERT INTO offers (trade_id, side, price_xch, size_xch, size_cat,
+                   tier, status, created_at, cat_asset_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            ("t-unknown-tier", "buy", "0.0001", "1", "10000", "inner", "filled",
+             "2026-11-18 00:00:00", ASSET),
+        )
+        conn.commit()
+        assert db.get_max_fill_id(ASSET) == 5
+        found = db.get_inner_fills_after(ASSET, 1)
+        assert [f["trade_id"] for f in found] == ["t-inner-new", "t-unknown-tier"]
+        assert db.get_inner_fills_after(ASSET, 5) == []
+        assert db.get_max_fill_id("12" * 32) == 0
+    finally:
+        db.close_connection()

@@ -19304,6 +19304,41 @@ def get_fills(
     return [dict(row) for row in rows]
 
 
+def get_max_fill_id(cat_asset_id: str) -> int:
+    """Highest recorded fill id for this CAT pair (0 when there is none)."""
+    conn = get_connection()
+    row = conn.execute(
+        "SELECT MAX(fill_id) AS max_id FROM fills WHERE LOWER(cat_asset_id)=LOWER(?)",
+        (str(cat_asset_id or ""),),
+    ).fetchone()
+    return int(row["max_id"] or 0) if row else 0
+
+
+def get_inner_fills_after(
+    cat_asset_id: str, after_fill_id: int, limit: int = 50
+) -> List[Dict]:
+    """Inner-tier fills of this CAT pair recorded after ``after_fill_id``.
+
+    Any recorded fill counts, whichever path recorded it (cycle fill
+    detection, startup recovery, cancel-retry reconciliation). The tier comes
+    from the fill row, or from its offer when the fill row does not say.
+    Oldest first.
+    """
+    conn = get_connection()
+    rows = conn.execute(
+        """SELECT f.fill_id, f.trade_id, f.side, f.price_xch, f.filled_at
+           FROM fills AS f
+           LEFT JOIN offers AS o ON o.trade_id = f.trade_id
+           WHERE LOWER(f.cat_asset_id) = LOWER(?)
+             AND f.fill_id > ?
+             AND LOWER(COALESCE(NULLIF(f.tier, 'unknown'), o.tier, '')) = 'inner'
+           ORDER BY f.fill_id ASC
+           LIMIT ?""",
+        (str(cat_asset_id or ""), int(after_fill_id or 0), int(limit)),
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
 def get_unmatched_fills(cat_asset_id: str, side: str, since: str = None) -> List[Dict]:
     """Get fills that haven't been matched into round-trips yet.
 

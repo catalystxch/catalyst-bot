@@ -3366,8 +3366,10 @@ class BotLoop:
             return
         # Close the Gap prices the inner tier inside the edge on purpose, so
         # those offers say nothing about where the ladder's edge was quoted.
+        # That holds after Stop too, until the inner tier is back at the edge.
         try:
-            skip_inner = close_gap.load_state(self._close_gap_asset_id()).state != "off"
+            _cg = close_gap.load_state(self._close_gap_asset_id())
+            skip_inner = _cg.state != "off" or close_gap.return_pending(_cg)
         except Exception:
             skip_inner = False
         for side in ("buy", "sell"):
@@ -3509,6 +3511,7 @@ class BotLoop:
             "last_priced",
             "last_requote_at",
             "rails",
+            "fill_watermark",
         )
         with close_gap.STATE_LOCK:
             current = close_gap.load_state(new.asset_id)
@@ -3546,34 +3549,237 @@ class BotLoop:
             )
 
     @staticmethod
-    def _close_gap_side_due(state, side: str, target, edge, now: float) -> bool:
-        """Has this side's target moved far enough, and long enough ago?"""
+    def _close_gap_moved_enough(state, side: str, target, edge) -> bool:
+        """Has this side's target moved at least the requote step?"""
         try:
             raw = (state.last_priced or {}).get(side)
             base = Decimal(str(raw)) if raw is not None else Decimal(str(edge))
             step_bps = Decimal(str(getattr(cfg, "CLOSE_GAP_REQUOTE_STEP_BPS", 50)))
-            cooldown = float(getattr(cfg, "REQUOTE_COOLDOWN_SECS", 60) or 0)
-            last = float((state.last_requote_at or {}).get(side, 0.0) or 0.0)
+            if not base.is_finite() or base <= 0:
+                return False
+            moved_bps = abs(Decimal(str(target)) - base) / base * Decimal("10000")
         except (ArithmeticError, TypeError, ValueError):
             return False
-        if not base.is_finite() or base <= 0:
+        return moved_bps >= step_bps
+
+    @staticmethod
+    def _close_gap_cooled_down(state, side: str, now: float) -> bool:
+        try:
+            cooldown = float(getattr(cfg, "REQUOTE_COOLDOWN_SECS", 60) or 0)
+            last = float((state.last_requote_at or {}).get(side, 0.0) or 0.0)
+        except (TypeError, ValueError):
             return False
-        moved_bps = abs(Decimal(target) - base) / base * Decimal("10000")
-        return moved_bps >= step_bps and (now - last) >= cooldown
+        return (now - last) >= cooldown
+
+    @classmethod
+    def _close_gap_side_due(cls, state, side: str, target, edge, now: float) -> bool:
+        """Has this side's target moved far enough, and long enough ago?"""
+        return cls._close_gap_moved_enough(
+            state, side, target, edge
+        ) and cls._close_gap_cooled_down(state, side, now)
+
+    def _close_gap_requotes_possible(self) -> bool:
+        """Could an inner requote run? The requote phase's global gates.
+
+        Progress only advances while the inner tier can actually follow it.
+        """
+        try:
+            if not bool(getattr(cfg, "AUTO_REQUOTE", False)):
+                return False
+            if self._bootstrap_campaign_blocks_follow_mutations():
+                return False
+            if self._recovery_is_active():
+                return False
+            if getattr(self, "_graceful_in_progress", False):
+                return False
+            if self.coin_manager.is_busy():
+                return False
+            stale_streak = int(self._recovery_state.get("wallet_stale_streak", 0))
+            stale_limit = getattr(cfg, "WALLET_STALE_CREATE_LIMIT", 3)
+            if getattr(self, "_wallet_sync_stale_cycle", False) and (
+                stale_streak >= stale_limit
+            ):
+                return False
+        except Exception:
+            return False
+        return True
+
+    @staticmethod
+    def _close_gap_inner_count(side: str) -> int:
+        """How many inner-tier slots this side's ladder has."""
+        prefix = "BUY" if side == "buy" else "SELL"
+        try:
+            count = int(getattr(cfg, f"{prefix}_INNER_TIER_COUNT", 0) or 0)
+            if count <= 0:
+                n = int(getattr(cfg, f"MAX_ACTIVE_{prefix}_OFFERS", 0) or 0)
+                count = int(normalize_tier_counts(n)["inner"]) if n > 0 else 0
+        except (ArithmeticError, KeyError, TypeError, ValueError):
+            return 0
+        return max(0, count)
+
+    @staticmethod
+    def _close_gap_inner_fully_priced(requote_result) -> bool:
+        """Did this inner-only requote cover the whole inner tier?
+
+        Children are staged next to their parents, so a created child is the
+        side's new price even while its parent's cancel is proof-gated. A
+        partial batch leaves the side due so the next cycle finishes it.
+        """
+        if isinstance(requote_result, list):
+            return bool(requote_result)
+        if not isinstance(requote_result, dict):
+            return False
+        if requote_result.get("tier_filter_drained"):
+            return True
+        offers = requote_result.get("offers", []) or []
+        try:
+            wanted = int(
+                requote_result.get(
+                    "original_target_count", requote_result.get("target_count", 0)
+                )
+                or 0
+            )
+        except (TypeError, ValueError):
+            return False
+        return bool(offers) and len(offers) >= wanted
+
+    def _close_gap_check_recorded_fills(self, state, *, now: float):
+        """Pause on inner fills recorded since the watermark, by any path.
+
+        Cycle fill detection pauses at once (``_close_gap_on_fills``); this
+        catches fills recorded elsewhere (startup recovery, cancel-retry
+        reconciliation). Returns the state to continue the cycle with, or
+        None when the record changed underneath (act next refresh).
+        """
+        if state.state not in ("running", "holding"):
+            return state
+        asset_id = state.asset_id
+        fills = []
+        try:
+            if state.fill_watermark is None:
+                new = close_gap.with_fill_watermark(
+                    state, database.get_max_fill_id(asset_id)
+                )
+            else:
+                fills = database.get_inner_fills_after(asset_id, state.fill_watermark)
+                if not fills:
+                    return state
+                new = close_gap.with_fill_watermark(
+                    state, max(int(fill["fill_id"]) for fill in fills)
+                )
+        except Exception as exc:
+            log_event(
+                "warning",
+                "close_gap_recorded_fill_check_failed",
+                f"Close the Gap could not check recorded fills: {exc}",
+            )
+            return state
+        if fills:
+            fill = fills[-1]
+            side = str(fill.get("side") or "").lower()
+            try:
+                price = Decimal(str(fill.get("price_xch")))
+            except (ArithmeticError, TypeError, ValueError):
+                price = Decimal("0")
+            new = close_gap.record_inner_fill(new, side=side, price=price, at=now)
+        if not self._close_gap_store(new, loaded=state):
+            return None
+        if fills:
+            log_event(
+                "info",
+                "close_gap_paused_on_fill",
+                f"Close the Gap paused: inner {side} offer filled at {price:.8f}",
+                data={"side": side, "price": str(price), "source": "recorded"},
+            )
+        return self._close_gap_state
+
+    def _close_gap_decided(self, mode: str, sides) -> None:
+        stored = getattr(self, "_close_gap_state", None)
+        self._close_gap_requote_sides = list(sides)
+        self._close_gap_decision = (
+            {"mode": mode, "state": stored.state, "updated_at": stored.updated_at}
+            if sides and stored is not None
+            else None
+        )
+
+    def _close_gap_decision_current(self, decision) -> bool:
+        """Is the record still the one the requote decision was made on?"""
+        if not isinstance(decision, dict):
+            return False
+        with close_gap.STATE_LOCK:
+            current = close_gap.load_state(self._close_gap_asset_id())
+        if current.updated_at != decision.get("updated_at"):
+            return False
+        if decision.get("mode") == "return":
+            return current.state == "off"
+        return current.state in ("running", "holding")
+
+    def _close_gap_return_cycle(self, state, confidence, *, now: float) -> dict:
+        """Off, but inner offers may still sit at Close the Gap prices.
+
+        A side whose last price differs from the current normal edge by at
+        least the requote step gets one inner-only requote back to the edge;
+        a side already within the step is simply forgotten.
+        """
+        none = {"buy": None, "sell": None}
+        self._close_gap_targets = dict(none)
+        self._close_gap_push(None, None, refill_at_edge=False)
+        result = {"state": state.state, "targets": dict(none), "requote_sides": []}
+        edges = None
+        if close_gap.market_usable(confidence):
+            try:
+                edges = thin_market_edges(
+                    trusted_bid=getattr(confidence, "trusted_bid", None),
+                    trusted_ask=getattr(confidence, "trusted_ask", None),
+                    step_bps=getattr(cfg, "THIN_MARKET_EDGE_STEP_BPS", Decimal("10")),
+                )
+            except (ArithmeticError, TypeError, ValueError):
+                edges = None
+        if edges is None:
+            return result
+        new = state
+        sides = []
+        for side, edge in (("buy", edges[0]), ("sell", edges[1])):
+            if state.last_priced.get(side) is None:
+                continue
+            if not self._close_gap_moved_enough(state, side, edge, edge):
+                priced = dict(new.last_priced)
+                priced[side] = None
+                new = _dataclass_replace(new, last_priced=priced)
+            elif self._close_gap_cooled_down(state, side, now):
+                sides.append(side)
+        if not self._close_gap_store(new, loaded=state):
+            return result
+        self._close_gap_return_edges = {"buy": edges[0], "sell": edges[1]}
+        self._close_gap_decided("return", sides)
+        if sides:
+            log_event(
+                "info",
+                "close_gap_returning_to_edge",
+                "Close the Gap is off: returning the "
+                + " and ".join(sides)
+                + " inner tier to the normal edge",
+            )
+        result["requote_sides"] = list(sides)
+        return result
 
     def _close_gap_cycle(self, confidence, *, now: float) -> dict:
         """Advance Close the Gap and tell the offer manager the inner prices.
 
         Runs inside the market refresh. It only decides: sides whose inner
         tier should be requoted are stored in ``_close_gap_requote_sides``
+        (with the record they were decided on in ``_close_gap_decision``)
         for the requote phase, which owns the wallet effects.
         """
         self._close_gap_requote_sides = []
+        self._close_gap_decision = None
         previous = dict(
             getattr(self, "_close_gap_targets", None) or {"buy": None, "sell": None}
         )
         thin = bool(getattr(cfg, "THIN_MARKET_MODE", False))
         state = self._close_gap_load()
+        if thin and close_gap.return_pending(state):
+            return self._close_gap_return_cycle(state, confidence, now=now)
         if not thin or state.state == "off":
             self._close_gap_targets = {"buy": None, "sell": None}
             self._close_gap_push(None, None, refill_at_edge=False)
@@ -3582,6 +3788,11 @@ class BotLoop:
                 "targets": {"buy": None, "sell": None},
                 "requote_sides": [],
             }
+
+        loaded = state
+        state = self._close_gap_check_recorded_fills(state, now=now)
+        if state is None:
+            return {"state": loaded.state, "targets": previous, "requote_sides": []}
 
         usable = close_gap.market_usable(confidence)
         edges = None
@@ -3597,7 +3808,8 @@ class BotLoop:
         new = close_gap.tick(
             state,
             now=now,
-            bot_running=bool(getattr(self, "_running", False)),
+            bot_running=bool(getattr(self, "_running", False))
+            and self._close_gap_requotes_possible(),
             market_usable=usable and edges is not None,
         )
 
@@ -3614,6 +3826,13 @@ class BotLoop:
                 )
             return {"state": new.state, "targets": previous, "requote_sides": []}
 
+        def _held(side):
+            raw = (state.last_priced or {}).get(side)
+            try:
+                return Decimal(str(raw)) if raw is not None else previous.get(side)
+            except (ArithmeticError, TypeError, ValueError):
+                return previous.get(side)
+
         buy_edge, sell_edge = edges
         buy, sell, rails = close_gap.inner_targets(
             bid_edge=buy_edge,
@@ -3626,6 +3845,8 @@ class BotLoop:
             ),
             hard_min=Decimal(str(getattr(cfg, "HARD_MIN_PRICE_XCH", "0") or "0")),
             hard_max=Decimal(str(getattr(cfg, "HARD_MAX_PRICE_XCH", "0") or "0")),
+            hold_buy=_held("buy"),
+            hold_sell=_held("sell"),
         )
         new = close_gap.with_rails(new, rails)
         if new.state == "running" and rails.get("buy") and rails.get("sell"):
@@ -3651,25 +3872,50 @@ class BotLoop:
         targets = {"buy": buy, "sell": sell}
         self._close_gap_targets = dict(targets)
         self._close_gap_push(buy, sell, refill_at_edge=new.state == "paused")
-        self._close_gap_requote_sides = sides
+        self._close_gap_decided("tighten", sides)
         return {"state": new.state, "targets": targets, "requote_sides": list(sides)}
 
-    def _close_gap_mark_requoted(self, side: str, *, priced: bool) -> None:
-        """Record that this side's inner tier was (or tried to be) repriced."""
-        target = (getattr(self, "_close_gap_targets", None) or {}).get(side)
-        if target is None:
-            return
+    def _close_gap_mark_requoted(
+        self, side: str, *, priced: bool, mode: Optional[str] = None
+    ) -> None:
+        """Record that this side's inner tier was (or tried to be) repriced.
+
+        ``mode`` is the decision that ran: "tighten" (priced at the Close the
+        Gap target) or "return" (priced back at the normal edge). A drift
+        requote passes None: off means it priced the inner tier at the edge.
+        """
         try:
             state = self._close_gap_load()
-            if state.state == "off":
-                return
+            if mode is None:
+                mode = "return" if state.state == "off" else "tighten"
             now = time.time()
-            if priced:
-                new = close_gap.with_priced(state, side, target, now)
+            if mode == "return":
+                if state.last_priced.get(side) is None:
+                    return
+                edge = (getattr(self, "_close_gap_return_edges", None) or {}).get(side)
+                if not priced:
+                    requoted = dict(state.last_requote_at)
+                    requoted[side] = now
+                    new = _dataclass_replace(state, last_requote_at=requoted)
+                elif state.state == "off":
+                    new = close_gap.with_cleared_priced(state, side, now)
+                elif edge is not None:
+                    # Restarted meanwhile: the inner tier now sits at the edge.
+                    new = close_gap.with_priced(state, side, edge, now)
+                else:
+                    return
             else:
-                requoted = dict(state.last_requote_at)
-                requoted[side] = now
-                new = _dataclass_replace(state, last_requote_at=requoted)
+                # Recorded even if the operator stopped it meanwhile: the
+                # inner tier is at this price and is owed a return to the edge.
+                target = (getattr(self, "_close_gap_targets", None) or {}).get(side)
+                if target is None:
+                    return
+                if priced:
+                    new = close_gap.with_priced(state, side, target, now)
+                else:
+                    requoted = dict(state.last_requote_at)
+                    requoted[side] = now
+                    new = _dataclass_replace(state, last_requote_at=requoted)
             self._close_gap_store(new, loaded=state)
         except Exception as exc:
             log_event(
@@ -3701,6 +3947,7 @@ class BotLoop:
         if not self._close_gap_store(new, loaded=state):
             return
         self._close_gap_requote_sides = []
+        self._close_gap_decision = None
         targets = getattr(self, "_close_gap_targets", None) or {}
         if targets.get("buy") is not None or targets.get("sell") is not None:
             # Refill the slot that just filled at the normal edge right away.
@@ -3727,13 +3974,26 @@ class BotLoop:
 
         Called from the requote phase after the normal drift requotes, so the
         same global gates already passed; the per-side gates are repeated.
+        The record is re-read first: a Stop, Resume or fill since the
+        decision cancels it (a return to the edge runs only while still off).
         """
         sides = list(getattr(self, "_close_gap_requote_sides", None) or [])
+        decision = getattr(self, "_close_gap_decision", None)
         self._close_gap_requote_sides = []
+        self._close_gap_decision = None
         if not sides or not bool(getattr(cfg, "THIN_MARKET_MODE", False)):
             return
+        mode = (decision or {}).get("mode", "tighten")
         budget = float(getattr(cfg, "REQUOTE_TIME_BUDGET_SECS", 30) or 30)
         for side in sides:
+            if not self._close_gap_decision_current(decision):
+                log_event(
+                    "info",
+                    "close_gap_requote_superseded",
+                    "Close the Gap changed since this requote was decided; "
+                    "skipping it",
+                )
+                return
             if not self._config_enables_side(side):
                 continue
             if (
@@ -3786,26 +4046,25 @@ class BotLoop:
                     self._get_probe_price_boundary(side) if side == "sell" else None
                 ),
                 live_offer_ids=(current_buy_ids if side == "buy" else current_sell_ids),
-                max_offers=getattr(cfg, "CYCLE_MAX_CANCELS", 6),
+                # The whole inner tier in one pass, so no inner offer is
+                # left behind at the old price.
+                max_offers=max(
+                    int(getattr(cfg, "CYCLE_MAX_CANCELS", 6) or 0),
+                    self._close_gap_inner_count(side),
+                ),
                 allowed_tiers={"inner"},
                 force_cancel_storm=False,
                 market_confidence=self._market_confidence_result,
             )
             new_offers = []
-            priced = False
             if isinstance(requote_result, dict):
                 new_offers = requote_result.get("offers", []) or []
-                replaced = int(requote_result.get("replaced_count", 0) or 0)
-                lineage = int(requote_result.get("lineage_pending_count", 0) or 0)
-                priced = (
-                    (replaced > 0 or len(new_offers) > 0) and lineage == 0
-                ) or bool(requote_result.get("tier_filter_drained", False))
             elif isinstance(requote_result, list):
                 new_offers = requote_result
-                priced = bool(new_offers)
-            # Without progress only the attempt time is kept, so the cooldown
-            # spaces out retries and the price move stays visible.
-            self._close_gap_mark_requoted(side, priced=priced)
+            priced = self._close_gap_inner_fully_priced(requote_result)
+            # Without a full inner tier only the attempt time is kept, so the
+            # cooldown spaces out retries and the side stays due.
+            self._close_gap_mark_requoted(side, priced=priced, mode=mode)
             if new_offers:
                 self._requoted_this_cycle.add(side)
                 if getattr(cfg, "SPLASH_ENABLED", False):
@@ -6201,6 +6460,9 @@ class BotLoop:
         # no requote decision survives into a new session.
         self._close_gap_state = None
         self._close_gap_requote_sides = []
+        self._close_gap_decision = None
+        self._close_gap_targets = {"buy": None, "sell": None}
+        self._close_gap_return_edges = {}
 
         # Reset probe state to empty initial value (lock for thread safety)
         with self._probe_lock:

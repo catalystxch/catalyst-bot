@@ -16,6 +16,9 @@ ASK = D("0.000179449")
 STEP = D("10")
 
 
+FILLS = []
+
+
 def _store(monkeypatch):
     store = {}
     monkeypatch.setattr(
@@ -25,6 +28,17 @@ def _store(monkeypatch):
         database,
         "set_setting",
         lambda key, value: store.__setitem__(key, value) or True,
+    )
+    FILLS.clear()
+    monkeypatch.setattr(
+        database,
+        "get_max_fill_id",
+        lambda asset: max([f["fill_id"] for f in FILLS] or [0]),
+    )
+    monkeypatch.setattr(
+        database,
+        "get_inner_fills_after",
+        lambda asset, after, limit=50: [f for f in FILLS if f["fill_id"] > after],
     )
     return store
 
@@ -41,6 +55,9 @@ def _cfg(monkeypatch, *, thin=True):
         "HARD_MAX_PRICE_XCH": D("0"),
         "CYCLE_MAX_CANCELS": 6,
         "SPLASH_ENABLED": False,
+        "AUTO_REQUOTE": True,
+        "SELL_INNER_TIER_COUNT": 7,
+        "BUY_INNER_TIER_COUNT": 7,
     }
     for key, value in values.items():
         monkeypatch.setattr(bot_loop.cfg, key, value, raising=False)
@@ -68,7 +85,9 @@ def _targets(p):
     return buy, sell
 
 
-def _save(state="running", *, active=500.0, priced=None, requoted=None, at=0.0):
+def _save(
+    state="running", *, active=500.0, priced=None, requoted=None, at=0.0, mark=0
+):
     close_gap.save_state(
         close_gap.CloseGapState(
             asset_id=ASSET,
@@ -78,6 +97,7 @@ def _save(state="running", *, active=500.0, priced=None, requoted=None, at=0.0):
             last_priced=priced,
             last_requote_at=requoted,
             updated_at=at,
+            fill_watermark=mark,
         )
     )
 
@@ -90,8 +110,12 @@ class _Offers:
     def set_close_gap_inner_edges(self, buy, sell, *, refill_at_edge):
         self.edges.append((buy, sell, refill_at_edge))
 
+    result = None
+
     def requote_side(self, side, current_price, **kwargs):
         self.requotes.append((side, current_price, kwargs))
+        if self.result is not None:
+            return self.result
         return {"offers": [{"trade_id": "t"}], "replaced_count": 1, "target_count": 1}
 
 
@@ -103,7 +127,14 @@ def _loop(monkeypatch):
         should_enable_side=lambda side, mid: True,
     )
     loop.fill_tracker = SimpleNamespace(should_protect_side=lambda side: False)
-    loop.coin_manager = SimpleNamespace(snapshot_coins=lambda reason: None)
+    loop.coin_manager = SimpleNamespace(
+        snapshot_coins=lambda reason: None, is_busy=lambda: False
+    )
+    loop._bootstrap_campaign_blocks_follow_mutations = lambda: False
+    loop._recovery_is_active = lambda: False
+    loop._graceful_in_progress = False
+    loop._recovery_state = {}
+    loop._wallet_sync_stale_cycle = False
     loop.dexie_manager = None
     loop._emit_coin_update = lambda reason: None
     loop._running = True
@@ -442,3 +473,326 @@ def test_unchanged_state_is_not_rewritten_each_refresh(monkeypatch):
 
     assert writes == []
     assert loop.offer_manager.edges[-1] == (buy, sell, True)
+
+
+# ---- Stop / Restart return the inner tier to the edge (C3) ----------------
+
+
+def _edges():
+    return BID * (1 + STEP / 10000), ASK * (1 - STEP / 10000)
+
+
+def _tightened_then(monkeypatch, action):
+    """Run at p=0.5 with the inner tier priced there, then stop or restart."""
+    _store(monkeypatch)
+    _cfg(monkeypatch)
+    buy, sell = _targets("0.5")
+    _save(priced={"buy": str(buy), "sell": str(sell)}, at=1.0)
+    with close_gap.STATE_LOCK:
+        current = close_gap.load_state(ASSET)
+        if action == "stop":
+            new = close_gap.stop(current, now=NOW - 5)
+        else:
+            new = close_gap.start(
+                ASSET, 3600, now=NOW - 5, previous=current, fill_watermark=0
+            )
+        close_gap.save_state(new)
+    return buy, sell
+
+
+def test_stop_requotes_the_inner_tier_back_to_the_edge_once(monkeypatch):
+    _tightened_then(monkeypatch, "stop")
+    loop = _loop(monkeypatch)
+
+    result = loop._close_gap_cycle(_confidence(), now=NOW)
+
+    assert result["state"] == "off"
+    assert result["requote_sides"] == ["buy", "sell"]
+    # Inner slots price from the normal edge (no Close the Gap prices).
+    assert loop.offer_manager.edges[-1] == (None, None, False)
+    loop._handle_close_gap_requotes(D("0.0001"), {"b1"}, {"s1"})
+    assert [r[0] for r in loop.offer_manager.requotes] == ["buy", "sell"]
+    assert all(r[2]["allowed_tiers"] == {"inner"} for r in loop.offer_manager.requotes)
+    saved = close_gap.load_state(ASSET)
+    assert saved.state == "off"
+    assert saved.last_priced == {"buy": None, "sell": None}
+
+    # Returned: off behaves exactly as before, no more requotes.
+    loop._requoted_this_cycle = set()
+    assert loop._close_gap_cycle(_confidence(), now=NOW + 120)["requote_sides"] == []
+    loop._handle_close_gap_requotes(D("0.0001"), {"b1"}, {"s1"})
+    assert len(loop.offer_manager.requotes) == 2
+
+
+def test_stop_with_a_partial_return_keeps_the_side_owed(monkeypatch):
+    _tightened_then(monkeypatch, "stop")
+    loop = _loop(monkeypatch)
+    loop.offer_manager.result = {
+        "offers": [{"trade_id": "t"}] * 6,
+        "replaced_count": 6,
+        "target_count": 7,
+        "original_target_count": 7,
+    }
+    loop._close_gap_cycle(_confidence(), now=NOW)
+    loop._handle_close_gap_requotes(D("0.0001"), {"b1"}, {"s1"})
+
+    saved = close_gap.load_state(ASSET)
+    assert saved.last_priced["buy"] is not None and saved.last_priced["sell"]
+    assert close_gap.return_pending(saved)
+    assert saved.last_requote_at["buy"] >= NOW
+
+
+def test_off_side_already_at_the_edge_is_forgotten_without_a_requote(monkeypatch):
+    _store(monkeypatch)
+    _cfg(monkeypatch)
+    buy_edge, sell_edge = _edges()
+    _save(
+        "off",
+        priced={"buy": str(buy_edge * D("1.001")), "sell": str(sell_edge)},
+    )
+    loop = _loop(monkeypatch)
+
+    assert loop._close_gap_cycle(_confidence(), now=NOW)["requote_sides"] == []
+    assert close_gap.load_state(ASSET).last_priced == {"buy": None, "sell": None}
+
+
+def test_restart_at_zero_requotes_tightened_inner_back_to_the_edge(monkeypatch):
+    _tightened_then(monkeypatch, "start")
+    loop = _loop(monkeypatch)
+    buy_edge, sell_edge = _edges()
+
+    result = loop._close_gap_cycle(_confidence(), now=NOW)
+
+    assert result["state"] == "running"
+    assert result["requote_sides"] == ["buy", "sell"]
+    loop._handle_close_gap_requotes(D("0.0001"), {"b1"}, {"s1"})
+    saved = close_gap.load_state(ASSET)
+    # Priced at the p~0 targets, i.e. (almost exactly) the normal edges.
+    for side, edge in (("buy", buy_edge), ("sell", sell_edge)):
+        price = D(saved.last_priced[side])
+        assert abs(price - edge) / edge < D("0.0001")
+
+
+def test_startup_baseline_ignores_inner_rows_while_a_return_is_pending(monkeypatch):
+    _tightened_then(monkeypatch, "stop")
+    seen = {}
+
+    def fake_rows(cat_asset_id=None):
+        seen["read"] = True
+        return [{"side": "buy", "price_xch": "0.00008", "tier": "inner"}]
+
+    monkeypatch.setattr(bot_loop, "get_open_offers", fake_rows)
+    monkeypatch.setattr(bot_loop.cfg, "MIN_EDGE_BPS", D("0"), raising=False)
+    loop = bot_loop.BotLoop.__new__(bot_loop.BotLoop)
+    loop._last_quoted_price = {"buy": D("1"), "sell": D("1")}
+    loop._ladder_grid_mid = {"buy": D("0"), "sell": D("0")}
+    loop._ladder_anchor_plain_mid = {"buy": D("0"), "sell": D("0")}
+    loop._get_thin_market_side_mid = lambda side: D("0.00005")
+
+    loop._apply_thin_market_startup_baseline(D("0.0001"))
+
+    # The tightened inner buy was skipped: the side falls back to its mid.
+    assert seen and loop._last_quoted_price["buy"] == D("0.00005")
+
+
+# ---- A requote decided before an operator change does not run (I1) --------
+
+
+def test_stop_after_decision_cancels_the_tightening_requote(monkeypatch):
+    _store(monkeypatch)
+    _cfg(monkeypatch)
+    buy, sell = _targets("0.5")
+    _save(priced={"buy": str(buy), "sell": str(sell * D("1.02"))})
+    loop = _loop(monkeypatch)
+    assert loop._close_gap_cycle(_confidence(), now=NOW)["requote_sides"] == ["sell"]
+
+    with close_gap.STATE_LOCK:
+        close_gap.save_state(close_gap.stop(close_gap.load_state(ASSET), now=NOW + 1))
+    loop._handle_close_gap_requotes(D("0.0001"), {"b1"}, {"s1"})
+
+    assert loop.offer_manager.requotes == []
+
+
+def test_restart_after_return_decision_cancels_the_return(monkeypatch):
+    _tightened_then(monkeypatch, "stop")
+    loop = _loop(monkeypatch)
+    assert loop._close_gap_cycle(_confidence(), now=NOW)["requote_sides"]
+
+    with close_gap.STATE_LOCK:
+        current = close_gap.load_state(ASSET)
+        close_gap.save_state(
+            close_gap.start(ASSET, 3600, now=NOW + 1, previous=current)
+        )
+    loop._handle_close_gap_requotes(D("0.0001"), {"b1"}, {"s1"})
+
+    assert loop.offer_manager.requotes == []
+
+
+def test_stop_during_a_tightening_requote_leaves_the_return_owed(monkeypatch):
+    _store(monkeypatch)
+    _cfg(monkeypatch)
+    buy, sell = _targets("0.5")
+    _save(priced={"buy": str(buy), "sell": str(sell * D("1.02"))})
+    loop = _loop(monkeypatch)
+    loop._close_gap_cycle(_confidence(), now=NOW)
+    real = loop.offer_manager.requote_side
+
+    def requote_then_stopped(side, price, **kwargs):
+        out = real(side, price, **kwargs)
+        with close_gap.STATE_LOCK:
+            close_gap.save_state(
+                close_gap.stop(close_gap.load_state(ASSET), now=NOW + 1)
+            )
+        return out
+
+    loop.offer_manager.requote_side = requote_then_stopped
+    loop._handle_close_gap_requotes(D("0.0001"), {"b1"}, {"s1"})
+
+    saved = close_gap.load_state(ASSET)
+    assert saved.state == "off"
+    assert saved.last_priced["sell"] == str(sell)
+    assert close_gap.return_pending(saved)
+
+
+# ---- Fills recorded outside fill detection pause it (I2) -------------------
+
+
+def test_recorded_inner_fill_after_the_watermark_pauses(monkeypatch):
+    _store(monkeypatch)
+    _cfg(monkeypatch)
+    FILLS.append({"fill_id": 3, "side": "buy", "price_xch": "0.00005"})
+    _save(mark=3)
+    loop = _loop(monkeypatch)
+    assert loop._close_gap_cycle(_confidence(), now=NOW)["state"] == "running"
+
+    # Startup recovery / cancel-retry reconciliation recorded a new fill.
+    FILLS.append({"fill_id": 4, "side": "sell", "price_xch": "0.00015"})
+    result = loop._close_gap_cycle(_confidence(), now=NOW + 30)
+
+    assert result["state"] == "paused"
+    assert result["requote_sides"] == []
+    saved = close_gap.load_state(ASSET)
+    assert saved.last_fill["side"] == "sell"
+    assert saved.last_fill["price"] == "0.00015"
+    assert saved.fill_watermark == 4
+    assert loop.offer_manager.edges[-1][2] is True  # refill at the edge
+
+
+def test_missing_watermark_starts_at_the_current_highest_fill(monkeypatch):
+    _store(monkeypatch)
+    _cfg(monkeypatch)
+    FILLS.append({"fill_id": 9, "side": "buy", "price_xch": "0.00005"})
+    _save(mark=None)
+    loop = _loop(monkeypatch)
+
+    assert loop._close_gap_cycle(_confidence(), now=NOW)["state"] == "running"
+    assert close_gap.load_state(ASSET).fill_watermark == 9
+
+
+# ---- The whole inner tier per step (I5) ------------------------------------
+
+
+def test_inner_requote_covers_the_whole_inner_tier(monkeypatch):
+    _store(monkeypatch)
+    _cfg(monkeypatch)
+    buy, sell = _targets("0.5")
+    _save(priced={"buy": str(buy), "sell": str(sell * D("1.02"))})
+    loop = _loop(monkeypatch)
+    loop.offer_manager.result = {
+        "offers": [{"trade_id": "t"}] * 6,
+        "replaced_count": 6,
+        "target_count": 7,
+        "original_target_count": 7,
+        "lineage_pending_count": 6,
+    }
+    loop._close_gap_cycle(_confidence(), now=NOW)
+    loop._handle_close_gap_requotes(D("0.0001"), {"b1"}, {"s1"})
+
+    assert loop.offer_manager.requotes[0][2]["max_offers"] >= 7
+    saved = close_gap.load_state(ASSET)
+    # Only 6 of 7 inner offers moved: still due once the cooldown passes.
+    assert saved.last_priced["sell"] == str(sell * D("1.02"))
+    assert saved.last_requote_at["sell"] >= NOW
+
+    loop.offer_manager.result = dict(
+        loop.offer_manager.result, offers=[{"trade_id": "t"}] * 7, replaced_count=7
+    )
+    loop._requoted_this_cycle = set()
+    # The attempt was stamped with wall-clock time; start the next cycle past
+    # the cooldown from it, with progress unchanged (bot stopped meanwhile).
+    later = saved.last_requote_at["sell"] + 61
+    loop._close_gap_state = None
+    assert loop._close_gap_cycle(_confidence(), now=later)["requote_sides"] == ["sell"]
+    loop._handle_close_gap_requotes(D("0.0001"), {"b1"}, {"s1"})
+    assert len(loop.offer_manager.requotes) == 2
+    assert close_gap.load_state(ASSET).last_priced["sell"] == str(sell)
+
+
+# ---- Progress only advances when inner requotes can happen -----------------
+
+
+def test_progress_freezes_while_requotes_are_blocked(monkeypatch):
+    _store(monkeypatch)
+    _cfg(monkeypatch)
+    _save(active=0.0)
+    loop = _loop(monkeypatch)
+    loop._close_gap_cycle(_confidence(), now=NOW)
+
+    monkeypatch.setattr(bot_loop.cfg, "AUTO_REQUOTE", False)
+    loop._close_gap_cycle(_confidence(), now=NOW + 30)
+    assert close_gap.load_state(ASSET).active_seconds == 0.0
+
+    monkeypatch.setattr(bot_loop.cfg, "AUTO_REQUOTE", True)
+    loop.coin_manager.is_busy = lambda: True
+    loop._close_gap_cycle(_confidence(), now=NOW + 60)
+    assert close_gap.load_state(ASSET).active_seconds == 0.0
+
+    loop.coin_manager.is_busy = lambda: False
+    loop._recovery_is_active = lambda: True
+    loop._close_gap_cycle(_confidence(), now=NOW + 90)
+    assert close_gap.load_state(ASSET).active_seconds == 0.0
+
+    loop._recovery_is_active = lambda: False
+    loop._wallet_sync_stale_cycle = True
+    loop._recovery_state = {"wallet_stale_streak": 5}
+    loop._close_gap_cycle(_confidence(), now=NOW + 120)
+    assert close_gap.load_state(ASSET).active_seconds == 0.0
+
+    loop._wallet_sync_stale_cycle = False
+    loop._close_gap_cycle(_confidence(), now=NOW + 150)
+    assert close_gap.load_state(ASSET).active_seconds == 30.0
+
+
+def test_crossing_step_holds_at_the_last_priced_targets(monkeypatch):
+    _store(monkeypatch)
+    _cfg(monkeypatch)
+    # Below the 10 bps clamp on purpose: the guard must still hold, not snap.
+    monkeypatch.setattr(bot_loop.cfg, "CLOSE_GAP_MIN_SPREAD_BPS", D("0"))
+    held_buy, held_sell = _targets("0.9")
+    _save(
+        "holding",
+        active=1000.0,
+        priced={"buy": str(held_buy), "sell": str(held_sell)},
+    )
+    loop = _loop(monkeypatch)
+
+    result = loop._close_gap_cycle(_confidence(), now=NOW)
+
+    assert result["targets"] == {"buy": held_buy, "sell": held_sell}
+    assert result["requote_sides"] == []
+
+
+def test_runtime_reset_clears_close_gap_caches():
+    loop = bot_loop.BotLoop.__new__(bot_loop.BotLoop)
+    loop._close_gap_targets = {"buy": D("1"), "sell": D("2")}
+    loop._close_gap_return_edges = {"buy": D("1")}
+    loop._close_gap_decision = {"mode": "tighten"}
+    loop._close_gap_requote_sides = ["buy"]
+    try:
+        loop._reset_runtime_state()
+    except Exception:
+        pass  # later, unrelated resets need a fully built loop
+    assert loop._close_gap_targets == {"buy": None, "sell": None}
+    assert loop._close_gap_return_edges == {}
+    assert loop._close_gap_decision is None
+    assert loop._close_gap_requote_sides == []

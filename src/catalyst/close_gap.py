@@ -183,7 +183,11 @@ def start(
 def resume(
     state: CloseGapState, *, now: float, fill_watermark: Optional[int] = None
 ) -> CloseGapState:
-    """Paused to running. Fills seen while paused do not pause it again."""
+    """Paused to running. Fills seen while paused do not pause it again.
+
+    ``fill_watermark`` is the highest fill id now recorded; None makes the
+    bot loop take the current highest on its next refresh.
+    """
     if state.state != "paused":
         return state
     return replace(
@@ -191,9 +195,7 @@ def resume(
         state="running",
         last_tick_at=now,
         updated_at=now,
-        fill_watermark=(
-            fill_watermark if fill_watermark is not None else state.fill_watermark
-        ),
+        fill_watermark=fill_watermark,
     )
 
 
