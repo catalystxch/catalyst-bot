@@ -5492,8 +5492,28 @@ class OfferManager:
         This creates a smooth orderbook: tight offers near mid price
         (where most fills happen) and wider offers at the extremes.
         """
+        thin_mode = bool(getattr(cfg, "THIN_MARKET_MODE", False))
+        cg_edge = (getattr(self, "_close_gap_inner_edges", None) or {}).get(side)
+        if (
+            cg_edge is not None
+            and thin_mode
+            and (
+                not getattr(self, "_close_gap_refill_at_edge", False)
+                or getattr(self, "_close_gap_requote_in_progress", False)
+            )
+            and self._classify_tier(slot, max_offers, side) == "inner"
+        ):
+            cg_price = thin_market_slot_price(
+                slot,
+                side,
+                cg_edge,
+                getattr(cfg, "THIN_MARKET_LADDER_DEPTH_BPS", Decimal("1000")),
+                max_offers,
+            )
+            if cg_price is not None:
+                return cg_price
         thin_edge = (getattr(self, "_thin_market_edges", None) or {}).get(side)
-        if thin_edge is not None and bool(getattr(cfg, "THIN_MARKET_MODE", False)):
+        if thin_edge is not None and thin_mode:
             # Thin-market ladders start at their outside-book edge and reach
             # a fixed depth from it; the midpoint spread does not apply.
             thin_price = thin_market_slot_price(
@@ -5525,6 +5545,27 @@ class OfferManager:
             self._thin_market_edges = {}
         else:
             self._thin_market_edges = {"buy": buy_edge, "sell": sell_edge}
+
+    def set_close_gap_inner_edges(
+        self,
+        buy: Optional[Decimal],
+        sell: Optional[Decimal],
+        *,
+        refill_at_edge: bool,
+    ) -> None:
+        """Record Close the Gap prices for the inner tier.
+
+        Both None clears them. With refill_at_edge, new inner offers keep
+        the outside-book edge price; only requotes use the Close the Gap
+        price.
+        """
+        edges = {}
+        if buy is not None:
+            edges["buy"] = buy
+        if sell is not None:
+            edges["sell"] = sell
+        self._close_gap_inner_edges = edges
+        self._close_gap_refill_at_edge = bool(refill_at_edge)
 
     def _interpolate_refill_price(
         self,
@@ -5821,7 +5862,20 @@ class OfferManager:
             ),
         )
 
-    def requote_side(
+    def requote_side(self, *args, **kwargs) -> List[Dict]:
+        """Requote one side; see _requote_side_impl for arguments.
+
+        Marks the requote as in progress so Close the Gap inner prices apply
+        even while refills are held at the edge.
+        """
+        previous = getattr(self, "_close_gap_requote_in_progress", False)
+        self._close_gap_requote_in_progress = True
+        try:
+            return self._requote_side_impl(*args, **kwargs)
+        finally:
+            self._close_gap_requote_in_progress = previous
+
+    def _requote_side_impl(
         self,
         side: str,
         current_price: Decimal,
