@@ -9,6 +9,7 @@ This module is pure apart from persisting its state as a JSON setting through
 from __future__ import annotations
 
 import json
+import threading
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from typing import Optional, Tuple
@@ -19,6 +20,10 @@ STATES = ("off", "running", "paused", "holding")
 MAX_DURATION_SECONDS = 30 * 86400
 # Longest gap one tick may credit (bot restarts and machine sleep are not progress).
 MAX_TICK_GAP_SECONDS = 120
+
+# Held around every read-compare-write of the persisted state (bot loop and
+# API), so an operator's start/stop/resume is never overwritten by the loop.
+STATE_LOCK = threading.Lock()
 
 _HELD_REASONS = ("holding_last_trusted_price", "using_manual_reference_price")
 

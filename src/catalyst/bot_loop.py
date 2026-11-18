@@ -79,7 +79,11 @@ from sniper import Sniper
 from boost_manager import BoostManager
 from market_intel import MarketIntel
 from market_toxicity import MarketToxicityGuard, ToxicityContext
-from ladder_sizing import thin_market_edges, thin_market_side_mid
+from ladder_sizing import (
+    normalize_tier_counts,
+    thin_market_edges,
+    thin_market_side_mid,
+)
 from market_runtime import OfferBookMarketRuntime
 from degraded_market import DegradedMarketController, DegradedMarketDecision
 from runtime_monitor import RuntimeMonitor
@@ -3371,9 +3375,11 @@ class BotLoop:
             if current_mid is None:
                 continue
             prices = []
+            side_rows = 0
             for row in rows:
                 if str(row.get("side") or "").lower() != side:
                     continue
+                side_rows += 1
                 if skip_inner and str(row.get("tier") or "").lower() == "inner":
                     continue
                 try:
@@ -3382,10 +3388,19 @@ class BotLoop:
                     continue
                 if price.is_finite() and price > 0:
                     prices.append(price)
+            offset = (
+                self._thin_market_first_mid_slot_offset(side, side_rows)
+                if skip_inner and prices
+                else Decimal("0")
+            )
             if prices and side == "buy":
-                quoted_mid = max(prices) / (Decimal("1") - inner_edge)
+                quoted_mid = (
+                    max(prices) / (Decimal("1") - offset) / (Decimal("1") - inner_edge)
+                )
             elif prices:
-                quoted_mid = min(prices) / (Decimal("1") + inner_edge)
+                quoted_mid = (
+                    min(prices) / (Decimal("1") + offset) / (Decimal("1") + inner_edge)
+                )
             else:
                 quoted_mid = current_mid
             self._last_quoted_price[side] = quoted_mid
@@ -3397,6 +3412,31 @@ class BotLoop:
                 f"{side} requote baseline set from the resumed ladder: "
                 f"{quoted_mid:.8f} (current side mid {current_mid:.8f})",
             )
+
+    @staticmethod
+    def _thin_market_first_mid_slot_offset(side: str, side_rows: int) -> Decimal:
+        """Distance from the edge of the first slot after the inner tier.
+
+        Matches ``thin_market_slot_price``: slot k sits depth*k/(n-1) from
+        the edge. Returns 0 when the ladder shape is unknown.
+        """
+        try:
+            prefix = "BUY" if side == "buy" else "SELL"
+            n = int(getattr(cfg, f"MAX_ACTIVE_{prefix}_OFFERS", 0) or 0)
+            if n <= 0:
+                n = int(side_rows or 0)
+            k = int(getattr(cfg, f"{prefix}_INNER_TIER_COUNT", 0) or 0)
+            if k <= 0:
+                k = normalize_tier_counts(n)["inner"]
+            depth = Decimal(
+                str(getattr(cfg, "THIN_MARKET_LADDER_DEPTH_BPS", "1000") or "0")
+            ) / Decimal("10000")
+        except (ArithmeticError, TypeError, ValueError):
+            return Decimal("0")
+        if n <= 1 or k <= 0 or depth <= 0:
+            return Decimal("0")
+        offset = depth * Decimal(min(k, n - 1)) / Decimal(n - 1)
+        return offset if offset < 1 else Decimal("0")
 
     def _sync_thin_market_edges(self, confidence) -> None:
         """Tell the offer manager where thin-market ladders currently start."""
@@ -3456,18 +3496,37 @@ class BotLoop:
         return state
 
     def _close_gap_store(self, new, *, loaded) -> bool:
-        """Save ``new`` unless the record changed since ``loaded`` was read."""
-        current = close_gap.load_state(new.asset_id)
-        if current.state != loaded.state or current.updated_at != loaded.updated_at:
-            self._close_gap_state = None
-            return False
-        if not close_gap.save_state(new):
-            log_event(
-                "warning",
-                "close_gap_save_failed",
-                "Could not save Close the Gap state",
-            )
-            return False
+        """Save ``new`` unless the record changed since ``loaded`` was read.
+
+        Nothing is written when only the tick time moved; the in-memory copy
+        keeps the stored ``updated_at`` so the next load still matches it.
+        """
+        fields = (
+            "state",
+            "duration_seconds",
+            "active_seconds",
+            "last_fill",
+            "last_priced",
+            "last_requote_at",
+            "rails",
+        )
+        with close_gap.STATE_LOCK:
+            current = close_gap.load_state(new.asset_id)
+            if current.state != loaded.state or current.updated_at != loaded.updated_at:
+                self._close_gap_state = None
+                return False
+            if all(getattr(new, f) == getattr(loaded, f) for f in fields):
+                self._close_gap_state = _dataclass_replace(
+                    new, updated_at=loaded.updated_at
+                )
+                return True
+            if not close_gap.save_state(new):
+                log_event(
+                    "warning",
+                    "close_gap_save_failed",
+                    "Could not save Close the Gap state",
+                )
+                return False
         self._close_gap_state = new
         return True
 

@@ -334,27 +334,111 @@ def test_inner_fill_switches_refill_to_the_edge_at_once(monkeypatch):
 
 
 def test_startup_baseline_ignores_tightened_inner_offers(monkeypatch):
+    from ladder_sizing import thin_market_slot_price
+
     _store(monkeypatch)
     _cfg(monkeypatch)
-    monkeypatch.setattr(bot_loop.cfg, "MIN_EDGE_BPS", D("3577"), raising=False)
+    min_edge = D("0.3577")
+    n, k, depth_bps = 20, 4, D("1000")
+    for key, value in {
+        "MIN_EDGE_BPS": D("3577"),
+        "MAX_ACTIVE_BUY_OFFERS": n,
+        "MAX_ACTIVE_SELL_OFFERS": n,
+        "BUY_INNER_TIER_COUNT": k,
+        "SELL_INNER_TIER_COUNT": k,
+        "THIN_MARKET_LADDER_DEPTH_BPS": depth_bps,
+    }.items():
+        monkeypatch.setattr(bot_loop.cfg, key, value, raising=False)
     _save()
-    monkeypatch.setattr(
-        bot_loop,
-        "get_open_offers",
-        lambda cat_asset_id=None: [
-            {"side": "buy", "price_xch": "0.00008", "tier": "inner"},
-            {"side": "buy", "price_xch": "0.0000452", "tier": "mid"},
-        ],
-    )
+    edges = {"buy": D("0.00004605"), "sell": D("0.00017927")}
+    rows = [
+        {"side": "buy", "price_xch": "0.00008", "tier": "inner"},
+        {"side": "sell", "price_xch": "0.00012", "tier": "inner"},
+    ]
+    for side, edge in edges.items():
+        for slot in range(k, k + 3):
+            price = thin_market_slot_price(slot, side, edge, depth_bps, n)
+            rows.append({"side": side, "price_xch": str(price), "tier": "mid"})
+    monkeypatch.setattr(bot_loop, "get_open_offers", lambda cat_asset_id=None: rows)
     loop = bot_loop.BotLoop.__new__(bot_loop.BotLoop)
     plain_mid = D("0.00011272")
     loop._last_quoted_price = {"buy": plain_mid, "sell": plain_mid}
     loop._ladder_grid_mid = {"buy": D("0"), "sell": D("0")}
     loop._ladder_anchor_plain_mid = {"buy": D("0"), "sell": D("0")}
-    current = D("0.0000452") / (1 - D("0.3577"))
-    loop._get_thin_market_side_mid = lambda side: current if side == "buy" else None
+    current = {
+        "buy": edges["buy"] / (1 - min_edge),
+        "sell": edges["sell"] / (1 + min_edge),
+    }
+    loop._get_thin_market_side_mid = lambda side: current[side]
 
     loop._apply_thin_market_startup_baseline(plain_mid)
 
-    baseline = loop._last_quoted_price["buy"]
-    assert abs(baseline - current) / current < D("0.003")
+    for side in ("buy", "sell"):
+        baseline = loop._last_quoted_price[side]
+        assert abs(baseline - current[side]) / current[side] < D("0.003")
+
+
+def test_operator_stop_between_read_and_save_is_not_overwritten(monkeypatch):
+    _store(monkeypatch)
+    _cfg(monkeypatch)
+    _save(active=0.0)
+    loop = _loop(monkeypatch)
+    real_load = close_gap.load_state
+    calls = {"n": 0}
+
+    def load_then_stopped(asset_id):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return real_load(asset_id)
+        # The operator's stop landed after the bot's first read.
+        stopped = close_gap.stop(real_load(asset_id), now=NOW + 1)
+        close_gap.save_state(stopped)
+        return stopped
+
+    monkeypatch.setattr(close_gap, "load_state", load_then_stopped)
+    result = loop._close_gap_cycle(_confidence(), now=NOW)
+
+    assert result["requote_sides"] == []
+    monkeypatch.setattr(close_gap, "load_state", real_load)
+    assert close_gap.load_state(ASSET).state == "off"
+    assert close_gap.STATE_LOCK.acquire(blocking=False)
+    close_gap.STATE_LOCK.release()
+
+
+def test_store_holds_the_shared_state_lock(monkeypatch):
+    _store(monkeypatch)
+    _cfg(monkeypatch)
+    _save(active=0.0)
+    loop = _loop(monkeypatch)
+    held = []
+    real_save = close_gap.save_state
+
+    def save_checking_lock(state):
+        held.append(close_gap.STATE_LOCK.locked())
+        return real_save(state)
+
+    monkeypatch.setattr(close_gap, "save_state", save_checking_lock)
+    loop._close_gap_cycle(_confidence(), now=NOW)
+    loop._close_gap_cycle(_confidence(), now=NOW + 30)
+
+    assert held and all(held)
+
+
+def test_unchanged_state_is_not_rewritten_each_refresh(monkeypatch):
+    store = _store(monkeypatch)
+    _cfg(monkeypatch)
+    buy, sell = _targets("0.5")
+    _save("paused", priced={"buy": str(buy), "sell": str(sell)})
+    loop = _loop(monkeypatch)
+    writes = []
+    monkeypatch.setattr(
+        database,
+        "set_setting",
+        lambda key, value: writes.append(key) or store.__setitem__(key, value) or True,
+    )
+
+    for i in range(3):
+        loop._close_gap_cycle(_confidence(), now=NOW + 30 * i)
+
+    assert writes == []
+    assert loop.offer_manager.edges[-1] == (buy, sell, True)
