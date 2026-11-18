@@ -85,9 +85,7 @@ def _targets(p):
     return buy, sell
 
 
-def _save(
-    state="running", *, active=500.0, priced=None, requoted=None, at=0.0, mark=0
-):
+def _save(state="running", *, active=500.0, priced=None, requoted=None, at=0.0, mark=0):
     close_gap.save_state(
         close_gap.CloseGapState(
             asset_id=ASSET,

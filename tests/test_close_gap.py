@@ -150,7 +150,9 @@ def test_load_and_save_failures_are_logged(monkeypatch):
     store = _store(monkeypatch)
     logged = []
     monkeypatch.setattr(
-        close_gap, "slog", lambda cat, msg, data=None, level="info": logged.append(level)
+        close_gap,
+        "slog",
+        lambda cat, msg, data=None, level="info": logged.append(level),
     )
     store[f"close_gap_state:{ASSET}"] = "{not json"
     assert close_gap.load_state(ASSET).state == "off"
@@ -341,15 +343,33 @@ def test_inner_fills_after_watermark_reads_the_fills_table(monkeypatch, tmp_path
                        trade_id, side, price_xch, size_xch, size_cat,
                        filled_at, cat_asset_id, tier, verification_status
                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (trade_id, side, "0.0001", "1", "10000",
-                 "2026-11-18 00:00:00", asset, tier, "legacy"),
+                (
+                    trade_id,
+                    side,
+                    "0.0001",
+                    "1",
+                    "10000",
+                    "2026-11-18 00:00:00",
+                    asset,
+                    tier,
+                    "legacy",
+                ),
             )
         conn.execute(
             """INSERT INTO offers (trade_id, side, price_xch, size_xch, size_cat,
                    tier, status, created_at, cat_asset_id)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            ("t-unknown-tier", "buy", "0.0001", "1", "10000", "inner", "filled",
-             "2026-11-18 00:00:00", ASSET),
+            (
+                "t-unknown-tier",
+                "buy",
+                "0.0001",
+                "1",
+                "10000",
+                "inner",
+                "filled",
+                "2026-11-18 00:00:00",
+                ASSET,
+            ),
         )
         conn.commit()
         assert db.get_max_fill_id(ASSET) == 5

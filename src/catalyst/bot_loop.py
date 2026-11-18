@@ -3990,8 +3990,7 @@ class BotLoop:
                 log_event(
                     "info",
                     "close_gap_requote_superseded",
-                    "Close the Gap changed since this requote was decided; "
-                    "skipping it",
+                    "Close the Gap changed since this requote was decided; skipping it",
                 )
                 return
             if not self._config_enables_side(side):

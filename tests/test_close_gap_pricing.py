@@ -171,12 +171,13 @@ def _requote_inner(monkeypatch, m, side, rows, slots):
     monkeypatch.setattr(
         database,
         "get_free_coins",
-        lambda wallet_type: [
-            {"designation": "tier_spare", "assigned_tier": "inner"}
-        ]
-        * 10,
+        lambda wallet_type: (
+            [{"designation": "tier_spare", "assigned_tier": "inner"}] * 10
+        ),
     )
-    monkeypatch.setattr(offer_manager, "_has_authoritative_coin_purpose", lambda c: True)
+    monkeypatch.setattr(
+        offer_manager, "_has_authoritative_coin_purpose", lambda c: True
+    )
     return m.requote_side(
         side, SELL_EDGE / D("1.001"), allowed_tiers={"inner"}, max_offers=7
     )
