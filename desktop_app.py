@@ -1940,6 +1940,10 @@ def _initialize_startup_ownership() -> dict:
         "UNRESOLVED_OPERATIONS",
         "TASK8_BINDING_CONFLICT",
         "REGISTRY_BLOCKED",
+        # A proof pass whose transition the registry denied re-labels the
+        # latch INVALID_LINEAGE. Re-running the same proof-only pass is safe:
+        # every transition is still re-authorized against the registry.
+        "INVALID_LINEAGE",
     }
     if (
         authorization.get("allowed") is False
@@ -1976,6 +1980,20 @@ def _initialize_startup_ownership() -> dict:
                 break
             if attempt + 1 < _LEGACY_STARTUP_RECOVERY_MAX_ATTEMPTS:
                 time.sleep(_LEGACY_STARTUP_RECOVERY_RETRY_DELAY_SECONDS)
+    if (
+        authorization.get("allowed") is False
+        and authorization.get("reason_code") == "LEASE_OWNED_BY_OTHER"
+    ):
+        # The dead predecessor's expired lease is retired only once the
+        # safety latch is resolved. When this startup's own recovery just
+        # resolved that latch, retire the lease now (same exact dead-owner
+        # and expiry proof) instead of requiring a second restart.
+        try:
+            retired = _retire_expired_dead_startup_lease()
+            if isinstance(retired, dict) and retired.get("retired") is True:
+                authorization = api_server.initialize_mutation_runtime()
+        except Exception:
+            pass
     return authorization
 
 

@@ -8237,6 +8237,69 @@ def test_desktop_retries_startup_after_persisted_reconciliation_conflict(
     ]
 
 
+def test_desktop_retries_startup_after_registry_denied_lineage_latch(monkeypatch):
+    """Live 2026-11-18: a proof pass denied by a lineage bug re-labelled the
+    latch INVALID_LINEAGE; after the fix, restart must rerun the proof pass
+    and then retire the dead predecessor's expired lease in the same start."""
+    import api_server
+
+    desktop_app = _import_desktop_app_without_rewrapping_pytest_streams(monkeypatch)
+    events = []
+    authorizations = iter(
+        [
+            {
+                "allowed": False,
+                "reason_code": "INVALID_LINEAGE",
+                "failed_check": "unresolved_operations",
+            },
+            {
+                "allowed": False,
+                "reason_code": "LEASE_OWNED_BY_OTHER",
+                "failed_check": "lease",
+            },
+            {"allowed": True, "reason_code": "", "failed_check": None},
+        ]
+    )
+    retirements = iter(
+        [
+            {"retired": False, "reason": "safety_latch_not_resolved"},
+            {"retired": True},
+        ]
+    )
+    monkeypatch.setattr(database, "init_database", lambda: events.append("database"))
+    monkeypatch.setattr(
+        desktop_app,
+        "_retire_expired_dead_startup_lease",
+        lambda: events.append("retire_lease") or next(retirements),
+    )
+    monkeypatch.setattr(
+        api_server,
+        "initialize_mutation_runtime",
+        lambda: events.append("authorize") or next(authorizations),
+    )
+    monkeypatch.setattr(
+        api_server,
+        "recover_legacy_startup_reservations",
+        lambda: (
+            events.append("reconciliation_recovery")
+            or {"examined": 1, "recovered": 1, "remaining": 0}
+        ),
+    )
+
+    result = desktop_app._initialize_startup_ownership()
+
+    assert result["allowed"] is True
+    assert events == [
+        "database",
+        "retire_lease",
+        "authorize",
+        "reconciliation_recovery",
+        "authorize",
+        "retire_lease",
+        "authorize",
+    ]
+
+
 def test_desktop_retries_startup_after_exact_sage_bulk_peer_rejection(
     monkeypatch,
 ):
