@@ -320,6 +320,8 @@ _MUTATING_API_ENDPOINTS = {
     "cat.api_cat_refresh",
     "cat.api_cat_select",
     "cat.api_deposit_advisory_allocate",
+    "close_gap.api_close_gap_resume",
+    "close_gap.api_close_gap_start",
     "coin_prep.api_coin_prep",
     "coin_prep.api_coin_prep_fee_approval",
     "coin_prep.api_coin_prep_fee_preview",
@@ -390,8 +392,7 @@ _CONTROL_WRITE_API_ENDPOINTS = {
     "api_open_data_folder",
     "api_open_external",
     "bot.api_bot_stop",
-    "close_gap.api_close_gap_resume",
-    "close_gap.api_close_gap_start",
+    # Risk-reducing, like bot.api_bot_stop: stays usable without the lease.
     "close_gap.api_close_gap_stop",
     "bot.api_shutdown",
     "coin_prep.api_coin_prep_cancel",

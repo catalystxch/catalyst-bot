@@ -17,6 +17,7 @@ from flask import Blueprint, jsonify, request
 import api_server
 import close_gap
 from config import cfg
+from super_log import slog
 
 bp = Blueprint("close_gap", __name__)
 
@@ -41,6 +42,20 @@ def _refuse(reason: str, status: int = 200):
     return jsonify({"success": False, "reason": reason}), status
 
 
+def _audit(action: str, state) -> None:
+    slog(
+        "CLOSE_GAP",
+        f"Close the Gap {action}: state={state.state}, "
+        f"duration_seconds={state.duration_seconds}",
+        {
+            "action": action,
+            "state": state.state,
+            "duration_seconds": state.duration_seconds,
+            "active_seconds": state.active_seconds,
+        },
+    )
+
+
 def _price_str(value) -> Optional[str]:
     if value is None:
         return None
@@ -56,6 +71,8 @@ def api_close_gap_start():
         bot = api_server.bot
         if bot is None or not getattr(bot, "_running", False):
             return _refuse("BOT_NOT_RUNNING")
+        if not _asset_id():
+            return _refuse("NO_ASSET")
         if not cfg.THIN_MARKET_MODE:
             return _refuse("THIN_MARKET_MODE_OFF")
         if not cfg.AUTO_REQUOTE:
@@ -67,14 +84,17 @@ def api_close_gap_start():
         raw = body.get("duration_seconds") if isinstance(body, dict) else None
         if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
             return _refuse("INVALID_DURATION")
+        asset = _asset_id()
         try:
             duration = float(raw)
-            with close_gap.STATE_LOCK:
-                state = close_gap.start(_asset_id(), duration, now=time.time())
-                if not close_gap.save_state(state):
-                    return _refuse("SAVE_FAILED", 500)
+            new_state = close_gap.start(asset, duration, now=time.time())
         except ValueError:
             return _refuse("INVALID_DURATION")
+        with close_gap.STATE_LOCK:
+            if not close_gap.save_state(new_state):
+                return _refuse("SAVE_FAILED", 500)
+        state = new_state
+        _audit("start", state)
         return jsonify({"success": True, "state": _state_dict(state)})
     except Exception as exc:
         return jsonify({"success": False, "reason": "ERROR", "error": str(exc)}), 500
@@ -90,6 +110,7 @@ def api_close_gap_resume():
             state = close_gap.resume(state, now=time.time())
             if not close_gap.save_state(state):
                 return _refuse("SAVE_FAILED", 500)
+        _audit("resume", state)
         return jsonify({"success": True, "state": _state_dict(state)})
     except Exception as exc:
         return jsonify({"success": False, "reason": "ERROR", "error": str(exc)}), 500
@@ -102,6 +123,7 @@ def api_close_gap_stop():
             state = close_gap.stop(close_gap.load_state(_asset_id()), now=time.time())
             if not close_gap.save_state(state):
                 return _refuse("SAVE_FAILED", 500)
+        _audit("stop", state)
         return jsonify({"success": True, "state": _state_dict(state)})
     except Exception as exc:
         return jsonify({"success": False, "reason": "ERROR", "error": str(exc)}), 500

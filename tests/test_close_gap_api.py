@@ -6,6 +6,7 @@ from decimal import Decimal
 from types import SimpleNamespace
 
 import pytest
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -54,7 +55,12 @@ def client(monkeypatch):
     api_server.app.testing = True
     api_server._rate_limit_log.clear()
     c = api_server.app.test_client()
-    yield c
+    with (
+        patch.object(api_server, "_ensure_mutation_runtime", return_value=None),
+        patch.object(api_server.mutation_gate, "enter_mutation", return_value="permit"),
+        patch.object(api_server.mutation_gate, "exit_mutation", return_value=True),
+    ):
+        yield c
     api_server._rate_limit_log.clear()
 
 
@@ -189,3 +195,38 @@ def test_state_without_bot_is_unavailable(client, monkeypatch):
     assert body["available"] is False
     assert body["inner_buy"] is None and body["inner_spread_pct"] is None
     assert body["state"]["state"] == "off"
+
+
+def test_start_and_resume_refused_when_gate_refuses(client):
+    blocked = api_server.mutation_gate.MutationBlocked(
+        "LEASE_UNAVAILABLE", "api:close_gap.api_close_gap_start"
+    )
+    with patch.object(api_server.mutation_gate, "enter_mutation", side_effect=blocked):
+        for path in ("/api/close-gap/start", "/api/close-gap/resume"):
+            resp = _post(client, path, {"duration_seconds": 3600})
+            assert resp.status_code in (403, 409, 423, 503), resp.status_code
+            assert resp.get_json().get("success") is not True
+    assert close_gap.load_state(ASSET).state == "off"
+
+
+def test_stop_works_without_the_lease(client):
+    _start(client)
+    blocked = api_server.mutation_gate.MutationBlocked("LEASE_UNAVAILABLE", "x")
+    with patch.object(api_server.mutation_gate, "enter_mutation", side_effect=blocked):
+        body = _post(client, "/api/close-gap/stop").get_json()
+    assert body["success"] is True
+
+
+def test_start_refused_without_asset(client, monkeypatch):
+    monkeypatch.setattr(cfg, "CAT_ASSET_ID", "  ", raising=False)
+    body = _start(client).get_json()
+    assert body["success"] is False and body["reason"] == "NO_ASSET"
+
+
+def test_save_failure_is_not_invalid_duration(client, monkeypatch):
+    def boom(_state):
+        raise ValueError("disk")
+
+    monkeypatch.setattr(close_gap, "save_state", boom)
+    body = _start(client).get_json()
+    assert body["success"] is False and body["reason"] != "INVALID_DURATION"
