@@ -10456,6 +10456,50 @@ class BotLoop:
             self._clear_alert("cancel_retries")
         return False
 
+    @staticmethod
+    def _only_submitted_cancels_await_proof() -> bool:
+        """True when every blocker is a cancel submitted and awaiting proof.
+
+        Between cycles no settlement worker is active, yet the loop settles
+        these proof-only at the start of each cycle (and defers lineage and
+        later mutations until they confirm). A refused UI write in that window
+        must not stop the bot (live, 2026-11-18 21:52).
+        """
+
+        import json
+
+        import database
+
+        latch = database.get_runtime_safety_latch()
+        blockers = database.get_unresolved_offer_operation_blockers()
+        if (
+            type(latch) is not dict
+            or latch.get("state") != "tripped"
+            or latch.get("reason_code") != "UNRESOLVED_OPERATIONS"
+            or type(blockers) is not list
+            or not blockers
+        ):
+            return False
+        blocker_ids = set()
+        for row in blockers:
+            if type(row) is not dict:
+                return False
+            operation_id = row.get("operation_id")
+            if (
+                type(operation_id) is not str
+                or not operation_id.startswith("cancel:")
+                or len(operation_id) != 71
+                or any(char not in "0123456789abcdef" for char in operation_id[7:])
+                or row.get("outcome") != "CANCEL_SUBMITTED_UNCONFIRMED"
+            ):
+                return False
+            blocker_ids.add(operation_id)
+        try:
+            latched_ids = set(json.loads(latch.get("blocking_operation_ids_json") or "[]"))
+        except (TypeError, ValueError):
+            return False
+        return bool(latched_ids) and latched_ids.issubset(blocker_ids)
+
     def can_defer_mutation_safety_stop(self, reason_code: str) -> bool:
         """Keep one exact cancel settlement worker alive behind a closed gate."""
 
@@ -10467,6 +10511,8 @@ class BotLoop:
         if not callable(getter):
             return False
         try:
+            if self._only_submitted_cancels_await_proof():
+                return True
             operation_id = getter()
             if (
                 type(operation_id) is not str
