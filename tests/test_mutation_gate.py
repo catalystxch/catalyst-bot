@@ -8300,6 +8300,103 @@ def test_desktop_retries_startup_after_registry_denied_lineage_latch(monkeypatch
     ]
 
 
+def test_desktop_resolves_latch_behind_dead_predecessor_lease(monkeypatch):
+    """Live 2026-11-18 22:20: a hard-killed bot left a submitted cancel and
+    its lease; startup reported only the lease, skipped the proof pass, and
+    the lease could not retire behind the tripped latch."""
+    import api_server
+
+    desktop_app = _import_desktop_app_without_rewrapping_pytest_streams(monkeypatch)
+    events = []
+    authorizations = iter(
+        [
+            {
+                "allowed": False,
+                "reason_code": "LEASE_OWNED_BY_OTHER",
+                "failed_check": "lease",
+            },
+            {"allowed": True, "reason_code": "", "failed_check": None},
+        ]
+    )
+    retirements = iter(
+        [
+            {"retired": False, "reason": "safety_latch_not_resolved"},
+            {"retired": False, "reason": "safety_latch_not_resolved"},
+            {"retired": True},
+        ]
+    )
+    monkeypatch.setattr(database, "init_database", lambda: events.append("database"))
+    monkeypatch.setattr(
+        desktop_app,
+        "_retire_expired_dead_startup_lease",
+        lambda: events.append("retire_lease") or next(retirements),
+    )
+    monkeypatch.setattr(
+        desktop_app, "_startup_lease_owner_proven_dead", lambda: True
+    )
+    monkeypatch.setattr(
+        api_server,
+        "initialize_mutation_runtime",
+        lambda: events.append("authorize") or next(authorizations),
+    )
+    monkeypatch.setattr(
+        api_server,
+        "recover_legacy_startup_reservations",
+        lambda: (
+            events.append("proof_pass")
+            or {"examined": 1, "recovered": 1, "remaining": 0}
+        ),
+    )
+
+    result = desktop_app._initialize_startup_ownership()
+
+    assert result["allowed"] is True
+    assert events == [
+        "database",
+        "retire_lease",
+        "authorize",
+        "retire_lease",
+        "proof_pass",
+        "retire_lease",
+        "authorize",
+    ]
+
+
+def test_desktop_skips_proof_pass_when_lease_owner_may_be_alive(monkeypatch):
+    import api_server
+
+    desktop_app = _import_desktop_app_without_rewrapping_pytest_streams(monkeypatch)
+    events = []
+    monkeypatch.setattr(database, "init_database", lambda: None)
+    monkeypatch.setattr(
+        desktop_app,
+        "_retire_expired_dead_startup_lease",
+        lambda: {"retired": False, "reason": "safety_latch_not_resolved"},
+    )
+    monkeypatch.setattr(
+        desktop_app, "_startup_lease_owner_proven_dead", lambda: False
+    )
+    monkeypatch.setattr(
+        api_server,
+        "initialize_mutation_runtime",
+        lambda: {
+            "allowed": False,
+            "reason_code": "LEASE_OWNED_BY_OTHER",
+            "failed_check": "lease",
+        },
+    )
+    monkeypatch.setattr(
+        api_server,
+        "recover_legacy_startup_reservations",
+        lambda: events.append("proof_pass") or {},
+    )
+
+    result = desktop_app._initialize_startup_ownership()
+
+    assert result["allowed"] is False
+    assert events == []
+
+
 def test_desktop_retries_startup_after_exact_sage_bulk_peer_rejection(
     monkeypatch,
 ):

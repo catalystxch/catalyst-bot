@@ -1990,11 +1990,45 @@ def _initialize_startup_ownership() -> dict:
         # and expiry proof) instead of requiring a second restart.
         try:
             retired = _retire_expired_dead_startup_lease()
+            if (
+                isinstance(retired, dict)
+                and retired.get("retired") is not True
+                and retired.get("reason") == "safety_latch_not_resolved"
+                and _startup_lease_owner_proven_dead()
+            ):
+                # A hard-killed predecessor can leave both a submitted cancel
+                # and its lease: the lease retires only after the latch
+                # resolves, while the proof pass that resolves it was skipped
+                # because the lease was the reported blocker. Run the same
+                # proof-only pass (owner proven dead), then retire.
+                api_server.recover_legacy_startup_reservations()
+                retired = _retire_expired_dead_startup_lease()
             if isinstance(retired, dict) and retired.get("retired") is True:
                 authorization = api_server.initialize_mutation_runtime()
+                authorization = _recover_startup_publication_claims(
+                    api_server, authorization
+                )
         except Exception:
             pass
     return authorization
+
+
+def _startup_lease_owner_proven_dead() -> bool:
+    """True only when the durable lease owner process is proven gone."""
+
+    try:
+        from database import get_runtime_mutation_lease
+        from mutation_gate import pid_liveness
+
+        lease = get_runtime_mutation_lease()
+        owner_pid = int(lease.get("owner_pid") or 0)
+        if not bool(lease.get("active")) or owner_pid <= 0 or owner_pid == os.getpid():
+            return False
+        return (
+            pid_liveness(owner_pid, str(lease.get("owner_host") or "")) is False
+        )
+    except Exception:
+        return False
 
 
 def _authorize_desktop_startup() -> bool:
