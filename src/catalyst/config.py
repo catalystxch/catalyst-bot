@@ -369,6 +369,10 @@ class Config:
         self.THIN_MARKET_LADDER_DEPTH_BPS = _decimal(
             "THIN_MARKET_LADDER_DEPTH_BPS", "1000"
         )
+        # Close the Gap: the narrowest total spread (bps) the inner slots may
+        # reach, and how far a target must move (bps) before it is requoted.
+        self.CLOSE_GAP_MIN_SPREAD_BPS = _decimal("CLOSE_GAP_MIN_SPREAD_BPS", "100")
+        self.CLOSE_GAP_REQUOTE_STEP_BPS = _decimal("CLOSE_GAP_REQUOTE_STEP_BPS", "50")
         # Operator's starting price (XCH per CAT) for a token with no usable
         # outside book and no price history. 0 = not set.
         _manual_reference_price = _decimal("MANUAL_REFERENCE_PRICE", "0")
@@ -1087,6 +1091,8 @@ class Config:
         "THIN_MARKET_MODE",
         "THIN_MARKET_EDGE_STEP_BPS",
         "THIN_MARKET_LADDER_DEPTH_BPS",
+        "CLOSE_GAP_MIN_SPREAD_BPS",
+        "CLOSE_GAP_REQUOTE_STEP_BPS",
         "MANUAL_REFERENCE_PRICE",
         "MINIMUM_PROFIT_XCH",
         "EXPECTED_CANCEL_REQUOTES",
