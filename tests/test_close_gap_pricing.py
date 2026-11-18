@@ -60,14 +60,16 @@ def test_close_gap_edges_ignored_outside_thin_market_mode(monkeypatch):
     assert m._get_ladder_price(0, "sell", MID, HALF, 24) == plain
 
 
-def test_requote_side_flag_set_during_and_restored(mgr):
+def test_requote_side_flag_set_during_and_restored(mgr, monkeypatch):
+    import offer_manager
+
     seen = []
 
-    def fake_impl(*args, **kwargs):
+    def fake_get_open_offers(*args, **kwargs):
         seen.append(mgr._close_gap_requote_in_progress)
         raise RuntimeError("boom")
 
-    mgr._requote_side_impl = fake_impl
+    monkeypatch.setattr(offer_manager, "get_open_offers", fake_get_open_offers)
     mgr._close_gap_requote_in_progress = False
     with pytest.raises(RuntimeError):
         mgr.requote_side("buy", D("1"))

@@ -5862,20 +5862,7 @@ class OfferManager:
             ),
         )
 
-    def requote_side(self, *args, **kwargs) -> List[Dict]:
-        """Requote one side; see _requote_side_impl for arguments.
-
-        Marks the requote as in progress so Close the Gap inner prices apply
-        even while refills are held at the edge.
-        """
-        previous = getattr(self, "_close_gap_requote_in_progress", False)
-        self._close_gap_requote_in_progress = True
-        try:
-            return self._requote_side_impl(*args, **kwargs)
-        finally:
-            self._close_gap_requote_in_progress = previous
-
-    def _requote_side_impl(
+    def requote_side(
         self,
         side: str,
         current_price: Decimal,
@@ -5908,345 +5895,361 @@ class OfferManager:
 
         Returns dict with offers, fully_replaced, replaced_count, target_count.
         """
-        del force_cancel_storm
-        # NOTE: _last_requote_time is set only when we actually do work (create or cancel).
-        # Early returns (no spares, create failed) intentionally leave it unchanged so the
-        # next cycle's cooldown check doesn't see a false "just requoted" timestamp and
-        # suppress a genuine retry when conditions improve.
-
-        # ── Gather open offers to replace ──
-        all_open = get_open_offers(side=side, cat_asset_id=cfg.CAT_ASSET_ID)
-        open_offers = [o for o in all_open if o.get("tier") not in ("boost", "sniper")]
-        pending_lineage_pause = self._advance_pending_refresh_lineage(open_offers, side)
-        if pending_lineage_pause is not None:
-            log_event(
-                "info",
-                "requote_pending_lineage_paused",
-                f"Requote {side}: {pending_lineage_pause}; holding new children",
-            )
-            pending_count = len(open_offers)
-            return {
-                "offers": [],
-                "fully_replaced": False,
-                "replaced_count": 0,
-                "target_count": pending_count,
-                "original_target_count": pending_count,
-                "pending_cancel_count": 0,
-                "failed_cancel_count": 0,
-                "tier_filter_drained": False,
-                "refresh_paused": True,
-            }
-        # Wallet omission is diagnostic only.  Durable nonterminal rows remain
-        # capacity-owning until Task 9 commits exact terminal proof.
-        # Sort most-at-risk first so cancels prioritise the stale-est offers.
-        open_offers = self._sort_open_offers_for_requote(
-            open_offers, side, mid_price=current_price
+        previous_close_gap_requote = getattr(
+            self, "_close_gap_requote_in_progress", False
         )
+        self._close_gap_requote_in_progress = True
+        try:
+            del force_cancel_storm
+            # NOTE: _last_requote_time is set only when we actually do work (create or cancel).
+            # Early returns (no spares, create failed) intentionally leave it unchanged so the
+            # next cycle's cooldown check doesn't see a false "just requoted" timestamp and
+            # suppress a genuine retry when conditions improve.
 
-        # ── Graduated response: tier filter + budget cap ──
-        # Track pre-filter count so the cold-start detection below can tell
-        # "this side is truly empty" (do a full rebuild) apart from "the tier
-        # filter drained the scope but other tiers are still live" (do
-        # nothing — the ladder-fill path will refill the cancelled tier on
-        # the next cycle with proper tier-matched coins).
-        pre_filter_offer_count = len(open_offers)
-        if allowed_tiers:
-            _before = len(open_offers)
+            # ── Gather open offers to replace ──
+            all_open = get_open_offers(side=side, cat_asset_id=cfg.CAT_ASSET_ID)
             open_offers = [
-                o
-                for o in open_offers
-                if str(o.get("tier") or "mid").lower() in allowed_tiers
+                o for o in all_open if o.get("tier") not in ("boost", "sniper")
             ]
-            if len(open_offers) < _before:
+            pending_lineage_pause = self._advance_pending_refresh_lineage(
+                open_offers, side
+            )
+            if pending_lineage_pause is not None:
                 log_event(
                     "info",
-                    "requote_tier_filter",
-                    f"Tier filter ({', '.join(sorted(allowed_tiers))}): "
-                    f"{_before} → {len(open_offers)} offers to process",
+                    "requote_pending_lineage_paused",
+                    f"Requote {side}: {pending_lineage_pause}; holding new children",
                 )
-        # `original_target_count` captures how many offers the requote
-        # SHOULD replace before the per-cycle budget cap trims the list.
-        # It is returned alongside the truncated target_count so callers
-        # can tell the difference between a true full-replace and "we
-        # capped at the budget and the rest of the old quotes are still
-        # live." Previously only the truncated count was exposed, so a
-        # capped FULL requote could report fully_replaced=True while 20+
-        # stale offers sat exposed at the old mid until the next cycle.
-        original_target_count = len(open_offers)
-        if max_offers > 0 and len(open_offers) > max_offers:
-            _full = len(open_offers)
-            open_offers = open_offers[:max_offers]
-            log_event(
-                "info",
-                "requote_budget_cap",
-                f"Budget cap: processing {max_offers} of {_full} offers "
-                f"this cycle (rest deferred)",
+                pending_count = len(open_offers)
+                return {
+                    "offers": [],
+                    "fully_replaced": False,
+                    "replaced_count": 0,
+                    "target_count": pending_count,
+                    "original_target_count": pending_count,
+                    "pending_cancel_count": 0,
+                    "failed_cancel_count": 0,
+                    "tier_filter_drained": False,
+                    "refresh_paused": True,
+                }
+            # Wallet omission is diagnostic only.  Durable nonterminal rows remain
+            # capacity-owning until Task 9 commits exact terminal proof.
+            # Sort most-at-risk first so cancels prioritise the stale-est offers.
+            open_offers = self._sort_open_offers_for_requote(
+                open_offers, side, mid_price=current_price
             )
 
-        target_count = len(open_offers)
+            # ── Graduated response: tier filter + budget cap ──
+            # Track pre-filter count so the cold-start detection below can tell
+            # "this side is truly empty" (do a full rebuild) apart from "the tier
+            # filter drained the scope but other tiers are still live" (do
+            # nothing — the ladder-fill path will refill the cancelled tier on
+            # the next cycle with proper tier-matched coins).
+            pre_filter_offer_count = len(open_offers)
+            if allowed_tiers:
+                _before = len(open_offers)
+                open_offers = [
+                    o
+                    for o in open_offers
+                    if str(o.get("tier") or "mid").lower() in allowed_tiers
+                ]
+                if len(open_offers) < _before:
+                    log_event(
+                        "info",
+                        "requote_tier_filter",
+                        f"Tier filter ({', '.join(sorted(allowed_tiers))}): "
+                        f"{_before} → {len(open_offers)} offers to process",
+                    )
+            # `original_target_count` captures how many offers the requote
+            # SHOULD replace before the per-cycle budget cap trims the list.
+            # It is returned alongside the truncated target_count so callers
+            # can tell the difference between a true full-replace and "we
+            # capped at the budget and the rest of the old quotes are still
+            # live." Previously only the truncated count was exposed, so a
+            # capped FULL requote could report fully_replaced=True while 20+
+            # stale offers sat exposed at the old mid until the next cycle.
+            original_target_count = len(open_offers)
+            if max_offers > 0 and len(open_offers) > max_offers:
+                _full = len(open_offers)
+                open_offers = open_offers[:max_offers]
+                log_event(
+                    "info",
+                    "requote_budget_cap",
+                    f"Budget cap: processing {max_offers} of {_full} offers "
+                    f"this cycle (rest deferred)",
+                )
 
-        log_event(
-            "info",
-            "requote_start",
-            f"Requote {side}: {target_count} offers to replace, "
-            f"new price {current_price:.8f}",
-        )
+            target_count = len(open_offers)
 
-        # ── Tier filter emptied the requote scope, but side is not cold ──
-        # Happens after a defensive-cancel clears one tier in the wallet just
-        # before this requote runs. Pre-fix behavior: fell through to the
-        # cold-start branch below and rebuilt the FULL ladder, colliding with
-        # the untouched outer/mid/extreme offers and producing duplicate-offer
-        # storms that the trim pass had to clean up (post-mortem 2026-04-22
-        # 05:10 cascade). Correct behavior: let the standard ladder-fill path
-        # restore the cancelled tier on the next cycle with tier-matched
-        # coins.
-        if not open_offers and allowed_tiers and pre_filter_offer_count > 0:
             log_event(
                 "info",
-                "requote_tier_empty_skip",
-                f"Tier filter drained requote scope for {side} "
-                f"({pre_filter_offer_count} non-matching offers still "
-                f"live) — deferring to ladder-fill on next cycle",
+                "requote_start",
+                f"Requote {side}: {target_count} offers to replace, "
+                f"new price {current_price:.8f}",
             )
-            return {
-                "offers": [],
-                "fully_replaced": False,
-                "replaced_count": 0,
-                "target_count": 0,
-                "original_target_count": 0,
-                "tier_filter_drained": True,
+
+            # ── Tier filter emptied the requote scope, but side is not cold ──
+            # Happens after a defensive-cancel clears one tier in the wallet just
+            # before this requote runs. Pre-fix behavior: fell through to the
+            # cold-start branch below and rebuilt the FULL ladder, colliding with
+            # the untouched outer/mid/extreme offers and producing duplicate-offer
+            # storms that the trim pass had to clean up (post-mortem 2026-04-22
+            # 05:10 cascade). Correct behavior: let the standard ladder-fill path
+            # restore the cancelled tier on the next cycle with tier-matched
+            # coins.
+            if not open_offers and allowed_tiers and pre_filter_offer_count > 0:
+                log_event(
+                    "info",
+                    "requote_tier_empty_skip",
+                    f"Tier filter drained requote scope for {side} "
+                    f"({pre_filter_offer_count} non-matching offers still "
+                    f"live) — deferring to ladder-fill on next cycle",
+                )
+                return {
+                    "offers": [],
+                    "fully_replaced": False,
+                    "replaced_count": 0,
+                    "target_count": 0,
+                    "original_target_count": 0,
+                    "tier_filter_drained": True,
+                }
+
+            # ── Wallet-truth cold-start guard ──
+            # Before the "no offers anywhere" branch triggers a full ladder
+            # rebuild, double-check against the wallet snapshot. During the
+            # post-mortem cascade, the DB briefly showed zero open offers for a
+            # side (cancelled records) while Sage still held live "zombie"
+            # offers — a cold-start rebuild at that moment would stack a full
+            # ladder on top of the zombies and overshoot the cap. If the
+            # wallet says offers are still live, defer; the regular
+            # reconcile + ladder-fill paths will catch up on the next cycle.
+            if (
+                not open_offers
+                and live_offer_ids is not None
+                and len(live_offer_ids) > 0
+            ):
+                log_event(
+                    "info",
+                    "requote_skip_wallet_has_offers",
+                    f"DB shows {side} empty but wallet still holds "
+                    f"{len(live_offer_ids)} live offer(s) — deferring "
+                    f"cold-start rebuild to avoid zombie pile-up",
+                )
+                return {
+                    "offers": [],
+                    "fully_replaced": False,
+                    "replaced_count": 0,
+                    "target_count": 0,
+                    "original_target_count": 0,
+                    "tier_filter_drained": False,
+                }
+
+            # ── Cold start: no existing offers → full ladder ──
+            if not open_offers:
+                log_event(
+                    "info",
+                    "requote_cold_start",
+                    f"No existing offers for {side} — creating full ladder",
+                )
+                fresh = self.create_ladder(
+                    current_price,
+                    side,
+                    risk_manager=risk_manager,
+                    spread_fraction=spread_fraction,
+                    coin_ids_enabled=cfg.COIN_IDS_ENABLED,
+                    price_cap=price_cap,
+                    price_floor=price_floor,
+                    market_confidence=market_confidence,
+                )
+                if dexie_manager and fresh:
+                    for offer in fresh:
+                        bech32 = offer.get("offer_bech32", "")
+                        trade_id = offer.get("trade_id", "")
+                        if bech32 and trade_id:
+                            dexie_manager.queue_post(bech32, trade_id)
+                    log_event(
+                        "info",
+                        "requote_cold_start_queued",
+                        f"Queued {len(fresh)} fresh {side} offers to Dexie",
+                    )
+                # An empty result means the wallet/coin or publication gate did
+                # not create a replacement. Leave the side eligible to retry on
+                # the next cycle rather than imposing a false cooldown.
+                if fresh:
+                    with self._lock:
+                        self._last_requote_time[side] = time.time()
+                return {
+                    "offers": fresh,
+                    "fully_replaced": bool(fresh),
+                    "replaced_count": len(fresh),
+                    "target_count": 0,
+                    "original_target_count": 0,
+                    "tier_filter_drained": False,
+                }
+
+            # Pending children normally consume the overlap coin that makes the
+            # new-child planner pause.  Resume their already-durable lineage
+            # before consulting capacity, otherwise Task 8/9 closure could be
+            # stranded forever at zero spares.
+            refresh_by_parent, refresh_pause = self._collect_staged_refresh_parents(
+                open_offers, side
+            )
+            if refresh_pause is not None:
+                log_event(
+                    "info",
+                    "requote_staged_refresh_paused",
+                    f"Requote {side}: {refresh_pause}; holding new children",
+                )
+                return {
+                    "offers": [],
+                    "fully_replaced": False,
+                    "replaced_count": 0,
+                    "target_count": target_count,
+                    "original_target_count": original_target_count,
+                    "pending_cancel_count": 0,
+                    "failed_cancel_count": 0,
+                    "tier_filter_drained": False,
+                    "refresh_paused": True,
+                }
+
+            # ── Count spare coins ──
+            # Use DB coin tracking (which knows tier designations) rather than the
+            # raw wallet RPC so that fee/sniper/reserve coins are not counted as
+            # usable — they fail preselection and produce wasted RPC round-trips.
+            wallet_type_str = "cat" if side == "sell" else "xch"
+            spare_count = 0
+            try:
+                from database import get_free_coins
+
+                _db_free = get_free_coins(wallet_type_str)
+                _TRADING_DESIGS = {"tier_spare", "tier_active"}
+                _SKIP_TIERS = {"none", "sniper", "reserve", "fee"}
+                spare_count = sum(
+                    1
+                    for c in _db_free
+                    if c.get("designation", "") in _TRADING_DESIGS
+                    and c.get("assigned_tier", "none") not in _SKIP_TIERS
+                    and _has_authoritative_coin_purpose(c)
+                )
+            except Exception as exc:
+                # The durable free-pool query is the reservation authority.  A
+                # wallet count cannot safely replace it because it omits Task 4
+                # selections and could create over a protected offer.
+                log_event(
+                    "warning",
+                    "requote_spare_query_blocked",
+                    f"Requote {side}: durable spare query failed closed: {exc}",
+                )
+                spare_count = 0
+
+            log_event(
+                "info",
+                "requote_spare_coins",
+                f"Spare {side} coins: {spare_count} (tier-designated)",
+            )
+
+            if spare_count == 0:
+                log_event(
+                    "info",
+                    "requote_no_spares",
+                    f"Requote {side}: 0 spare coins — cannot create "
+                    f"replacements, trim pass will clean excess if needed",
+                )
+                return {
+                    "offers": [],
+                    "fully_replaced": False,
+                    "replaced_count": 0,
+                    "target_count": target_count,
+                    "original_target_count": original_target_count,
+                    "pending_cancel_count": 0,
+                    "failed_cancel_count": 0,
+                    "tier_filter_drained": False,
+                }
+
+            # Task 11 refresh is create-child-first.  The exact cohort was
+            # validated above; Task 12 still owns purpose-separated capacity.
+            refresh_plan = self.plan_staged_refresh(
+                [
+                    {
+                        "intent_id": intent_id,
+                        "severity": max(0, target_count - index),
+                        "slot_key": parent["slot_key"],
+                        "generation": parent["generation"],
+                    }
+                    for index, (intent_id, (_offer, parent, _slot)) in enumerate(
+                        refresh_by_parent.items()
+                    )
+                ],
+                overlap_capacity=spare_count,
+                batch_size=target_count,
+            )
+            if refresh_plan.mode != "stage":
+                log_event(
+                    "info",
+                    "requote_staged_refresh_paused",
+                    f"Requote {side}: {refresh_plan.reason}",
+                )
+                return {
+                    "offers": [],
+                    "fully_replaced": False,
+                    "replaced_count": 0,
+                    "target_count": target_count,
+                    "original_target_count": original_target_count,
+                    "pending_cancel_count": 0,
+                    "failed_cancel_count": 0,
+                    "tier_filter_drained": False,
+                    "refresh_paused": True,
+                }
+            staged = [
+                refresh_by_parent[parent_id]
+                for parent_id in refresh_plan.stage_parent_ids
+            ]
+            refresh_parent_ids = {
+                slot: parent["intent_id"] for _offer, parent, slot in staged
             }
-
-        # ── Wallet-truth cold-start guard ──
-        # Before the "no offers anywhere" branch triggers a full ladder
-        # rebuild, double-check against the wallet snapshot. During the
-        # post-mortem cascade, the DB briefly showed zero open offers for a
-        # side (cancelled records) while Sage still held live "zombie"
-        # offers — a cold-start rebuild at that moment would stack a full
-        # ladder on top of the zombies and overshoot the cap. If the
-        # wallet says offers are still live, defer; the regular
-        # reconcile + ladder-fill paths will catch up on the next cycle.
-        if not open_offers and live_offer_ids is not None and len(live_offer_ids) > 0:
-            log_event(
-                "info",
-                "requote_skip_wallet_has_offers",
-                f"DB shows {side} empty but wallet still holds "
-                f"{len(live_offer_ids)} live offer(s) — deferring "
-                f"cold-start rebuild to avoid zombie pile-up",
-            )
-            return {
-                "offers": [],
-                "fully_replaced": False,
-                "replaced_count": 0,
-                "target_count": 0,
-                "original_target_count": 0,
-                "tier_filter_drained": False,
-            }
-
-        # ── Cold start: no existing offers → full ladder ──
-        if not open_offers:
-            log_event(
-                "info",
-                "requote_cold_start",
-                f"No existing offers for {side} — creating full ladder",
-            )
-            fresh = self.create_ladder(
+            new_offers = self.create_ladder(
                 current_price,
                 side,
+                num_offers=len(staged),
+                slot_sequence=sorted(refresh_parent_ids),
+                total_slots=(
+                    cfg.MAX_ACTIVE_BUY_OFFERS
+                    if side == "buy"
+                    else cfg.MAX_ACTIVE_SELL_OFFERS
+                ),
                 risk_manager=risk_manager,
                 spread_fraction=spread_fraction,
                 coin_ids_enabled=cfg.COIN_IDS_ENABLED,
                 price_cap=price_cap,
                 price_floor=price_floor,
+                refresh_parent_ids=refresh_parent_ids,
                 market_confidence=market_confidence,
             )
-            if dexie_manager and fresh:
-                for offer in fresh:
+            if dexie_manager:
+                for offer in new_offers:
                     bech32 = offer.get("offer_bech32", "")
                     trade_id = offer.get("trade_id", "")
                     if bech32 and trade_id:
                         dexie_manager.queue_post(bech32, trade_id)
-                log_event(
-                    "info",
-                    "requote_cold_start_queued",
-                    f"Queued {len(fresh)} fresh {side} offers to Dexie",
-                )
-            # An empty result means the wallet/coin or publication gate did
-            # not create a replacement. Leave the side eligible to retry on
-            # the next cycle rather than imposing a false cooldown.
-            if fresh:
+            # Queueing publication is not visibility.  The parent remains intact
+            # until the registry visibility boundary is durably recorded and Task
+            # 8 independently authorizes cancellation.
+            if new_offers:
                 with self._lock:
                     self._last_requote_time[side] = time.time()
             return {
-                "offers": fresh,
-                "fully_replaced": bool(fresh),
-                "replaced_count": len(fresh),
-                "target_count": 0,
-                "original_target_count": 0,
-                "tier_filter_drained": False,
-            }
-
-        # Pending children normally consume the overlap coin that makes the
-        # new-child planner pause.  Resume their already-durable lineage
-        # before consulting capacity, otherwise Task 8/9 closure could be
-        # stranded forever at zero spares.
-        refresh_by_parent, refresh_pause = self._collect_staged_refresh_parents(
-            open_offers, side
-        )
-        if refresh_pause is not None:
-            log_event(
-                "info",
-                "requote_staged_refresh_paused",
-                f"Requote {side}: {refresh_pause}; holding new children",
-            )
-            return {
-                "offers": [],
+                "offers": new_offers,
                 "fully_replaced": False,
-                "replaced_count": 0,
+                "replaced_count": len(new_offers),
                 "target_count": target_count,
                 "original_target_count": original_target_count,
                 "pending_cancel_count": 0,
                 "failed_cancel_count": 0,
-                "tier_filter_drained": False,
-                "refresh_paused": True,
-            }
-
-        # ── Count spare coins ──
-        # Use DB coin tracking (which knows tier designations) rather than the
-        # raw wallet RPC so that fee/sniper/reserve coins are not counted as
-        # usable — they fail preselection and produce wasted RPC round-trips.
-        wallet_type_str = "cat" if side == "sell" else "xch"
-        spare_count = 0
-        try:
-            from database import get_free_coins
-
-            _db_free = get_free_coins(wallet_type_str)
-            _TRADING_DESIGS = {"tier_spare", "tier_active"}
-            _SKIP_TIERS = {"none", "sniper", "reserve", "fee"}
-            spare_count = sum(
-                1
-                for c in _db_free
-                if c.get("designation", "") in _TRADING_DESIGS
-                and c.get("assigned_tier", "none") not in _SKIP_TIERS
-                and _has_authoritative_coin_purpose(c)
-            )
-        except Exception as exc:
-            # The durable free-pool query is the reservation authority.  A
-            # wallet count cannot safely replace it because it omits Task 4
-            # selections and could create over a protected offer.
-            log_event(
-                "warning",
-                "requote_spare_query_blocked",
-                f"Requote {side}: durable spare query failed closed: {exc}",
-            )
-            spare_count = 0
-
-        log_event(
-            "info",
-            "requote_spare_coins",
-            f"Spare {side} coins: {spare_count} (tier-designated)",
-        )
-
-        if spare_count == 0:
-            log_event(
-                "info",
-                "requote_no_spares",
-                f"Requote {side}: 0 spare coins — cannot create "
-                f"replacements, trim pass will clean excess if needed",
-            )
-            return {
-                "offers": [],
-                "fully_replaced": False,
-                "replaced_count": 0,
-                "target_count": target_count,
-                "original_target_count": original_target_count,
-                "pending_cancel_count": 0,
-                "failed_cancel_count": 0,
+                "lineage_pending_count": len(new_offers),
                 "tier_filter_drained": False,
             }
-
-        # Task 11 refresh is create-child-first.  The exact cohort was
-        # validated above; Task 12 still owns purpose-separated capacity.
-        refresh_plan = self.plan_staged_refresh(
-            [
-                {
-                    "intent_id": intent_id,
-                    "severity": max(0, target_count - index),
-                    "slot_key": parent["slot_key"],
-                    "generation": parent["generation"],
-                }
-                for index, (intent_id, (_offer, parent, _slot)) in enumerate(
-                    refresh_by_parent.items()
-                )
-            ],
-            overlap_capacity=spare_count,
-            batch_size=target_count,
-        )
-        if refresh_plan.mode != "stage":
-            log_event(
-                "info",
-                "requote_staged_refresh_paused",
-                f"Requote {side}: {refresh_plan.reason}",
-            )
-            return {
-                "offers": [],
-                "fully_replaced": False,
-                "replaced_count": 0,
-                "target_count": target_count,
-                "original_target_count": original_target_count,
-                "pending_cancel_count": 0,
-                "failed_cancel_count": 0,
-                "tier_filter_drained": False,
-                "refresh_paused": True,
-            }
-        staged = [
-            refresh_by_parent[parent_id] for parent_id in refresh_plan.stage_parent_ids
-        ]
-        refresh_parent_ids = {
-            slot: parent["intent_id"] for _offer, parent, slot in staged
-        }
-        new_offers = self.create_ladder(
-            current_price,
-            side,
-            num_offers=len(staged),
-            slot_sequence=sorted(refresh_parent_ids),
-            total_slots=(
-                cfg.MAX_ACTIVE_BUY_OFFERS
-                if side == "buy"
-                else cfg.MAX_ACTIVE_SELL_OFFERS
-            ),
-            risk_manager=risk_manager,
-            spread_fraction=spread_fraction,
-            coin_ids_enabled=cfg.COIN_IDS_ENABLED,
-            price_cap=price_cap,
-            price_floor=price_floor,
-            refresh_parent_ids=refresh_parent_ids,
-            market_confidence=market_confidence,
-        )
-        if dexie_manager:
-            for offer in new_offers:
-                bech32 = offer.get("offer_bech32", "")
-                trade_id = offer.get("trade_id", "")
-                if bech32 and trade_id:
-                    dexie_manager.queue_post(bech32, trade_id)
-        # Queueing publication is not visibility.  The parent remains intact
-        # until the registry visibility boundary is durably recorded and Task
-        # 8 independently authorizes cancellation.
-        if new_offers:
-            with self._lock:
-                self._last_requote_time[side] = time.time()
-        return {
-            "offers": new_offers,
-            "fully_replaced": False,
-            "replaced_count": len(new_offers),
-            "target_count": target_count,
-            "original_target_count": original_target_count,
-            "pending_cancel_count": 0,
-            "failed_cancel_count": 0,
-            "lineage_pending_count": len(new_offers),
-            "tier_filter_drained": False,
-        }
+        finally:
+            self._close_gap_requote_in_progress = previous_close_gap_requote
 
     # -------------------------------------------------------------------
     # Cancellation
