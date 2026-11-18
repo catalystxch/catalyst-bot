@@ -184,6 +184,27 @@ def _decimal(key: str, default: str = "0") -> Decimal:
         return Decimal(default)
 
 
+def _clamped_decimal(key: str, default: str, low: str, high: str) -> Decimal:
+    """Load a Decimal and clamp it to [low, high], warning when clamped."""
+    value = _decimal(key, default)
+    lo, hi = Decimal(low), Decimal(high)
+    clamped = value if value.is_finite() else Decimal(default)
+    clamped = min(hi, max(lo, clamped))
+    if clamped != value:
+        try:
+            from super_log import slog
+
+            slog(
+                "CONFIG",
+                f"{key}={value} is outside {lo}..{hi}; using {clamped}",
+                {"key": key, "value": str(value), "used": str(clamped)},
+                level="warning",
+            )
+        except Exception:
+            pass
+    return clamped
+
+
 def _safe_url(key: str, default: str) -> str:
     """Load a URL from env and validate its scheme (http/https only)."""
     val = _str(key, default)
@@ -371,8 +392,14 @@ class Config:
         )
         # Close the Gap: the narrowest total spread (bps) the inner slots may
         # reach, and how far a target must move (bps) before it is requoted.
-        self.CLOSE_GAP_MIN_SPREAD_BPS = _decimal("CLOSE_GAP_MIN_SPREAD_BPS", "100")
-        self.CLOSE_GAP_REQUOTE_STEP_BPS = _decimal("CLOSE_GAP_REQUOTE_STEP_BPS", "50")
+        # Clamped: a floor <= 0 lets buy meet sell, and a step <= 0 would
+        # requote the inner tier on every cooldown.
+        self.CLOSE_GAP_MIN_SPREAD_BPS = _clamped_decimal(
+            "CLOSE_GAP_MIN_SPREAD_BPS", "100", "10", "5000"
+        )
+        self.CLOSE_GAP_REQUOTE_STEP_BPS = _clamped_decimal(
+            "CLOSE_GAP_REQUOTE_STEP_BPS", "50", "10", "1000"
+        )
         # Operator's starting price (XCH per CAT) for a token with no usable
         # outside book and no price history. 0 = not set.
         _manual_reference_price = _decimal("MANUAL_REFERENCE_PRICE", "0")

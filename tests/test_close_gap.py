@@ -91,8 +91,9 @@ def test_progress_counts_only_active_usable_time():
 
 
 def test_running_becomes_holding_at_full_progress():
-    s = close_gap.start(ASSET, 60, now=0.0)
-    s = close_gap.tick(s, now=61.0, bot_running=True, market_usable=True)
+    s = close_gap.start(ASSET, 900, now=0.0)
+    for t in range(100, 1001, 100):
+        s = close_gap.tick(s, now=float(t), bot_running=True, market_usable=True)
     assert s.state == "holding" and close_gap.progress(s) == 1
 
 
@@ -105,11 +106,56 @@ def test_inner_fill_pauses_and_resume_continues():
     assert close_gap.resume(s2, now=1000.0).state == "running"
 
 
-def test_stop_clears_counters():
+def test_stop_clears_counters_but_keeps_last_priced():
     s = close_gap.start(ASSET, 3600, now=0.0)
     s = close_gap.tick(s, now=100.0, bot_running=True, market_usable=True)
+    s = close_gap.with_priced(s, "sell", D("0.00014"), 50.0)
     s = close_gap.stop(s, now=200.0)
     assert s.state == "off" and s.active_seconds == 0 and s.last_fill is None
+    # The inner tier still sits at the tightened price until returned.
+    assert s.last_priced == {"buy": None, "sell": "0.00014"}
+    assert s.last_requote_at["sell"] == 50.0
+    assert close_gap.return_pending(s)
+    s = close_gap.with_cleared_priced(s, "sell", 300.0)
+    assert not close_gap.return_pending(s)
+    assert s.last_requote_at["sell"] == 300.0
+
+
+def test_restart_carries_last_priced_and_sets_fill_watermark():
+    s = close_gap.start(ASSET, 3600, now=0.0, fill_watermark=3)
+    s = close_gap.with_priced(s, "buy", D("0.00008"), 5.0)
+    s = close_gap.stop(s, now=10.0)
+    restarted = close_gap.start(ASSET, 7200, now=20.0, previous=s, fill_watermark=9)
+    assert restarted.state == "running" and restarted.active_seconds == 0
+    assert restarted.last_priced["buy"] == "0.00008"
+    assert restarted.fill_watermark == 9
+
+
+def test_resume_moves_the_fill_watermark():
+    s = close_gap.start(ASSET, 3600, now=0.0, fill_watermark=3)
+    s = close_gap.record_inner_fill(s, side="buy", price=D("1"), at=1.0)
+    assert close_gap.resume(s, now=2.0, fill_watermark=7).fill_watermark == 7
+    assert close_gap.resume(s, now=2.0).fill_watermark == 3
+
+
+def test_fill_watermark_round_trips(monkeypatch):
+    _store(monkeypatch)
+    s = close_gap.start(ASSET, 3600, now=0.0, fill_watermark=42)
+    assert close_gap.save_state(s)
+    assert close_gap.load_state(ASSET).fill_watermark == 42
+
+
+def test_load_and_save_failures_are_logged(monkeypatch):
+    store = _store(monkeypatch)
+    logged = []
+    monkeypatch.setattr(
+        close_gap, "slog", lambda cat, msg, data=None, level="info": logged.append(level)
+    )
+    store[f"close_gap_state:{ASSET}"] = "{not json"
+    assert close_gap.load_state(ASSET).state == "off"
+    monkeypatch.setattr(close_gap.database, "set_setting", lambda k, v: False)
+    assert close_gap.save_state(close_gap.start(ASSET, 3600, now=0.0)) is False
+    assert logged == ["warning", "warning"]
 
 
 def test_restart_after_downtime_keeps_progress(monkeypatch):
@@ -139,7 +185,7 @@ def test_market_usable_rejects_held_and_manual_prices():
 
 
 def test_start_rejects_bad_durations():
-    for bad in (0, -1, 31 * 86400):
+    for bad in (0, -1, 60, 899, 31 * 86400):
         with pytest.raises(ValueError):
             close_gap.start(ASSET, bad, now=0.0)
 
@@ -199,6 +245,36 @@ def test_rail_with_crossing_guard_respects_hard_limits():
     assert rails == {"buy": False, "sell": False}
 
 
+def test_start_accepts_the_duration_bounds():
+    assert close_gap.start(ASSET, 900, now=0.0).duration_seconds == 900
+    assert close_gap.start(ASSET, 30 * 86400, now=0.0).state == "running"
+
+
+def test_crossing_step_holds_at_previously_priced_targets():
+    # A zero floor makes buy == sell at p=1: refused, held where last quoted.
+    kwargs = dict(
+        bid_edge=D("0.0001"),
+        ask_edge=D("0.0002"),
+        trusted_bid=D("0.0001"),
+        trusted_ask=D("0.0002"),
+        p=D("1"),
+        min_spread_bps=D("0"),
+        hard_min=D("0"),
+        hard_max=D("0"),
+    )
+    buy, sell, _ = close_gap.inner_targets(
+        **kwargs, hold_buy=D("0.00014"), hold_sell=D("0.00016")
+    )
+    assert (buy, sell) == (D("0.00014"), D("0.00016"))
+    # Nothing priced yet: fall back to the edges.
+    assert close_gap.inner_targets(**kwargs)[:2] == (D("0.0001"), D("0.0002"))
+    # A crossed hold is not held either.
+    buy, sell, _ = close_gap.inner_targets(
+        **kwargs, hold_buy=D("0.00016"), hold_sell=D("0.00014")
+    )
+    assert (buy, sell) == (D("0.0001"), D("0.0002"))
+
+
 def test_tick_caps_credited_gap():
     s = close_gap.start(ASSET, 100000, now=0.0)
     s = close_gap.tick(s, now=0.0, bot_running=True, market_usable=True)
@@ -219,3 +295,24 @@ def test_tight_outside_spread_never_moves_away_from_market():
         hard_max=D("0"),
     )
     assert buy >= D("0.0001") and sell <= D("0.00010050")
+
+
+def test_close_gap_settings_are_clamped_with_a_warning(monkeypatch):
+    import config
+    import super_log
+
+    logged = []
+    monkeypatch.setattr(
+        super_log,
+        "slog",
+        lambda cat, msg, data=None, level="info": logged.append((cat, level)),
+    )
+    for raw, want in (("0", "10"), ("-5", "10"), ("99999", "5000"), ("100", "100")):
+        monkeypatch.setenv("CLOSE_GAP_MIN_SPREAD_BPS", raw)
+        got = config._clamped_decimal("CLOSE_GAP_MIN_SPREAD_BPS", "100", "10", "5000")
+        assert got == D(want), raw
+    for raw, want in (("0", "10"), ("5000", "1000"), ("50", "50")):
+        monkeypatch.setenv("CLOSE_GAP_REQUOTE_STEP_BPS", raw)
+        got = config._clamped_decimal("CLOSE_GAP_REQUOTE_STEP_BPS", "50", "10", "1000")
+        assert got == D(want), raw
+    assert logged == [("CONFIG", "warning")] * 5

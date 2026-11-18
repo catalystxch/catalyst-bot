@@ -15,8 +15,10 @@ from decimal import Decimal
 from typing import Optional, Tuple
 
 import database
+from super_log import slog
 
 STATES = ("off", "running", "paused", "holding")
+MIN_DURATION_SECONDS = 900
 MAX_DURATION_SECONDS = 30 * 86400
 # Longest gap one tick may credit (bot restarts and machine sleep are not progress).
 MAX_TICK_GAP_SECONDS = 120
@@ -40,6 +42,9 @@ class CloseGapState:
     last_requote_at: Optional[dict] = None  # {"buy": float, "sell": float}
     rails: Optional[dict] = None  # {"buy": bool, "sell": bool}
     updated_at: float = 0.0
+    # Highest recorded fill id already checked for inner-tier fills, so fills
+    # recorded outside the cycle's fill detection still pause the campaign.
+    fill_watermark: Optional[int] = None
 
     def __post_init__(self):
         # Frozen dataclass: fill mutable defaults without sharing instances.
@@ -77,6 +82,7 @@ def load_state(asset_id: str) -> CloseGapState:
         last_requote = data.get("last_requote_at") or {}
         rails = data.get("rails") or {}
         last_fill = data.get("last_fill")
+        watermark = data.get("fill_watermark")
         return CloseGapState(
             asset_id=asset_id,
             state=state,
@@ -94,8 +100,19 @@ def load_state(asset_id: str) -> CloseGapState:
             },
             rails={"buy": bool(rails.get("buy")), "sell": bool(rails.get("sell"))},
             updated_at=float(data.get("updated_at", 0.0)),
+            fill_watermark=(
+                int(watermark)
+                if isinstance(watermark, int) and not isinstance(watermark, bool)
+                else None
+            ),
         )
-    except Exception:
+    except Exception as exc:
+        slog(
+            "CLOSE_GAP",
+            f"Could not read the Close the Gap state; treating it as off: {exc}",
+            {"asset_id": asset_id},
+            level="warning",
+        )
         return _off(asset_id)
 
 
@@ -110,33 +127,108 @@ def save_state(state: CloseGapState) -> bool:
             "last_requote_at": state.last_requote_at,
             "rails": state.rails,
             "updated_at": state.updated_at,
+            "fill_watermark": state.fill_watermark,
         }
-        return bool(database.set_setting(_key(state.asset_id), json.dumps(payload)))
-    except Exception:
+        saved = bool(database.set_setting(_key(state.asset_id), json.dumps(payload)))
+        if not saved:
+            slog(
+                "CLOSE_GAP",
+                "Could not save the Close the Gap state",
+                {"asset_id": state.asset_id, "state": state.state},
+                level="warning",
+            )
+        return saved
+    except Exception as exc:
+        slog(
+            "CLOSE_GAP",
+            f"Could not save the Close the Gap state: {exc}",
+            {"asset_id": state.asset_id, "state": state.state},
+            level="warning",
+        )
         return False
 
 
-def start(asset_id: str, duration_seconds: float, *, now: float) -> CloseGapState:
-    if not (0 < duration_seconds <= MAX_DURATION_SECONDS):
-        raise ValueError(f"duration_seconds must be > 0 and <= {MAX_DURATION_SECONDS}")
+def start(
+    asset_id: str,
+    duration_seconds: float,
+    *,
+    now: float,
+    previous: Optional[CloseGapState] = None,
+    fill_watermark: Optional[int] = None,
+) -> CloseGapState:
+    """Start (or restart) from p=0.
+
+    The prices the inner tier was last quoted at are carried over from
+    ``previous`` so a restart at p=0 moves tightened offers back to the edge.
+    """
+    if not (MIN_DURATION_SECONDS <= duration_seconds <= MAX_DURATION_SECONDS):
+        raise ValueError(
+            f"duration_seconds must be >= {MIN_DURATION_SECONDS} "
+            f"and <= {MAX_DURATION_SECONDS}"
+        )
+    carried = previous if previous is not None else _off(asset_id)
     return CloseGapState(
         asset_id=asset_id,
         state="running",
         duration_seconds=float(duration_seconds),
         active_seconds=0.0,
         last_tick_at=now,
+        last_priced=dict(carried.last_priced),
+        last_requote_at=dict(carried.last_requote_at),
+        updated_at=now,
+        fill_watermark=fill_watermark,
+    )
+
+
+def resume(
+    state: CloseGapState, *, now: float, fill_watermark: Optional[int] = None
+) -> CloseGapState:
+    """Paused to running. Fills seen while paused do not pause it again."""
+    if state.state != "paused":
+        return state
+    return replace(
+        state,
+        state="running",
+        last_tick_at=now,
+        updated_at=now,
+        fill_watermark=(
+            fill_watermark if fill_watermark is not None else state.fill_watermark
+        ),
+    )
+
+
+def stop(state: CloseGapState, *, now: float) -> CloseGapState:
+    """Any state to off.
+
+    ``last_priced`` is kept: while it differs from the normal edge the bot
+    owes one inner-only requote back to the edge (see ``return_pending``).
+    """
+    return CloseGapState(
+        asset_id=state.asset_id,
+        last_priced=dict(state.last_priced),
+        last_requote_at=dict(state.last_requote_at),
         updated_at=now,
     )
 
 
-def resume(state: CloseGapState, *, now: float) -> CloseGapState:
-    if state.state != "paused":
-        return state
-    return replace(state, state="running", last_tick_at=now, updated_at=now)
+def return_pending(state: CloseGapState) -> bool:
+    """Off, but an inner tier may still sit at a Close the Gap price."""
+    return state.state == "off" and any(
+        state.last_priced.get(side) is not None for side in ("buy", "sell")
+    )
 
 
-def stop(state: CloseGapState, *, now: float) -> CloseGapState:
-    return CloseGapState(asset_id=state.asset_id, updated_at=now)
+def with_cleared_priced(state: CloseGapState, side: str, at: float) -> CloseGapState:
+    """This side's inner tier is back at the normal edge."""
+    priced = dict(state.last_priced)
+    priced[side] = None
+    requoted = dict(state.last_requote_at)
+    requoted[side] = at
+    return replace(state, last_priced=priced, last_requote_at=requoted)
+
+
+def with_fill_watermark(state: CloseGapState, watermark: int) -> CloseGapState:
+    return replace(state, fill_watermark=int(watermark))
 
 
 def progress(state: CloseGapState) -> Decimal:
@@ -193,7 +285,15 @@ def inner_targets(
     min_spread_bps: Decimal,
     hard_min: Decimal,
     hard_max: Decimal,
+    hold_buy: Optional[Decimal] = None,
+    hold_sell: Optional[Decimal] = None,
 ) -> Tuple[Decimal, Decimal, dict]:
+    """Inner-tier target prices at progress ``p``.
+
+    A step that would cross (buy >= sell) is refused: the targets hold at
+    ``hold_buy``/``hold_sell`` (the prices last quoted) when given and still
+    valid, otherwise at the edges.
+    """
     floor = min_spread_bps / Decimal(10000)
     mid = (trusted_bid + trusted_ask) / 2
     buy = bid_edge + (mid * (1 - floor / 2) - bid_edge) * p
@@ -211,8 +311,15 @@ def inner_targets(
         return b, a, rb, ra
 
     buy, sell, railed_buy, railed_sell = _rail(buy, sell)
+    if buy >= sell and hold_buy is not None and hold_sell is not None:
+        # Refuse the step; hold where the inner tier was last quoted, still
+        # inside the edges and honouring the hard limits.
+        buy, sell, railed_buy, railed_sell = _rail(
+            max(Decimal(str(hold_buy)), bid_edge),
+            min(Decimal(str(hold_sell)), ask_edge),
+        )
     if buy >= sell:
-        # Refuse the step; hold at the edges, still honouring the hard limits.
+        # Nothing valid to hold: hold at the edges, honouring the hard limits.
         buy, sell, railed_buy, railed_sell = _rail(bid_edge, ask_edge)
     return buy, sell, {"buy": railed_buy, "sell": railed_sell}
 
