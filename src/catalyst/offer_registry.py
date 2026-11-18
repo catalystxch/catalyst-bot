@@ -789,10 +789,19 @@ def _lineage_decision(
                 "replacement parent is not active",
                 record,
             )
+    # A replacement attempt that reached a terminal state without ever
+    # producing an offer (no offer text, no Sage trade id) had no wallet
+    # effect. A later retry legitimately re-claims the same parent, so such
+    # abandoned attempts must not make the parent's child claim ambiguous.
     claimed_children = [
         candidate
         for candidate in snapshot.records
         if candidate.parent_intent_id == record.intent_id
+        and not (
+            candidate.state is RegistryState.TERMINAL
+            and candidate.sage_trade_id is None
+            and candidate.offer_text_sha256 is None
+        )
     ]
     active_claimed_children = [
         candidate
