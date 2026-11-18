@@ -11160,6 +11160,21 @@ class BotLoop:
             # budget, tier filter, or cap trim happening to select the parent.
             if not self._enter_runtime_effect_phase("cancel"):
                 return
+            # A cancel submitted last cycle (e.g. a trim of a refresh parent)
+            # may still await on-chain proof and hold the safety latch.
+            # Settle it proof-only first; while it is unconfirmed, end this
+            # cycle and wait for the next proof poll instead of letting the
+            # lineage step attempt a cancel behind the closed gate (which
+            # raises MutationBlocked and stops the bot loop).
+            if self.offer_manager.reconcile_submitted_cancels_only() != 0:
+                log_event(
+                    "warning",
+                    "refresh_lineage_waiting_for_cancel_confirmation",
+                    "A submitted cancel is awaiting authoritative confirmation; "
+                    "deferring refresh lineage recovery to the next cycle and "
+                    "keeping the bot active",
+                )
+                return
             lineage_state = self.offer_manager.resume_pending_refresh_lineages(
                 _db_buy_all, _db_sell_all
             )

@@ -975,6 +975,24 @@ def test_cycle_resume_checks_both_sides_before_normal_offer_maintenance(monkeypa
     assert calls == [("buy", buys), ("sell", sells)]
 
 
+def test_bot_cycle_settles_submitted_cancel_before_lineage_cancels():
+    """An unconfirmed cancel must make the cycle wait, not stop the loop.
+
+    Live incident 2026-11-18: a trim cancel returned
+    CANCEL_SUBMITTED_UNCONFIRMED and tripped the latch; the next cycle's
+    lineage step attempted another cancel, raised MutationBlocked and the
+    bot loop stopped.
+    """
+
+    import inspect
+    from bot_loop import BotLoop
+
+    source = inspect.getsource(BotLoop._run_one_cycle)
+    guard = source.index("self.offer_manager.reconcile_submitted_cancels_only() != 0")
+    assert guard < source.index("resume_pending_refresh_lineages(")
+    assert "refresh_lineage_waiting_for_cancel_confirmation" in source[guard:]
+
+
 def test_bot_cycle_resumes_refresh_lineages_before_fill_detection():
     """Crash recovery cannot depend on price drift, requote, or excess trimming."""
 
