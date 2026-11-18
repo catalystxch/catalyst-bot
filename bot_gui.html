@@ -5904,6 +5904,23 @@
             justify-content: flex-end;
             min-width: 180px;
         }
+        .cg-panel { flex-direction: column; align-items: stretch; justify-content: flex-start; gap: 8px; }
+        .cg-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+        .cg-head .lc-manual-title { margin-bottom: 0; }
+        .cg-chip {
+            font-size: 0.72em; font-weight: 700; padding: 2px 10px; border-radius: 999px;
+            border: 1px solid rgba(255,255,255,0.25); color: rgba(255,255,255,0.8);
+        }
+        .cg-chip[data-state="running"] { color: var(--status-success); border-color: var(--status-success); }
+        .cg-chip[data-state="holding"] { color: var(--info-300); border-color: var(--info-300); }
+        .cg-chip[data-state="paused"] { color: var(--status-warning); border-color: var(--status-warning); }
+        .cg-row { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; font-size: 0.8em; }
+        .cg-label { color: rgba(255,255,255,0.56); }
+        .cg-bar { flex: 1; min-width: 120px; height: 8px; border-radius: 4px; background: rgba(255,255,255,0.12); overflow: hidden; }
+        .cg-bar-fill { height: 100%; width: 0; background: var(--status-success); transition: width 0.4s; }
+        .cg-text { font-size: 0.76em; color: rgba(255,255,255,0.72); font-family: var(--font-mono); }
+        .cg-text:empty { display: none; }
+        .cg-row .btn[hidden], .cg-row input[hidden] { display: none !important; }
         @media (max-width: 1000px) {
             .lc-manual-panel {
                 flex-direction: column;
@@ -9814,16 +9831,35 @@
                     </div>
                 </div>
 
-                <div class="lc-manual-panel" hidden>
-                    <div class="lc-manual-copy">
-                        <div class="lc-manual-title">Close the Gap <span class="cc-help">?<span class="cc-tooltip">Manual probing mode. Starts a small buy and sell pair inside your normal spread, then tightens over time until it finds the tightest safe level above the current arb floor. This is separate from Dynamic Spreads, Inventory Mgmt, and Competitor Aware because it actively tests a tighter book instead of just nudging quote calculations.</span></span></div>
-                        <div class="lc-manual-sub">Use this when you want the bot to deliberately test whether the market can support a tighter spread than the normal live controls would choose on their own.</div>
-                        <div class="lc-manual-status" id="lcGapStatus">Manual strategy is off.</div>
+                <div class="lc-manual-panel cg-panel" id="cgPanel">
+                    <div class="cg-head">
+                        <div class="lc-manual-title">Close the Gap <span class="cc-help">?<span class="cc-tooltip">Narrows your inner offers towards the middle of the Dexie book, slowly, over the time you choose. Only the inner tier moves; the outer tiers stay where they are. A fill pauses it. Needs thin-market mode and Auto-Requote.</span></span></div>
+                        <span class="cg-chip" id="cgStatus">Off</span>
                     </div>
-                    <div class="lc-manual-actions">
-                        <div id="lcGapDisplay" style="font-size:0.85em; color: var(--text-secondary); margin-bottom: 8px;">Current arb gap: <strong id="lcGapValue">—</strong></div>
-                        <button class="btn" id="boostBtn" hidden style="width: 100%;">Retired</button>
+                    <div class="lc-manual-sub">Narrows your inner offers towards the middle of the Dexie book.</div>
+                    <div class="cg-row">
+                        <label for="cgDuration">Duration</label>
+                        <select id="cgDuration">
+                            <option value="3600">1 hour</option>
+                            <option value="21600" selected>6 hours</option>
+                            <option value="86400">1 day</option>
+                            <option value="259200">3 days</option>
+                            <option value="604800">7 days</option>
+                            <option value="custom">Custom (hours)</option>
+                        </select>
+                        <input type="number" id="cgCustomHours" min="0.25" step="0.25" value="12" style="width: 90px;" hidden aria-label="Custom duration in hours">
+                        <button class="btn" id="cgStartBtn" type="button">Start</button>
+                        <button class="btn" id="cgResumeBtn" type="button" hidden>Resume</button>
+                        <button class="btn" id="cgStopBtn" type="button">Stop</button>
                     </div>
+                    <div class="cg-row">
+                        <span class="cg-label">Progress</span>
+                        <div class="cg-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="cgProgressTrack"><div class="cg-bar-fill" id="cgProgressBar"></div></div>
+                        <span class="cg-text" id="cgProgressText">0%</span>
+                    </div>
+                    <div class="cg-text" id="cgSpreadText"></div>
+                    <div class="cg-text" id="cgPricesText"></div>
+                    <div class="lc-manual-status" id="cgNote"></div>
                 </div>
             </div>
             </div><!-- /.v4-collapsible -->
@@ -12138,66 +12174,6 @@
                 </div>
                 <div class="v4-modal-actions v4-modal-actions--center">
                     <button class="btn btn-config btn-secondary" onclick="closeCancelProgressModal()" style="flex: 1; max-width: 170px;" id="cancelProgressCloseBtn">Hide</button>
-                </div>
-            </div>
-        </div>
-    </div>
-
-    <!-- Boost Confirmation Modal -->
-    <div class="modal" id="boostConfirmModal">
-        <div class="v4-modal-shell v4-modal-shell--success v4-modal-shell--lg">
-            <div class="v4-modal-inner">
-                <div class="v4-modal-hero">
-                    <div class="v4-modal-icon">📈</div>
-                    <div>
-                        <div class="v4-modal-kicker">Probe Ladder</div>
-                        <h3 class="v4-modal-title">Start Close the Gap?</h3>
-                        <p class="v4-modal-copy">This legacy market-testing workflow is retired in v1.4. Offer-book confidence now controls exposure without placing speculative discovery probes.</p>
-                    </div>
-                </div>
-
-                <div id="gapCloserPreview" class="v4-modal-panel v4-modal-panel--success">
-                    Loading market data...
-                </div>
-
-                <div class="v4-modal-panel v4-modal-panel--info">
-                    <div class="v4-modal-inline-grid">
-                        <div class="v4-modal-field">
-                            <label for="gapStartPctInput">Starting aggression</label>
-                            <select id="gapStartPctInput">
-                                <option value="">Find floor (default — start near arb floor)</option>
-                                <option value="50">Balanced (50% of main book)</option>
-                                <option value="75">Cautious (75% of main book)</option>
-                                <option value="90">Very cautious (90% of main book)</option>
-                            </select>
-                        </div>
-                        <div class="v4-modal-field">
-                            <label for="gapSizeInput">Sniper probe size (XCH each) <span class="cc-help">?<span class="cc-tooltip">Uses your sniper pool coins. Smart Settings derives SNIPER_SIZE_XCH from current market and wallet conditions.</span></span></label>
-                            <input type="number" id="gapSizeInput" step="0.001" min="0.001" max="5" value="0.001">
-                        </div>
-                    </div>
-                    <div id="gapSettingsInfo" class="v4-modal-stat-sub" style="margin-top: 12px;"></div>
-                </div>
-
-                <div id="boostRiskInfo" class="v4-modal-panel v4-modal-panel--warning">
-                    Checking market conditions...
-                </div>
-
-                <details class="v4-modal-panel" style="margin-bottom: 0;">
-                    <summary style="cursor: pointer; color: var(--success-200); font-size: 0.88rem; font-weight: 600;">How this mode behaves</summary>
-                    <ol class="v4-modal-list">
-                        <li>Starts with two small offers away from the main book.</li>
-                        <li>If they survive, tightens by 10% every 60 seconds.</li>
-                        <li>If arb bots snap them, widens and waits before probing again.</li>
-                        <li>Live exposure is now governed by attributable offer-book depth, freshness, and manipulation checks.</li>
-                        <li>At the floor, plants an inner-tier offer at the proven price and swaps out the furthest inner offer.</li>
-                        <li>The main ladder then adjusts naturally via the incremental reaction strategy.</li>
-                    </ol>
-                </details>
-
-                <div class="v4-modal-actions v4-modal-actions--center">
-                    <button class="btn btn-config btn-secondary" onclick="closeGapCloserConfirm()" style="flex: 1; max-width: 170px;">Cancel</button>
-                    <button class="btn" id="confirmBoostBtn" onclick="confirmGapCloserActivate()" style="flex: 1; max-width: 170px; background: #064e3b; border: 1px solid var(--status-success); color: var(--status-success);">📈 Start</button>
                 </div>
             </div>
         </div>
@@ -28454,36 +28430,6 @@
                 try { fetchPnLData(); } catch (e) {}
             }
 
-            if (type === 'boost' && data) {
-                const wasActive = _gapCloserActive;
-                _gapCloserActive = data.active || false;
-                if (data.current_spread_bps) {
-                    const oldSpread = _gapCloserSpreadBps;
-                    _gapCloserSpreadBps = data.current_spread_bps;
-                    _gapCloserFloorBps = data.arb_floor_bps || 0;
-                    _gapCloserSteps = data.steps_taken || 0;
-                    // Log tightening steps
-                    if (oldSpread > 0 && data.current_spread_bps < oldSpread) {
-                        addLogEntry('success',
-                            `📈 Step ${data.steps_taken}: ${bps2pct(oldSpread)} → ${bps2pct(data.current_spread_bps)} ` +
-                            `(floor: ${bps2pct(data.arb_floor_bps)})`);
-                    }
-                    // Log arb backoffs
-                    if (oldSpread > 0 && data.current_spread_bps > oldSpread) {
-                        addLogEntry('warning',
-                            `⚠️ Arbed! Backed off: ${bps2pct(oldSpread)} → ${bps2pct(data.current_spread_bps)}`);
-                    }
-                }
-                if (data.convergence_pct && parseFloat(data.convergence_pct) < 100) {
-                    addLogEntry('info',
-                        `📈 Main book converging — now ${parseFloat(data.convergence_pct).toFixed(0)}% of original spread`);
-                }
-                updateGapCloserButton();
-                if (wasActive && !_gapCloserActive) {
-                    addLogEntry('info', '📈 Close the Gap stopped');
-                }
-            }
-
             if (type === 'state' && data) {
                 // Store spread for gap-closer modal
                 if (data.spread_bps) {
@@ -33325,12 +33271,6 @@
         // (Second confirmCancelAll removed — single definition above handles
         // both synchronous and async cancel responses.)
 
-        // ---- Close the Gap button ----
-        let _gapCloserActive = false;
-        let _gapCloserSpreadBps = 0;
-        let _gapCloserFloorBps = 0;
-        let _gapCloserSteps = 0;
-
         function toggleSplashSection() {
             const body = document.getElementById('splashSectionBody');
             const btn = document.getElementById('splashCollapseBtn');
@@ -33340,232 +33280,179 @@
             btn.innerHTML = collapsed ? '&#9650; Collapse' : '&#9660; Expand';
         }
 
-        async function toggleGapCloser() {
-            const btn = document.getElementById('boostBtn');
-            if (!btn) return;
-            const statusEl = document.getElementById('lcGapStatus');
+        // ---- Close the Gap panel (Live Controls) ----
+        // Every server value is written with textContent; nothing goes through innerHTML.
+        const CG_REASONS = {
+            BOT_NOT_RUNNING: 'Start the bot first.',
+            THIN_MARKET_MODE_OFF: 'Close the Gap needs thin-market mode.',
+            AUTO_REQUOTE_OFF: 'Turn on Auto-Requote to use Close the Gap.',
+            MARKET_NOT_USABLE: 'Waiting for a fresh two-sided Dexie book.',
+            INVALID_DURATION: 'Choose a duration between 15 minutes and 30 days.',
+            NO_ASSET: 'Choose a trading pair first.',
+            NOT_PAUSED: 'Close the Gap is not paused.',
+            ERROR: 'Something went wrong. Try again in a moment.',
+        };
+        const CG_STATE_LABELS = { off: 'Off', running: 'Running', paused: 'Paused', holding: 'Holding' };
 
-            if (_gapCloserActive) {
-                // Deactivate
-                btn.disabled = true;
-                btn.textContent = '📈 Stopping...';
-                if (statusEl) statusEl.textContent = 'Stopping gap-closer offers and cancelling the active probe pair...';
-                try {
-                    const resp = await apiFetch(`${API_URL}/boost/deactivate`, { method: 'POST' });
-                    const result = await resp.json();
-                    if (result.success) {
-                        _gapCloserActive = false;
-                        updateGapCloserButton();
-                        addLogEntry('info', `📈 Close the Gap OFF — cancelled ${result.cancelled || 0} offers`);
-                    } else {
-                        addLogEntry('error', '📈 Deactivate failed: ' + (result.error || 'Unknown'));
-                    }
-                } catch (e) {
-                    addLogEntry('error', '📈 Error: ' + e.message);
-                }
-                btn.disabled = false;
-            } else {
-                if (statusEl) statusEl.textContent = 'Preparing the gap-closer preview using current spread and arb gap...';
-                showGapCloserConfirm();
-            }
+        function cgReasonText(result) {
+            if (result && CG_REASONS[result.reason]) return CG_REASONS[result.reason];
+            return 'Close the Gap could not do that. Try again in a moment.';
         }
 
-        function showGapCloserConfirm() {
-            const midPrice = bot_state?.mid_price || '0';
-            const arbGap = bot_state?.arb_gap_bps || '0';
-            const arbNum = parseFloat(arbGap);
-            const mainSpread = bot_state?.spread_bps || '0';
-            const mainSpreadNum = parseFloat(mainSpread);
-            const midNum = parseFloat(midPrice);
-
-            // Pre-fill sniper probe size from SNIPER_SIZE_XCH (same pool, same setting)
-            const sniperSize = parseFloat(bot_state?.sniper?.size_xch || '0.001');
-            const sizeInput = document.getElementById('gapSizeInput');
-            if (sizeInput) sizeInput.value = sniperSize;
-
-            // Check if we have market data yet
-            const hasData = midNum > 0 && mainSpreadNum > 0;
-            const startBtn = document.getElementById('confirmBoostBtn');
-
-            if (!hasData) {
-                // No data yet — show warning, disable start
-                const previewEl = document.getElementById('gapCloserPreview');
-                if (previewEl) {
-                    previewEl.innerHTML =
-                        `<div style="color: var(--status-warning); text-align: center; padding: 10px;">` +
-                        `⚠️ <strong>Waiting for market data...</strong><br>` +
-                        `<span style="font-size: 0.85em;">The bot needs to complete at least one loop cycle ` +
-                        `to get current offer-book pricing. Start the bot and wait a moment, then try again.</span>` +
-                        `</div>`;
-                }
-                const riskEl = document.getElementById('boostRiskInfo');
-                if (riskEl) riskEl.innerHTML = `<span style="color: var(--slate-400);">No price data available yet.</span>`;
-                const infoEl = document.getElementById('gapSettingsInfo');
-                if (infoEl) infoEl.innerHTML = '';
-                if (startBtn) { startBtn.disabled = true; startBtn.style.opacity = '0.4'; }
-                document.getElementById('boostConfirmModal').classList.add('active');
-                return;
-            }
-
-            // Enable start button (in case it was disabled from a previous no-data open)
-            if (startBtn) { startBtn.disabled = false; startBtn.style.opacity = '1'; }
-
-            // Calculate strategy preview
-            const previewEl = document.getElementById('gapCloserPreview');
-            if (previewEl) {
-                const startPct = 75;
-                const startBps = Math.round(mainSpreadNum * startPct / 100);
-                const floorBps = Math.max(1, Math.ceil(arbNum) + 20);
-                const effectiveStart = Math.max(startBps, floorBps);  // Can't start below floor
-                const stepsNeeded = effectiveStart > floorBps ? Math.ceil(Math.log(floorBps / effectiveStart) / Math.log(0.9)) : 0;
-                const estTime = stepsNeeded * 1;  // 1 min per step (60s cooldown)
-
-                previewEl.innerHTML =
-                    `<div style="display: grid; grid-template-columns: 1fr 1fr; gap: 6px 15px;">` +
-                    `<span style="color: var(--slate-400);">Main book spread:</span><strong>${bps2pct(mainSpreadNum)}</strong>` +
-                    `<span style="color: var(--slate-400);">Starting at:</span><strong>${bps2pct(effectiveStart)}</strong>` +
-                    `<span style="color: var(--slate-400);">Arb floor:</span><strong>${bps2pct(floorBps)} (gap ${bps2pct(arbNum)} + buffer)</strong>` +
-                    `<span style="color: var(--slate-400);">Est. steps to floor:</span><strong>~${stepsNeeded} steps (~${estTime} min)</strong>` +
-                    `</div>`;
-            }
-
-            // Update aggression selector info
-            const selectEl = document.getElementById('gapStartPctInput');
-            const infoEl = document.getElementById('gapSettingsInfo');
-            const updateInfo = () => {
-                const raw = selectEl ? selectEl.value : '';
-                const floorBps = Math.max(1, Math.ceil(arbNum) + 20);
-                let effectiveStart;
-                let modeNote;
-                if (raw === '') {
-                    // Find-floor default — start at 1.5x arb floor (clamped to 30bps min)
-                    effectiveStart = Math.max(Math.round(floorBps * 1.5), 30);
-                    modeNote = ' (anchored to arb floor — most aggressive)';
-                } else {
-                    const pct = parseInt(raw);
-                    const startBps = Math.round(mainSpreadNum * pct / 100);
-                    effectiveStart = Math.max(startBps, floorBps);
-                    modeNote = ` (${pct}% of main book)`;
-                }
-                if (infoEl) {
-                    infoEl.innerHTML = `Will start at <strong>${bps2pct(effectiveStart)}</strong>${modeNote} ` +
-                        `and tighten 10% every 60s.`;
-                }
-            };
-            if (selectEl) selectEl.onchange = updateInfo;
-            updateInfo();
-
-            // Risk info
-            const riskEl = document.getElementById('boostRiskInfo');
-            if (riskEl) {
-                if (arbNum > 100) {
-                    riskEl.innerHTML = `<span style="color: var(--status-warning);">⚠️ <strong>Arb gap is ${bps2pct(arbNum)}</strong> — ` +
-                        `gap-closer will never tighten below ${bps2pct(Math.ceil(arbNum) + 20)} to stay safe.</span>`;
-                } else if (arbNum > 0) {
-                    riskEl.innerHTML = `<span style="color: var(--status-success);">✅ Low arb gap (${bps2pct(arbNum)}) — ` +
-                        `good conditions for gap closing.</span>`;
-                } else {
-                    riskEl.innerHTML = `<span style="color: var(--info-300);">Mid price: ${midNum.toFixed(8)} XCH — arb gap not yet calculated.</span>`;
-                }
-            }
-
-            document.getElementById('boostConfirmModal').classList.add('active');
+        function cgSetNote(text) {
+            const el = document.getElementById('cgNote');
+            if (el) el.textContent = text || '';
         }
 
-        function closeGapCloserConfirm() {
-            document.getElementById('boostConfirmModal').classList.remove('active');
+        function cgDurationSeconds() {
+            const sel = document.getElementById('cgDuration');
+            if (!sel) return 0;
+            if (sel.value === 'custom') {
+                const hours = parseFloat((document.getElementById('cgCustomHours') || {}).value);
+                return Number.isFinite(hours) ? Math.round(hours * 3600) : 0;
+            }
+            return parseInt(sel.value, 10) || 0;
         }
 
-        async function confirmGapCloserActivate() {
-            const selectEl = document.getElementById('gapStartPctInput');
-            const sizeInput = document.getElementById('gapSizeInput');
-            // Empty value ("Find floor") means: omit start_pct so the backend
-            // uses its aggressive floor-anchored default. Numeric value means
-            // user picked a "% of main book" override.
-            const rawPct = selectEl ? selectEl.value : '';
-            const startPct = rawPct === '' ? null : parseInt(rawPct);
-            const sizeXch = sizeInput ? parseFloat(sizeInput.value) : 0.001;
+        function cgFormatLeft(seconds) {
+            const total = Math.max(0, Math.round(Number(seconds) || 0));
+            const d = Math.floor(total / 86400);
+            const h = Math.floor((total % 86400) / 3600);
+            const m = Math.floor((total % 3600) / 60);
+            if (d > 0) return d + 'd ' + h + 'h';
+            if (h > 0) return h + 'h ' + m + 'm';
+            return m + 'm';
+        }
 
-            closeGapCloserConfirm();
-            const btn = document.getElementById('boostBtn');
-            const statusEl = document.getElementById('lcGapStatus');
-            if (btn) {
-                btn.disabled = true;
-                btn.textContent = '📈 Starting...';
+        function cgFmtPct(value) {
+            const n = parseFloat(value);
+            return Number.isFinite(n) ? n.toFixed(1) + '%' : '';
+        }
+
+        function cgRender(data) {
+            const st = (data && data.state) || {};
+            const state = CG_STATE_LABELS[st.state] ? st.state : 'off';
+            const chip = document.getElementById('cgStatus');
+            if (chip) {
+                chip.textContent = CG_STATE_LABELS[state];
+                chip.setAttribute('data-state', state);
             }
-            if (statusEl) statusEl.textContent = `Starting manual probe pair at ${sizeXch} XCH per side...`;
+            const available = data && data.available !== false;
+            const start = document.getElementById('cgStartBtn');
+            const stop = document.getElementById('cgStopBtn');
+            const resume = document.getElementById('cgResumeBtn');
+            if (start) { start.hidden = false; start.disabled = !available; start.textContent = state === 'off' ? 'Start' : 'Restart'; }
+            if (stop) stop.disabled = state === 'off';
+            if (resume) resume.hidden = state !== 'paused';
+
+            const pct = Math.max(0, Math.min(100, Math.round((parseFloat(data && data.progress) || 0) * 100)));
+            const bar = document.getElementById('cgProgressBar');
+            if (bar) bar.style.width = pct + '%';
+            const track = document.getElementById('cgProgressTrack');
+            if (track) track.setAttribute('aria-valuenow', String(pct));
+            const progressText = document.getElementById('cgProgressText');
+            if (progressText) {
+                progressText.textContent = state === 'off'
+                    ? '0%'
+                    : pct + '%' + (state === 'holding' ? ' · holding' : ' · ' + cgFormatLeft(data.seconds_left) + ' left');
+            }
+
+            const spread = document.getElementById('cgSpreadText');
+            if (spread) {
+                const s = cgFmtPct(data && data.inner_spread_pct);
+                spread.textContent = s ? 'Inner spread ' + s : '';
+            }
+            const prices = document.getElementById('cgPricesText');
+            if (prices) {
+                const parts = [];
+                if (data && data.inner_buy) parts.push('Best buy ' + data.inner_buy);
+                if (data && data.inner_sell) parts.push('Best sell ' + data.inner_sell);
+                if (data && data.meet_point) parts.push('Meet point ' + data.meet_point);
+                prices.textContent = parts.join('   ');
+            }
+
+            const notes = [];
+            if (!available) notes.push(CG_REASONS.BOT_NOT_RUNNING + ' Close the Gap also needs thin-market mode.');
+            const rails = (data && data.rails) || {};
+            if (rails.sell) notes.push('Sell side held at your minimum price.');
+            if (rails.buy) notes.push('Buy side held at your maximum price.');
+            const fill = data && data.last_fill;
+            if (state === 'paused' && fill) {
+                notes.push('Paused by a ' + String(fill.side || '') + ' fill at ' + String(fill.price || '') + '. Resume or stop.');
+            }
+            cgSetNote(notes.join(' '));
+        }
+
+        async function cgRefresh() {
             try {
-                const body = { size_xch: sizeXch };
-                if (startPct !== null) body.start_pct = startPct;
-                const resp = await apiFetch(`${API_URL}/boost/activate`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(body),
-                });
-                const result = await resp.json();
-                if (resp.status === 503) {
-                    // Market data not ready yet — tell the user to wait
-                    if (btn) btn.textContent = '📈 Close the Gap';
-                    if (statusEl) statusEl.textContent = 'Market data not ready yet — please wait a few seconds and try again.';
-                    addLogEntry('warning', '📈 Not ready: ' + (result.error || 'Market data still loading'));
-                } else if (result.success) {
-                    _gapCloserActive = true;
-                    _gapCloserSpreadBps = result.spread_bps || 0;
-                    _gapCloserFloorBps = result.arb_floor_bps || 0;
-                    _gapCloserSteps = 0;
-                    updateGapCloserButton();
-                    // Immediately refresh Recommendations so the "Close the Gap"
-                    // suggestion disappears the instant the user activates it,
-                    // rather than waiting for the next dashboard poll.
-                    if (typeof saUpdateAdvisor === 'function' && window._lastDashboard) {
-                        saUpdateAdvisor(window._lastDashboard);
-                    }
-                    addLogEntry('success',
-                        `📈 Close the Gap ON — started at ${bps2pct(result.spread_bps)} ` +
-                        `(floor: ${bps2pct(result.arb_floor_bps)}), ${sizeXch} XCH each`);
-                    if (result.warnings && result.warnings.length > 0) {
-                        result.warnings.forEach(w => addLogEntry('warning', '   ⚠️ ' + w));
-                    }
+                const resp = await apiFetch(`${API_URL}/close-gap/state`);
+                const data = await resp.json();
+                if (data && data.success) {
+                    cgRender(data);
                 } else {
-                    addLogEntry('error', '📈 Activate failed: ' + (result.error || 'Unknown'));
+                    cgSetNote(cgReasonText(data));
                 }
             } catch (e) {
-                addLogEntry('error', '📈 Error: ' + e.message);
+                cgSetNote('Close the Gap status is unavailable right now.');
             }
-            if (btn) btn.disabled = false;
         }
 
-        function updateGapCloserButton() {
-            const btn = document.getElementById('boostBtn');
-            const statusEl = document.getElementById('lcGapStatus');
-            if (!btn) return;
-            if (_gapCloserActive) {
-                btn.style.background = '#064e3b';
-                btn.style.border = '1px solid var(--status-success)';
-                btn.style.color = 'var(--status-success)';
-                btn.style.boxShadow = '0 0 8px rgba(16, 185, 129, 0.3)';
-                if (_gapCloserSpreadBps > 0) {
-                    btn.textContent = `🛑 ${bps2pct(_gapCloserSpreadBps)} · Press to Stop`;
-                    if (statusEl) {
-                        let statusText = `Active at ${bps2pct(_gapCloserSpreadBps)}`;
-                        if (_gapCloserFloorBps > 0) statusText += ` · floor ${bps2pct(_gapCloserFloorBps)}`;
-                        if (_gapCloserSteps > 0) statusText += ` · ${_gapCloserSteps} step${_gapCloserSteps === 1 ? '' : 's'}`;
-                        statusEl.textContent = statusText;
-                    }
-                } else {
-                    btn.textContent = '🛑 Closing… · Press to Stop';
-                    if (statusEl) statusEl.textContent = 'Gap closer is active and waiting for its first confirmed spread update...';
-                }
-            } else {
-                btn.style.background = 'linear-gradient(135deg, rgba(245,158,11,0.28), rgba(16,185,129,0.22))';
-                btn.style.border = '1px solid rgba(245,158,11,0.55)';
-                btn.style.color = 'var(--warning-200)';
-                btn.style.fontWeight = '600';
-                btn.style.boxShadow = '0 0 6px rgba(245,158,11,0.18)';
-                btn.textContent = '📈 Close the Gap';
-                if (statusEl) statusEl.textContent = 'Manual strategy is off.';
-                _gapCloserSpreadBps = 0;
+        async function cgPost(path, body) {
+            const options = { method: 'POST' };
+            if (body) {
+                options.headers = { 'Content-Type': 'application/json' };
+                options.body = JSON.stringify(body);
             }
+            try {
+                const resp = await apiFetch(path, options);
+                const result = await resp.json();
+                if (result && result.success) {
+                    cgSetNote('');
+                } else {
+                    cgSetNote(cgReasonText(result));
+                }
+            } catch (e) {
+                cgSetNote('Close the Gap could not reach the bot. Try again.');
+            }
+            await cgRefresh();
+        }
+
+        async function cgStart() {
+            const seconds = cgDurationSeconds();
+            if (seconds <= 0) {
+                cgSetNote(CG_REASONS.INVALID_DURATION);
+                return;
+            }
+            await cgPost(`${API_URL}/close-gap/start`, { duration_seconds: seconds });
+        }
+
+        async function cgStop() { await cgPost(`${API_URL}/close-gap/stop`); }
+
+        async function cgResume() { await cgPost(`${API_URL}/close-gap/resume`); }
+
+        function cgInit() {
+            const sel = document.getElementById('cgDuration');
+            const custom = document.getElementById('cgCustomHours');
+            if (sel && custom) {
+                sel.addEventListener('change', () => { custom.hidden = sel.value !== 'custom'; });
+            }
+            const wire = (id, fn) => {
+                const el = document.getElementById(id);
+                if (el) el.addEventListener('click', fn);
+            };
+            wire('cgStartBtn', cgStart);
+            wire('cgStopBtn', cgStop);
+            wire('cgResumeBtn', cgResume);
+            cgRefresh();
+            setInterval(() => {
+                const panel = document.getElementById('cgPanel');
+                if (panel && panel.offsetParent !== null) cgRefresh();
+            }, 10000);
+        }
+        if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', cgInit);
+        } else {
+            cgInit();
         }
 
         async function startSageServices() {

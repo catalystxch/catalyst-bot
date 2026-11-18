@@ -1,0 +1,83 @@
+"""Close the Gap panel: static checks on bot_gui.html (no browser)."""
+
+import re
+from pathlib import Path
+
+HTML = (Path(__file__).resolve().parents[1] / "bot_gui.html").read_text(
+    encoding="utf-8"
+)
+
+IDS = (
+    "cgDuration",
+    "cgCustomHours",
+    "cgStartBtn",
+    "cgStopBtn",
+    "cgResumeBtn",
+    "cgProgressBar",
+    "cgProgressText",
+    "cgSpreadText",
+    "cgPricesText",
+    "cgStatus",
+)
+
+
+def _function_body(name: str) -> str:
+    start = HTML.index(f"function {name}(")
+    nxt = re.search(r"\n        (?:async )?function \w+\(", HTML[start + 10 :])
+    end = start + 10 + nxt.start() if nxt else len(HTML)
+    return HTML[start:end]
+
+
+def _panel() -> str:
+    start = HTML.index('id="cgPanel"')
+    start = HTML.rindex("<div", 0, start)
+    return HTML[start : HTML.index("END LIVE CONTROLS", start)]
+
+
+def test_panel_is_visible_and_has_all_ids():
+    panel = _panel()
+    assert "hidden" not in panel.split(">", 1)[0]
+    for element_id in IDS:
+        assert f'id="{element_id}"' in panel, element_id
+    for value in ("3600", "21600", "86400", "259200", "604800", "custom"):
+        assert f'value="{value}"' in panel, value
+
+
+def test_old_boost_button_and_modal_are_gone():
+    assert "boostBtn" not in HTML
+    assert "lcGapStatus" not in HTML
+    assert "toggleGapCloser" not in HTML
+    assert "boostConfirmModal" not in HTML
+    assert "Retired</button>" not in HTML
+
+
+def test_start_stop_resume_call_the_close_gap_routes():
+    assert "/close-gap/start" in _function_body("cgStart")
+    assert "/close-gap/stop" in _function_body("cgStop")
+    assert "/close-gap/resume" in _function_body("cgResume")
+    assert "/close-gap/state" in _function_body("cgRefresh")
+
+
+def test_server_values_never_reach_innerhtml():
+    code = "".join(
+        _function_body(n)
+        for n in ("cgStart", "cgStop", "cgResume", "cgRefresh", "cgRender")
+    )
+    assert "innerHTML" not in code
+    assert "textContent" in code
+    assert "onclick=" not in _panel()
+
+
+def test_refusal_reasons_have_plain_words():
+    for text in (
+        "Turn on Auto-Requote to use Close the Gap.",
+        "Waiting for a fresh two-sided Dexie book.",
+        "Start the bot first.",
+        "Close the Gap needs thin-market mode.",
+        "Choose a trading pair first.",
+    ):
+        assert text in HTML
+
+
+def test_refresh_runs_every_ten_seconds():
+    assert re.search(r"setInterval\(.*?10000\)", _function_body("cgInit"), re.S)

@@ -520,7 +520,8 @@ def test_retired_amm_controls_are_not_user_visible():
 
     assert 'data-key="SNIPER_ENABLED" hidden' in html
     assert 'id="pnlSniperStatsPanel" hidden' in html
-    assert 'id="boostBtn" hidden' in html
+    assert 'id="boostBtn"' not in html
+    assert 'id="cgPanel"' in html
     assert 'id="ccTibetLink"' not in html
     assert "Confidence State" in html
     assert "Required Independent Depth" in html
