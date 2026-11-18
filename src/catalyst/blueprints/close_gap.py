@@ -16,6 +16,7 @@ from flask import Blueprint, jsonify, request
 
 import api_server
 import close_gap
+import ladder_sizing
 from config import cfg
 from super_log import slog
 
@@ -160,6 +161,26 @@ def api_close_gap_state():
                 (Decimal(str(inner_sell)) - Decimal(str(inner_buy))) / meet_point * 100
             )
 
+        start_spread = None
+        if bid is not None and ask is not None and meet_point and meet_point > 0:
+            edges_now = ladder_sizing.thin_market_edges(
+                trusted_bid=bid,
+                trusted_ask=ask,
+                step_bps=cfg.THIN_MARKET_EDGE_STEP_BPS,
+            )
+            if edges_now is not None:
+                start_spread = (edges_now[1] - edges_now[0]) / meet_point * 100
+
+        reason = None
+        if bot is None or not getattr(bot, "_running", False):
+            reason = "BOT_NOT_RUNNING"
+        elif not cfg.THIN_MARKET_MODE:
+            reason = "THIN_MARKET_MODE_OFF"
+        available = reason is None
+
+        def _rail(value):
+            return str(value) if value is not None and Decimal(str(value)) > 0 else None
+
         return jsonify(
             {
                 "success": True,
@@ -172,7 +193,16 @@ def api_close_gap_state():
                 "meet_point": _price_str(meet_point),
                 "rails": dict(state.rails),
                 "last_fill": state.last_fill,
-                "available": bool(cfg.THIN_MARKET_MODE and bot is not None),
+                "available": available,
+                "reason": reason,
+                "start_spread_pct": _price_str(start_spread),
+                "target_spread_pct": str(
+                    Decimal(str(cfg.CLOSE_GAP_MIN_SPREAD_BPS)) / 100
+                ),
+                "rail_prices": {
+                    "buy": _rail(cfg.HARD_MAX_PRICE_XCH),
+                    "sell": _rail(cfg.HARD_MIN_PRICE_XCH),
+                },
             }
         )
     except Exception as exc:

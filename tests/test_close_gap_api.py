@@ -230,3 +230,53 @@ def test_save_failure_is_not_invalid_duration(client, monkeypatch):
     monkeypatch.setattr(close_gap, "save_state", boom)
     body = _start(client).get_json()
     assert body["success"] is False and body["reason"] != "INVALID_DURATION"
+
+
+def test_state_reason_when_bot_not_running(client, monkeypatch):
+    monkeypatch.setattr(api_server, "bot", _bot(running=False))
+    body = _get(client, "/api/close-gap/state").get_json()
+    assert body["available"] is False
+    assert body["reason"] == "BOT_NOT_RUNNING"
+    monkeypatch.setattr(api_server, "bot", None)
+    body = _get(client, "/api/close-gap/state").get_json()
+    assert body["reason"] == "BOT_NOT_RUNNING"
+
+
+def test_state_reason_when_thin_market_off(client, monkeypatch):
+    monkeypatch.setattr(cfg, "THIN_MARKET_MODE", False, raising=False)
+    body = _get(client, "/api/close-gap/state").get_json()
+    assert body["available"] is False
+    assert body["reason"] == "THIN_MARKET_MODE_OFF"
+
+
+def test_state_reason_null_when_available(client):
+    body = _get(client, "/api/close-gap/state").get_json()
+    assert body["available"] is True
+    assert body["reason"] is None
+
+
+def test_state_spreads(client, monkeypatch):
+    monkeypatch.setattr(cfg, "THIN_MARKET_EDGE_STEP_BPS", D("10"), raising=False)
+    monkeypatch.setattr(cfg, "CLOSE_GAP_MIN_SPREAD_BPS", D("100"), raising=False)
+    body = _get(client, "/api/close-gap/state").get_json()
+    # bid 0.00009, ask 0.00011, mid 0.0001; edges 0.00009009 / 0.00010989
+    expected = (D("0.00010989") - D("0.00009009")) / D("0.0001") * 100
+    assert D(body["start_spread_pct"]) == expected
+    assert D(body["target_spread_pct"]) == D("1")
+
+
+def test_state_start_spread_null_without_book(client, monkeypatch):
+    monkeypatch.setattr(api_server, "bot", None)
+    body = _get(client, "/api/close-gap/state").get_json()
+    assert body["start_spread_pct"] is None
+
+
+def test_state_rail_prices(client, monkeypatch):
+    monkeypatch.setattr(cfg, "HARD_MAX_PRICE_XCH", D("0"), raising=False)
+    monkeypatch.setattr(cfg, "HARD_MIN_PRICE_XCH", D("0.00009"), raising=False)
+    body = _get(client, "/api/close-gap/state").get_json()
+    assert body["rail_prices"] == {"buy": None, "sell": "0.00009"}
+    monkeypatch.setattr(cfg, "HARD_MAX_PRICE_XCH", D("0.0002"), raising=False)
+    monkeypatch.setattr(cfg, "HARD_MIN_PRICE_XCH", D("0"), raising=False)
+    body = _get(client, "/api/close-gap/state").get_json()
+    assert body["rail_prices"] == {"buy": "0.0002", "sell": None}

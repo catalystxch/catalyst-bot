@@ -81,3 +81,13 @@ def test_refusal_reasons_have_plain_words():
 
 def test_refresh_runs_every_ten_seconds():
     assert re.search(r"setInterval\(.*?10000\)", _function_body("cgInit"), re.S)
+
+
+def test_panel_uses_reason_spreads_and_rail_prices():
+    body = _function_body("cgRender")
+    assert "data.reason" in body
+    assert "start_spread_pct" in body and "target_spread_pct" in body
+    assert "started " in body and "target " in body
+    assert "rail_prices" in body
+    assert "innerHTML" not in body
+    assert "Close the Gap also needs thin-market mode" not in HTML

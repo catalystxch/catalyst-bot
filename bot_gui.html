@@ -33360,7 +33360,12 @@
             const spread = document.getElementById('cgSpreadText');
             if (spread) {
                 const s = cgFmtPct(data && data.inner_spread_pct);
-                spread.textContent = s ? 'Inner spread ' + s : '';
+                const bits = [];
+                const started = cgFmtPct(data && data.start_spread_pct);
+                const target = cgFmtPct(data && data.target_spread_pct);
+                if (started) bits.push('started ' + started);
+                if (target) bits.push('target ' + target);
+                spread.textContent = s ? 'Inner spread ' + s + (bits.length ? ' (' + bits.join(', ') + ')' : '') : '';
             }
             const prices = document.getElementById('cgPricesText');
             if (prices) {
@@ -33372,10 +33377,11 @@
             }
 
             const notes = [];
-            if (!available) notes.push(CG_REASONS.BOT_NOT_RUNNING + ' Close the Gap also needs thin-market mode.');
+            if (!available) notes.push(CG_REASONS[data && data.reason] || CG_REASONS.BOT_NOT_RUNNING);
             const rails = (data && data.rails) || {};
-            if (rails.sell) notes.push('Sell side held at your minimum price.');
-            if (rails.buy) notes.push('Buy side held at your maximum price.');
+            const railPrices = (data && data.rail_prices) || {};
+            if (rails.sell) notes.push('Sell side held at your minimum price' + (railPrices.sell ? ' ' + railPrices.sell : '') + '.');
+            if (rails.buy) notes.push('Buy side held at your maximum price' + (railPrices.buy ? ' ' + railPrices.buy : '') + '.');
             const fill = data && data.last_fill;
             if (state === 'paused' && fill) {
                 notes.push('Paused by a ' + String(fill.side || '') + ' fill at ' + String(fill.price || '') + '. Resume or stop.');
