@@ -988,9 +988,17 @@ def test_bot_cycle_settles_submitted_cancel_before_lineage_cancels():
     from bot_loop import BotLoop
 
     source = inspect.getsource(BotLoop._run_one_cycle)
-    guard = source.index("self.offer_manager.reconcile_submitted_cancels_only() != 0")
-    assert guard < source.index("resume_pending_refresh_lineages(")
-    assert "refresh_lineage_waiting_for_cancel_confirmation" in source[guard:]
+    settle = source.index("self.offer_manager.reconcile_submitted_cancels_only()")
+    lineage = source.index("resume_pending_refresh_lineages(")
+    assert settle < lineage
+    # The proof read's own duration is allowed at the next continuity
+    # boundary (live 22:16: a 97 s proof read was treated as a clock jump).
+    boundary = source.index("self._runtime_recovery_cycle_boundary(", settle)
+    assert boundary < lineage
+    assert "proof_elapsed" in source[boundary:lineage]
+    guard = source.index("if settle_result != 0:", settle)
+    assert guard < lineage
+    assert "refresh_lineage_waiting_for_cancel_confirmation" in source[guard:lineage]
 
 
 def test_bot_cycle_resumes_refresh_lineages_before_fill_detection():

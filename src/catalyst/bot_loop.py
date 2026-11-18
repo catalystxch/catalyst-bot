@@ -11212,7 +11212,29 @@ class BotLoop:
             # cycle and wait for the next proof poll instead of letting the
             # lineage step attempt a cancel behind the closed gate (which
             # raises MutationBlocked and stops the bot loop).
-            if self.offer_manager.reconcile_submitted_cancels_only() != 0:
+            # Collecting Sage proof can legitimately take longer than the
+            # normal continuity window; allow this known RPC boundary's own
+            # observed duration (as the step-7c retry pass does) so a slow
+            # proof read is not mistaken for a clock discontinuity.
+            proof_started = self._runtime_recovery_monotonic()
+            settle_result = self.offer_manager.reconcile_submitted_cancels_only()
+            try:
+                proof_elapsed = Decimal(
+                    str(self._runtime_recovery_monotonic())
+                ) - Decimal(str(proof_started))
+            except Exception:
+                proof_elapsed = self._runtime_recovery_gap_seconds
+            if not self._runtime_recovery_cycle_boundary(
+                # The normal window still bounds the work since the previous
+                # boundary; only the observed proof read is added on top.
+                maximum_monotonic_gap_seconds=(
+                    Decimal(str(self._runtime_recovery_gap_seconds))
+                    + max(Decimal("0"), proof_elapsed)
+                    + Decimal("1")
+                )
+            ):
+                return
+            if settle_result != 0:
                 log_event(
                     "warning",
                     "refresh_lineage_waiting_for_cancel_confirmation",
