@@ -94,3 +94,80 @@ def test_other_latch_reasons_still_stop(monkeypatch):
         reason="INVALID_LINEAGE",
     )
     assert _loop().can_defer_mutation_safety_stop("UNRESOLVED_OPERATIONS") is False
+
+
+def test_confirmed_cancel_still_latched_keeps_the_bot_running(monkeypatch):
+    """Live 2026-11-19 11:44: the cancel was confirmed at 11:43:28 but the
+    latch stayed tripped with no journal blocker, and the bot was stopped."""
+    _patch(monkeypatch, latched=[CANCEL_A], blockers=[])
+    assert _loop().can_defer_mutation_safety_stop("UNRESOLVED_OPERATIONS") is True
+
+
+def test_non_cancel_latched_with_no_blockers_still_stops(monkeypatch):
+    _patch(monkeypatch, latched=["create:" + "c" * 64], blockers=[])
+    assert _loop().can_defer_mutation_safety_stop("UNRESOLVED_OPERATIONS") is False
+
+
+class _Runtime:
+    def __init__(self, released):
+        self.released = released
+        self.calls = []
+
+    def release_resolved(self, generation, operation_ids):
+        self.calls.append((generation, list(operation_ids)))
+        return {"released": self.released}
+
+
+def _manager_with(monkeypatch, latch, runtime):
+    import mutation_gate
+    from offer_manager import OfferManager
+
+    monkeypatch.setattr(database, "get_runtime_safety_latch", lambda: latch)
+    monkeypatch.setattr(database, "get_unresolved_offer_operation_blockers", lambda: [])
+    monkeypatch.setattr(mutation_gate, "current_runtime", lambda: runtime)
+    return OfferManager.__new__(OfferManager)
+
+
+def test_resolved_cancel_latch_is_released_in_the_loop(monkeypatch):
+    runtime = _Runtime(True)
+    latch = {
+        "state": "tripped",
+        "generation": 163,
+        "reason_code": "UNRESOLVED_OPERATIONS",
+        "blocking_operation_ids_json": json.dumps([CANCEL_A]),
+    }
+    manager = _manager_with(monkeypatch, latch, runtime)
+    assert manager.reconcile_submitted_cancels_only() == 0
+    assert runtime.calls == [(163, [CANCEL_A])]
+
+
+def test_latch_stays_closed_when_the_gate_refuses_release(monkeypatch):
+    runtime = _Runtime(False)
+    latch = {
+        "state": "tripped",
+        "generation": 163,
+        "reason_code": "UNRESOLVED_OPERATIONS",
+        "blocking_operation_ids_json": json.dumps([CANCEL_A]),
+    }
+    manager = _manager_with(monkeypatch, latch, runtime)
+    assert manager.reconcile_submitted_cancels_only() == -1
+
+
+def test_other_latch_reasons_are_not_released_here(monkeypatch):
+    runtime = _Runtime(True)
+    latch = {
+        "state": "tripped",
+        "generation": 9,
+        "reason_code": "INVALID_LINEAGE",
+        "blocking_operation_ids_json": json.dumps([CANCEL_A]),
+    }
+    manager = _manager_with(monkeypatch, latch, runtime)
+    assert manager.reconcile_submitted_cancels_only() == 0
+    assert runtime.calls == []
+
+
+def test_no_latch_means_nothing_to_settle(monkeypatch):
+    runtime = _Runtime(True)
+    manager = _manager_with(monkeypatch, {"state": "resolved"}, runtime)
+    assert manager.reconcile_submitted_cancels_only() == 0
+    assert runtime.calls == []

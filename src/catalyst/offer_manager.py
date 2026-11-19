@@ -9895,6 +9895,58 @@ class OfferManager:
             )
         return False
 
+    def _release_latch_with_resolved_cancels(self) -> int:
+        """Release a cancel latch whose blockers all have terminal proof.
+
+        Returns 0 when nothing blocks (no latch, or it was released) and -1
+        while the latch must stay closed. The gate re-verifies every named
+        operation against the journal before releasing anything.
+        """
+
+        try:
+            latch = database.get_runtime_safety_latch()
+        except Exception:
+            # Unreadable latch: nothing provable to release here, and the
+            # gate itself still refuses every mutation (unchanged behaviour).
+            return 0
+        if type(latch) is not dict or latch.get("state") != "tripped":
+            return 0
+        if latch.get("reason_code") != "UNRESOLVED_OPERATIONS":
+            # Not a cancel-settlement latch: nothing for this proof-only
+            # path to settle (unchanged behaviour; the gate stays closed).
+            return 0
+        generation = latch.get("generation")
+        try:
+            operation_ids = json.loads(latch.get("blocking_operation_ids_json") or "")
+        except (TypeError, ValueError):
+            return -1
+        if (
+            type(generation) is not int
+            or type(operation_ids) is not list
+            or not 1 <= len(operation_ids) <= 256
+            or any(
+                type(value) is not str or not value.startswith("cancel:")
+                for value in operation_ids
+            )
+        ):
+            return -1
+        runtime = mutation_gate.current_runtime()
+        if runtime is None:
+            return -1
+        try:
+            released = runtime.release_resolved(generation, operation_ids)
+        except Exception:
+            return -1
+        if isinstance(released, dict) and released.get("released") is True:
+            log_event(
+                "info",
+                "cancel_latch_released",
+                "Confirmed cancel proof released the safety latch",
+                data={"operations": len(operation_ids)},
+            )
+            return 0
+        return -1
+
     def reconcile_submitted_cancels_only(self) -> int:
         """Settle submitted cancel blockers without initiating a wallet effect.
 
@@ -9912,6 +9964,12 @@ class OfferManager:
                 f"Could not read unresolved cancellations: {type(exc).__name__}",
             )
             return -1
+        if not blockers:
+            # Every cancel the latch names may already carry authoritative
+            # proof while the latch itself is still tripped (live 2026-11-19
+            # 11:43: confirmed at 11:43:28, never released, bot stopped at
+            # 11:44). Release it through the gate's own journal proof check.
+            return self._release_latch_with_resolved_cancels()
         if blockers:
             bulk_manifest = self._sage_bulk_cancel_manifest_for_blockers(blockers)
             if bulk_manifest is not None:

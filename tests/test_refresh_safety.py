@@ -1004,6 +1004,21 @@ def test_lineage_resume_waits_when_the_other_sides_cancel_closes_the_gate(
     assert calls == ["buy", "sell"]
 
 
+def test_expiry_refresh_defers_instead_of_aborting_the_cycle():
+    """Live 2026-11-19 11:40: the pre-emptive expiry refresh cancel was refused
+    by the gate while another cancel awaited proof, aborting the cycle."""
+
+    import inspect
+    from bot_loop import BotLoop
+
+    source = inspect.getsource(BotLoop._run_one_cycle)
+    call = source.index('reason="pre_emptive_refresh"')
+    guard = source.rindex("try:", 0, call)
+    handler = source.index("except mutation_gate.MutationBlocked", call)
+    assert source.index("self.offer_manager.cancel_offers(", guard) < call
+    assert "step7_refresh_deferred" in source[handler : handler + 600]
+
+
 def test_bot_cycle_settles_submitted_cancel_before_lineage_cancels():
     """An unconfirmed cancel must make the cycle wait, not stop the loop.
 

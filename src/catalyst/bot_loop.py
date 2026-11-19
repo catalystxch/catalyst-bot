@@ -10487,9 +10487,23 @@ class BotLoop:
             or latch.get("state") != "tripped"
             or latch.get("reason_code") != "UNRESOLVED_OPERATIONS"
             or type(blockers) is not list
-            or not blockers
         ):
             return False
+        if not blockers:
+            # Every named cancel already has terminal proof; only the latch
+            # release is outstanding, which the next cycle performs.
+            try:
+                latched = json.loads(latch.get("blocking_operation_ids_json") or "[]")
+            except (TypeError, ValueError):
+                return False
+            return (
+                type(latched) is list
+                and bool(latched)
+                and all(
+                    type(value) is str and value.startswith("cancel:")
+                    for value in latched
+                )
+            )
         blocker_ids = set()
         for row in blockers:
             if type(row) is not dict:
@@ -11475,9 +11489,24 @@ class BotLoop:
                 # blocking 60-90s for coins to return would stall the loop.
                 if not self._enter_runtime_effect_phase("cancel"):
                     return False
-                cancel_result = self.offer_manager.cancel_offers(
-                    expiring_tids, reason="pre_emptive_refresh", skip_confirmation=True
-                )
+                try:
+                    cancel_result = self.offer_manager.cancel_offers(
+                        expiring_tids,
+                        reason="pre_emptive_refresh",
+                        skip_confirmation=True,
+                    )
+                except mutation_gate.MutationBlocked as exc:
+                    # Another cancel is still awaiting on-chain proof, so the
+                    # gate refused before any wallet effect. The refresh is
+                    # retried next cycle (live, 2026-11-19 11:40).
+                    log_event(
+                        "info",
+                        "step7_refresh_deferred",
+                        "Pre-emptive refresh deferred while a submitted cancel "
+                        "awaits confirmation",
+                        data={"reason_code": exc.reason_code},
+                    )
+                    cancel_result = {}
                 expired = sum(
                     1 for r in cancel_result.values() if r and r.get("success")
                 )
