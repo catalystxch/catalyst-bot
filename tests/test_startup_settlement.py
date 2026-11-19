@@ -87,6 +87,8 @@ def test_settlement_worker_retries_until_owned(desktop_app, monkeypatch):
         api_server, "_start_owned_runtime_services",
         lambda auth: events.append("services"),
     )
+    monkeypatch.setattr(api_server, "bot", None)
+    monkeypatch.setattr(api_server, "create_bot", lambda: events.append("create_bot"))
     api_server.begin_startup_settlement(
         {"reason_code": "UNRESOLVED_OPERATIONS", "blocker_counts": {"operations": 1}}
     )
@@ -99,6 +101,7 @@ def test_settlement_worker_retries_until_owned(desktop_app, monkeypatch):
     assert events == [
         ("init", {"initialize_storage": False}),
         ("init", {"initialize_storage": False}),
+        "create_bot",
         "services",
     ]
 

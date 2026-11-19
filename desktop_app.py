@@ -998,7 +998,12 @@ def start_flask_server(reservation):
     # A pristine first launch serves the wallet setup shell before any exact
     # wallet identity exists. The setup endpoint promotes this same process
     # and constructs the bot only after binding that identity.
-    if not api_server.wallet_setup_bootstrap_active():
+    # While startup recovery settles, the bot is constructed by the settlement
+    # worker once this process owns the mutation gate.
+    if (
+        not api_server.wallet_setup_bootstrap_active()
+        and not api_server.startup_settlement_active()
+    ):
         api_server.create_bot()
 
     # Wallet startup is triggered later by the GUI via POST /api/wallet/begin-startup
@@ -2246,6 +2251,14 @@ def _startup_settlement_worker() -> None:
             }
         if authorization.get("allowed") is True:
             _startup_settlement_authorization = None
+            try:
+                if getattr(api_server, "bot", None) is None:
+                    api_server.create_bot()
+            except Exception:
+                api_server.update_startup_settlement(
+                    {"reason_code": "STARTUP_INITIALIZATION_FAILED"}
+                )
+                continue
             api_server.complete_startup_settlement(authorization)
             api_server._start_owned_runtime_services(authorization)
             return
