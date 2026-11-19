@@ -130,6 +130,24 @@ WINDOW_HEIGHT = 1000
 WINDOW_MIN_WIDTH = 1000
 WINDOW_MIN_HEIGHT = 700
 _startup_diagnostics_status = None
+# Set when startup is blocked only by state CATalyst can settle itself (an
+# unconfirmed wallet action, a dead predecessor's lease, ...). The app then
+# opens normally with every wallet mutation still blocked by the gate, and a
+# background worker keeps running the proof-only recovery until it is safe.
+_startup_settlement_authorization = None
+_STARTUP_SETTLEMENT_RETRY_SECONDS = 20.0
+_STARTUP_SETTLEMENT_UNSETTLEABLE_REASONS = frozenset(
+    {
+        "DATABASE_RECOVERY_REQUIRED",
+        "DATABASE_INTEGRITY_FAILED",
+        "STARTUP_INITIALIZATION_FAILED",
+    }
+)
+# Wallet identity problems need the operator (connect or select the right
+# wallet), so they keep the explanatory diagnostics page.
+_STARTUP_SETTLEMENT_UNSETTLEABLE_CHECKS = frozenset(
+    {"database_integrity", "startup_initialization", "wallet_identity_freshness"}
+)
 _LEGACY_STARTUP_RECOVERY_MAX_ATTEMPTS = 3
 _LEGACY_STARTUP_RECOVERY_RETRY_DELAY_SECONDS = 1.0
 _STARTUP_DEAD_LEASE_MAX_WAIT_SECONDS = 31.0
@@ -954,6 +972,10 @@ def _start_owned_runtime_services() -> None:
 
     if api_server.wallet_setup_bootstrap_active():
         return
+    if _startup_settlement_authorization is not None:
+        api_server.begin_startup_settlement(_startup_settlement_authorization)
+        _start_startup_settlement_worker()
+        return
     authorization = api_server.initialize_mutation_runtime()
     if not authorization.get("allowed"):
         raise RuntimeError("mutation lease was lost before server startup")
@@ -1350,6 +1372,15 @@ def run_flask_mode():
     print(f"  {'=' * 40}")
     print(f"  Open {_browser_bootstrap_url()} in your browser")
     print("  Press Ctrl+C to stop\n")
+    if os.environ.pop(_RESTARTED_FROM_DIAGNOSTICS_ENV, "") == "1":
+        # Restarted from the diagnostics page: its tab cannot sign in to the
+        # new process, so open the new sign-in link for the operator.
+        try:
+            import webbrowser
+
+            webbrowser.open(_browser_bootstrap_url())
+        except Exception:
+            pass
 
     # Register signal handlers — must call sys.exit() so Werkzeug's
     # serve_forever() loop actually terminates after cleanup.
@@ -1393,7 +1424,137 @@ def run_read_only_diagnostics_mode(
     denial = _startup_diagnostics_status if status_override is None else status_override
     if denial is not None:
         serve_kwargs["startup_denial"] = denial
+    serve_kwargs["restart_callback"] = _restart_catalyst_from_diagnostics
     read_only_diagnostics.serve(**serve_kwargs)
+
+
+_RESTARTED_FROM_DIAGNOSTICS_ENV = "CATALYST_RESTARTED_FROM_DIAGNOSTICS"
+
+
+def _process_command_line(pid: int) -> str:
+    """Best-effort command line of a local process (empty when unknown)."""
+
+    import subprocess
+
+    try:
+        if sys.platform == "win32":
+            result = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "(Get-CimInstance Win32_Process -Filter "
+                    f"'ProcessId={int(pid)}').CommandLine",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            return (result.stdout or "").strip()
+        with open(f"/proc/{int(pid)}/cmdline", "rb") as handle:
+            return handle.read().replace(b"\0", b" ").decode("utf-8", "replace")
+    except Exception:
+        return ""
+
+
+def _process_is_catalyst(pid: int) -> bool:
+    command = _process_command_line(pid).lower()
+    if not command:
+        return False
+    return "desktop_app" in command or "catalyst.exe" in command
+
+
+def _terminate_process_tree(pid: int, timeout_seconds: float = 20.0) -> bool:
+    """Stop a CATalyst process (and its workers); True once it has exited."""
+
+    import subprocess
+
+    from mutation_gate import pid_liveness
+
+    try:
+        if sys.platform == "win32":
+            subprocess.run(
+                ["taskkill", "/PID", str(int(pid)), "/T", "/F"],
+                capture_output=True,
+                timeout=15,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        else:
+            import signal as _signal
+
+            os.kill(int(pid), _signal.SIGTERM)
+    except Exception:
+        pass
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        try:
+            import socket
+
+            if pid_liveness(int(pid), socket.gethostname()) is False:
+                return True
+        except Exception:
+            pass
+        time.sleep(0.25)
+    return False
+
+
+def _relaunch_command() -> list:
+    if getattr(sys, "frozen", False):
+        return [sys.executable, *sys.argv[1:]]
+    script = os.path.abspath(sys.argv[0]) if sys.argv else os.path.abspath(__file__)
+    return [sys.executable, script, *sys.argv[1:]]
+
+
+def _restart_catalyst_from_diagnostics() -> None:
+    """Close a live CATalyst owner (if any) and relaunch this app.
+
+    Runs only on the operator's explicit, token-authenticated request from
+    the diagnostics page. It never touches offers or coins: the relaunched
+    process goes through normal startup, whose proof-bound recovery settles
+    anything the closed process left unconfirmed.
+    """
+
+    import subprocess
+
+    import read_only_diagnostics
+
+    try:
+        lease = read_only_diagnostics.read_safety_status().get("lease") or {}
+        owner_pid = lease.get("owner_pid")
+        if (
+            lease.get("active") is True
+            and lease.get("owner_alive") is True
+            and type(owner_pid) is int
+            and owner_pid > 0
+            and owner_pid != os.getpid()
+            and _process_is_catalyst(owner_pid)
+        ):
+            print(f"  Closing the running CATalyst (process {owner_pid})...", flush=True)
+            _terminate_process_tree(owner_pid)
+        env = dict(os.environ)
+        env[_RESTARTED_FROM_DIAGNOSTICS_ENV] = "1"
+        kwargs = {
+            "cwd": os.getcwd(),
+            "env": env,
+            "stdin": subprocess.DEVNULL,
+            "close_fds": True,
+        }
+        if sys.platform == "win32":
+            kwargs["creationflags"] = getattr(
+                subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+            ) | getattr(subprocess, "DETACHED_PROCESS", 0)
+        else:
+            kwargs["start_new_session"] = True
+        subprocess.Popen(_relaunch_command(), **kwargs)
+        print("  Restarting CATalyst...", flush=True)
+    except Exception as exc:
+        print(f"  CATalyst restart failed: {exc}", flush=True)
+        return
+    # Give the HTTP response time to reach the page, then hand over.
+    time.sleep(1.0)
+    os._exit(0)
 
 
 def run_read_only_diagnostics_desktop_mode(reservation) -> None:
@@ -1870,12 +2031,13 @@ def _recover_startup_publication_claims(api_server, authorization: dict) -> dict
     return authorization
 
 
-def _initialize_startup_ownership() -> dict:
+def _initialize_startup_ownership(*, initialize_storage: bool = True) -> dict:
     """Initialize storage, reconcile exact prep evidence, and acquire ownership."""
 
-    from database import init_database
+    if initialize_storage:
+        from database import init_database
 
-    init_database()
+        init_database()
     try:
         _retire_expired_dead_startup_lease()
     except Exception:
@@ -2031,11 +2193,81 @@ def _startup_lease_owner_proven_dead() -> bool:
         return False
 
 
+def _lease_is_inactive_or_owner_dead() -> bool:
+    try:
+        from database import get_runtime_mutation_lease
+
+        if not bool(get_runtime_mutation_lease().get("active")):
+            return True
+    except Exception:
+        return False
+    return _startup_lease_owner_proven_dead()
+
+
+def _startup_can_settle_in_app(authorization) -> bool:
+    """True when the app may open and settle the blocker in the background.
+
+    Only a live second CATalyst, a damaged database and a wallet identity
+    mismatch keep the app closed. Everything else (unconfirmed wallet
+    actions, reconciliation, a dead predecessor's lease) is opened with the
+    mutation gate still closed: nothing can trade until the same proof-bound
+    startup recovery succeeds.
+    """
+
+    if not isinstance(authorization, dict) or authorization.get("allowed") is True:
+        return False
+    reason = str(authorization.get("reason_code") or "")
+    check = str(authorization.get("failed_check") or "")
+    if (
+        reason in _STARTUP_SETTLEMENT_UNSETTLEABLE_REASONS
+        or check in _STARTUP_SETTLEMENT_UNSETTLEABLE_CHECKS
+    ):
+        return False
+    if check == "lease" or reason in {"LEASE_OWNED_BY_OTHER", "LEASE_EXPIRED"}:
+        return _lease_is_inactive_or_owner_dead()
+    return True
+
+
+def _startup_settlement_worker() -> None:
+    """Retry proof-only startup recovery until this process owns the gate."""
+
+    import api_server
+
+    global _startup_settlement_authorization
+    while True:
+        time.sleep(_STARTUP_SETTLEMENT_RETRY_SECONDS)
+        try:
+            authorization = _initialize_startup_ownership(initialize_storage=False)
+        except Exception:
+            authorization = {
+                "allowed": False,
+                "reason_code": "DURABLE_STATE_UNAVAILABLE",
+                "failed_check": "startup_recovery",
+            }
+        if authorization.get("allowed") is True:
+            _startup_settlement_authorization = None
+            api_server.complete_startup_settlement(authorization)
+            api_server._start_owned_runtime_services(authorization)
+            return
+        api_server.update_startup_settlement(authorization)
+
+
+def _start_startup_settlement_worker() -> threading.Thread:
+    worker = threading.Thread(
+        target=_startup_settlement_worker,
+        name="StartupSettlement",
+        daemon=True,
+    )
+    worker.start()
+    return worker
+
+
 def _authorize_desktop_startup() -> bool:
     """Serialize durable inspection through schema and lease acquisition."""
 
-    global _startup_diagnostics_status
+    global _startup_diagnostics_status, _startup_settlement_authorization
     _startup_diagnostics_status = None
+    _startup_settlement_authorization = None
 
     from read_only_diagnostics import (
         acquire_startup_arbiter,
@@ -2076,6 +2308,9 @@ def _authorize_desktop_startup() -> bool:
                 return True
         except Exception:
             pass
+        if _startup_can_settle_in_app(authorization):
+            _startup_settlement_authorization = dict(authorization)
+            return True
         _startup_diagnostics_status = _diagnostics_status_from_authorization(
             authorization
         )

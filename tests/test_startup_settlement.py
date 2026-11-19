@@ -1,0 +1,240 @@
+"""Startup opens the app and settles unconfirmed state in the background.
+
+Operator request 2026-11-19: an unconfirmed wallet action must not stop
+CATalyst opening; only a genuinely running second CATalyst may, and its
+diagnostics page must say so and offer to close it and restart.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+import urllib.error
+import urllib.request
+
+import pytest
+
+from test_mutation_gate import _import_desktop_app_without_rewrapping_pytest_streams
+
+
+@pytest.fixture
+def desktop_app(monkeypatch):
+    return _import_desktop_app_without_rewrapping_pytest_streams(monkeypatch)
+
+
+@pytest.mark.parametrize(
+    "authorization",
+    [
+        {"allowed": False, "reason_code": "UNRESOLVED_OPERATIONS",
+         "failed_check": "unresolved_operations"},
+        {"allowed": False, "reason_code": "INVALID_LINEAGE",
+         "failed_check": "unresolved_operations"},
+        {"allowed": False, "reason_code": "PUBLICATION_CLAIM_RECOVERY_REQUIRED",
+         "failed_check": "publication_claims"},
+        {"allowed": False, "reason_code": "RESERVATION_RECONCILIATION_REQUIRED",
+         "failed_check": "reservations"},
+    ],
+)
+def test_unconfirmed_state_opens_the_app(desktop_app, authorization):
+    assert desktop_app._startup_can_settle_in_app(authorization) is True
+
+
+@pytest.mark.parametrize(
+    "authorization",
+    [
+        {"allowed": True},
+        {"allowed": False, "reason_code": "DATABASE_RECOVERY_REQUIRED",
+         "failed_check": "database_integrity"},
+        {"allowed": False, "reason_code": "DATABASE_INTEGRITY_FAILED",
+         "failed_check": "database_integrity"},
+        {"allowed": False, "reason_code": "WALLET_IDENTITY_MISMATCH",
+         "failed_check": "wallet_identity_freshness"},
+        None,
+    ],
+)
+def test_damage_and_wallet_identity_keep_diagnostics(desktop_app, authorization):
+    assert desktop_app._startup_can_settle_in_app(authorization) is False
+
+
+def test_live_lease_owner_keeps_diagnostics(desktop_app, monkeypatch):
+    authorization = {"allowed": False, "reason_code": "LEASE_OWNED_BY_OTHER",
+                     "failed_check": "lease"}
+    monkeypatch.setattr(desktop_app, "_lease_is_inactive_or_owner_dead", lambda: False)
+    assert desktop_app._startup_can_settle_in_app(authorization) is False
+    monkeypatch.setattr(desktop_app, "_lease_is_inactive_or_owner_dead", lambda: True)
+    assert desktop_app._startup_can_settle_in_app(authorization) is True
+
+
+def test_settlement_worker_retries_until_owned(desktop_app, monkeypatch):
+    import api_server
+
+    events = []
+    authorizations = iter(
+        [
+            {"allowed": False, "reason_code": "UNRESOLVED_OPERATIONS",
+             "failed_check": "unresolved_operations",
+             "blocker_counts": {"operations": 1}},
+            {"allowed": True, "reason_code": ""},
+        ]
+    )
+    monkeypatch.setattr(desktop_app, "_STARTUP_SETTLEMENT_RETRY_SECONDS", 0)
+    monkeypatch.setattr(
+        desktop_app,
+        "_initialize_startup_ownership",
+        lambda **kwargs: events.append(("init", kwargs)) or next(authorizations),
+    )
+    monkeypatch.setattr(
+        api_server, "_start_owned_runtime_services",
+        lambda auth: events.append("services"),
+    )
+    api_server.begin_startup_settlement(
+        {"reason_code": "UNRESOLVED_OPERATIONS", "blocker_counts": {"operations": 1}}
+    )
+    assert api_server.startup_settlement_active() is True
+    assert api_server.startup_settlement_status()["pending_actions"] == 1
+
+    desktop_app._startup_settlement_worker()
+
+    assert api_server.startup_settlement_active() is False
+    assert events == [
+        ("init", {"initialize_storage": False}),
+        ("init", {"initialize_storage": False}),
+        "services",
+    ]
+
+
+def test_mutating_requests_explain_settlement(monkeypatch):
+    import api_server
+
+    api_server.begin_startup_settlement({"reason_code": "UNRESOLVED_OPERATIONS"})
+    try:
+        monkeypatch.setattr(api_server, "_ensure_mutation_runtime", lambda: (
+            pytest.fail("must not re-run startup recovery per request")
+        ))
+        client = api_server.app.test_client()
+        response = client.post(
+            "/api/bot/start",
+            headers={
+                api_server._LOCAL_API_TOKEN_HEADER: api_server._LOCAL_API_TOKEN,
+                "Origin": "http://127.0.0.1:5000",
+            },
+            base_url="http://127.0.0.1:5000",
+            environ_base={"REMOTE_ADDR": "127.0.0.1"},
+        )
+        assert response.status_code == 423, response.get_data(as_text=True)
+        assert response.get_json()["reason"] == "STARTUP_CONFIRMING"
+    finally:
+        api_server.complete_startup_settlement({"allowed": True})
+
+
+def _serve(handler):
+    import read_only_diagnostics
+
+    reservation = read_only_diagnostics.reserve_loopback_port(5000)
+    server = reservation.into_http_server(handler)
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+    )
+    thread.start()
+    return server, thread, reservation.port
+
+
+def test_diagnostics_restart_requires_page_token_and_local_origin(tmp_path):
+    import read_only_diagnostics
+
+    calls = threading.Event()
+    handler = read_only_diagnostics._handler(
+        tmp_path / "missing.db", restart_callback=calls.set
+    )
+    server, thread, port = _serve(handler)
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=2) as page:
+            body = page.read().decode("utf-8")
+        marker = "const RESTART_TOKEN = '"
+        token = body[body.index(marker) + len(marker):].split("'", 1)[0]
+        assert token and "CATALYST_RESTART" not in token
+
+        def post(headers):
+            request = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/diagnostics/restart",
+                data=b"", method="POST", headers=headers,
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=2) as response:
+                    return response.status
+            except urllib.error.HTTPError as exc:
+                return exc.code
+
+        assert post({}) == 423
+        assert post({"X-Catalyst-Restart-Token": "wrong"}) == 423
+        assert post({"X-Catalyst-Restart-Token": token,
+                     "Origin": "https://evil.example"}) == 423
+        assert not calls.is_set()
+        assert post({"X-Catalyst-Restart-Token": token,
+                     "Origin": f"http://127.0.0.1:{port}"}) == 202
+        assert calls.wait(2)
+        assert post({"X-Catalyst-Restart-Token": token}) == 409
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_diagnostics_without_restart_callback_stays_read_only(tmp_path):
+    import read_only_diagnostics
+
+    server, thread, port = _serve(read_only_diagnostics._handler(tmp_path / "x.db"))
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=2) as page:
+            body = page.read().decode("utf-8")
+        assert "__CATALYST_RESTART_TOKEN__" not in body or "const RESTART_TOKEN = ''" in body
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/diagnostics/restart",
+            data=b"", method="POST",
+            headers={"X-Catalyst-Restart-Token": ""},
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(request, timeout=2)
+        assert exc_info.value.code == 423
+        assert json.loads(exc_info.value.read())["reason"] == "DIAGNOSTICS_READ_ONLY"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_restart_only_closes_a_verified_live_catalyst(desktop_app, monkeypatch):
+    import read_only_diagnostics
+
+    events = []
+    monkeypatch.setattr(desktop_app.os, "_exit", lambda code: events.append(("exit", code)))
+    monkeypatch.setattr(desktop_app.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(
+        desktop_app, "_terminate_process_tree", lambda pid: events.append(("kill", pid))
+    )
+
+    class Popen:
+        def __init__(self, command, **kwargs):
+            events.append(("spawn", kwargs["env"].get("CATALYST_RESTARTED_FROM_DIAGNOSTICS")))
+
+    import subprocess
+
+    monkeypatch.setattr(subprocess, "Popen", Popen)
+
+    def status(alive):
+        return {"lease": {"active": True, "owner_alive": alive, "owner_pid": 4242}}
+
+    monkeypatch.setattr(read_only_diagnostics, "read_safety_status", lambda: status(True))
+    monkeypatch.setattr(desktop_app, "_process_is_catalyst", lambda pid: False)
+    desktop_app._restart_catalyst_from_diagnostics()
+    assert ("kill", 4242) not in events  # unrelated process is never killed
+
+    events.clear()
+    monkeypatch.setattr(desktop_app, "_process_is_catalyst", lambda pid: True)
+    desktop_app._restart_catalyst_from_diagnostics()
+    assert events == [("kill", 4242), ("spawn", "1"), ("exit", 0)]
+
+    events.clear()
+    monkeypatch.setattr(read_only_diagnostics, "read_safety_status", lambda: status(False))
+    desktop_app._restart_catalyst_from_diagnostics()
+    assert events == [("spawn", "1"), ("exit", 0)]

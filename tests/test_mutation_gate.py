@@ -7746,8 +7746,11 @@ def test_desktop_rechecks_authority_after_coin_prep_recovery_attempt(monkeypatch
     ]
 
 
-def test_desktop_coin_prep_recovery_recheck_remains_fail_closed(monkeypatch):
-    """An unresolved fresh decision must still route startup to diagnostics."""
+def test_desktop_coin_prep_recovery_recheck_opens_app_to_settle(monkeypatch):
+    """An unresolved fresh decision opens the app with mutations still blocked.
+
+    Operator request 2026-11-19: an unconfirmed action must not stop CATalyst
+    opening; it opens and keeps confirming in the background."""
 
     import api_server
     import read_only_diagnostics
@@ -7796,8 +7799,9 @@ def test_desktop_coin_prep_recovery_recheck_remains_fail_closed(monkeypatch):
         ),
     )
 
-    assert desktop_app._authorize_desktop_startup() is False
-    assert desktop_app._startup_diagnostics_status["reason_code"] == (
+    assert desktop_app._authorize_desktop_startup() is True
+    assert desktop_app._startup_diagnostics_status is None
+    assert desktop_app._startup_settlement_authorization["reason_code"] == (
         "COIN_PREP_RECOVERY_REQUIRED"
     )
     assert events == [
@@ -9067,7 +9071,7 @@ def test_diagnostics_preflight_allows_brief_dead_owner_lease_to_reach_recovery(
     assert read_only_diagnostics.preflight_requires_diagnostics(path) is False
 
 
-def test_diagnostics_preflight_keeps_long_dead_owner_lease_fail_closed(
+def test_diagnostics_preflight_opens_app_for_long_dead_owner_lease(
     isolated_gate_database, monkeypatch
 ):
     path, clock = isolated_gate_database
@@ -9091,7 +9095,9 @@ def test_diagnostics_preflight_keeps_long_dead_owner_lease_fail_closed(
         lambda pid, host: False,
     )
 
-    assert read_only_diagnostics.preflight_requires_diagnostics(path) is True
+    # A proven-dead owner is not a running CATalyst; the normal lease check
+    # keeps mutations blocked until the lease expires and is retired.
+    assert read_only_diagnostics.preflight_requires_diagnostics(path) is False
 
 
 def test_diagnostics_preflight_allows_valid_legacy_database_migration(tmp_path: Path):
@@ -9683,6 +9689,7 @@ def test_diagnostics_server_never_constructs_bot_or_acquires_lease(monkeypatch):
                 "reservation": reservation,
                 "ready_callback": None,
                 "lifetime_seconds": 300,
+                "restart_callback": desktop_app._restart_catalyst_from_diagnostics,
             },
         )
     ]

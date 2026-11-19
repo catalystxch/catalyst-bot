@@ -15532,6 +15532,7 @@
         const SAFETY_DIAGNOSTICS_REASONS = Object.freeze({
             '': 'No blocker reported',
             STARTUP_RECOVERY_NOT_RUN: 'Startup recovery has not run',
+            STARTUP_CONFIRMING: 'Confirming unfinished wallet actions from the last session',
             DATABASE_INTEGRITY_FAILED: 'Database integrity check failed',
             DURABLE_STATE_UNAVAILABLE: 'Durable safety state is unavailable',
             LEASE_EXPIRED: 'Mutation lease expired',
@@ -19148,6 +19149,18 @@
                 return { allowed: false, message: bootstrapBlock.message, reason: bootstrapBlock.reason };
             }
             const safety = data?.runtime_safety;
+            const settlement = safety?.startup_settlement;
+            if (settlement && settlement.active === true) {
+                const pending = Number(settlement.pending_actions || 0);
+                const what = pending > 0
+                    ? `${pending} unfinished wallet action${pending === 1 ? '' : 's'}`
+                    : 'unfinished wallet actions';
+                return {
+                    allowed: false,
+                    reason: 'STARTUP_CONFIRMING',
+                    message: `Confirming ${what} from the last session. Start unlocks automatically once confirmed (usually a few minutes).`,
+                };
+            }
             const freshness = safety?.recovery?.freshness;
             const observedAt = Date.parse(freshness?.observed_at_utc);
             const elapsed = Date.now() - observedAt;

@@ -457,6 +457,96 @@ def deactivate_wallet_setup_bootstrap() -> None:
     _wallet_setup_bootstrap_fingerprint = None
 
 
+_startup_settlement_lock = threading.Lock()
+_startup_settlement: dict[str, Any] = {"active": False}
+
+
+def _settlement_reason(authorization: Any) -> str:
+    if isinstance(authorization, dict):
+        reason = authorization.get("reason_code")
+        if type(reason) is str and reason.isascii() and len(reason) <= 64:
+            return reason
+    return "DURABLE_STATE_UNAVAILABLE"
+
+
+def _settlement_pending_count(authorization: Any) -> int:
+    counts = (
+        authorization.get("blocker_counts") if isinstance(authorization, dict) else None
+    )
+    if not isinstance(counts, dict):
+        return 0
+    total = 0
+    for value in counts.values():
+        if type(value) is int and value > 0:
+            total += value
+    return min(total, 1_000_000)
+
+
+def begin_startup_settlement(authorization: Any) -> None:
+    """Open the app while startup recovery settles in the background.
+
+    The mutation runtime is not owned yet, so every wallet mutation stays
+    blocked; mutating requests are refused with a clear reason instead of
+    re-running startup recovery on every click.
+    """
+
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    with _startup_settlement_lock:
+        _startup_settlement.clear()
+        _startup_settlement.update(
+            {
+                "active": True,
+                "reason_code": _settlement_reason(authorization),
+                "pending_actions": _settlement_pending_count(authorization),
+                "attempts": 0,
+                "started_at": now,
+                "last_checked_at": now,
+            }
+        )
+    slog(
+        "SAFETY",
+        "App opened while startup safety recovery settles in the background",
+        {"reason_code": _settlement_reason(authorization)},
+        level="warning",
+    )
+
+
+def update_startup_settlement(authorization: Any) -> None:
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    with _startup_settlement_lock:
+        if not _startup_settlement.get("active"):
+            return
+        _startup_settlement["reason_code"] = _settlement_reason(authorization)
+        _startup_settlement["pending_actions"] = _settlement_pending_count(
+            authorization
+        )
+        _startup_settlement["attempts"] = int(_startup_settlement.get("attempts", 0)) + 1
+        _startup_settlement["last_checked_at"] = now
+
+
+def complete_startup_settlement(authorization: Any) -> None:
+    with _startup_settlement_lock:
+        was_active = bool(_startup_settlement.get("active"))
+        _startup_settlement.clear()
+        _startup_settlement["active"] = False
+    if was_active:
+        log_event(
+            "success",
+            "startup_settlement_complete",
+            "Unfinished wallet actions confirmed; trading is available again",
+        )
+
+
+def startup_settlement_active() -> bool:
+    with _startup_settlement_lock:
+        return bool(_startup_settlement.get("active"))
+
+
+def startup_settlement_status() -> dict[str, Any]:
+    with _startup_settlement_lock:
+        return dict(_startup_settlement)
+
+
 def activate_wallet_setup_bootstrap(startup_authorization: Any) -> bool:
     """Enter setup-only mode for an unconfigured wallet with clean state.
 
@@ -4115,6 +4205,19 @@ def enforce_local_runtime_guard():
                 )
             except Exception:
                 requires_mutation = False
+        if requires_mutation and startup_settlement_active():
+            return jsonify(
+                {
+                    "success": False,
+                    "error": "mutation_gate_blocked",
+                    "reason": "STARTUP_CONFIRMING",
+                    "message": (
+                        "CATalyst is still confirming unfinished wallet actions "
+                        "from the last session. This unlocks automatically."
+                    ),
+                    "operation": f"api:{endpoint}",
+                }
+            ), 423
         if requires_mutation:
             _ensure_mutation_runtime()
             operation = f"api:{endpoint}"
