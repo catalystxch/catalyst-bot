@@ -975,6 +975,35 @@ def test_cycle_resume_checks_both_sides_before_normal_offer_maintenance(monkeypa
     assert calls == [("buy", buys), ("sell", sells)]
 
 
+def test_lineage_resume_waits_when_the_other_sides_cancel_closes_the_gate(
+    monkeypatch,
+):
+    """Live 2026-11-19 07:16: buy's parent cancel was submitted unconfirmed,
+    then sell's parent cancel raised MutationBlocked and aborted the cycle."""
+
+    import mutation_gate
+    from offer_manager import OfferManager
+
+    manager = OfferManager.__new__(OfferManager)
+    calls = []
+
+    def advance(open_offers, side):
+        calls.append(side)
+        if side == "sell":
+            raise mutation_gate.MutationBlocked(
+                "UNRESOLVED_OPERATIONS", "wallet:cancel_offer"
+            )
+        return "awaiting_task8_task9"
+
+    monkeypatch.setattr(manager, "_advance_pending_refresh_lineage", advance)
+
+    assert manager.resume_pending_refresh_lineages([], []) == {
+        "buy": "awaiting_task8_task9",
+        "sell": "awaiting_cancel_confirmation",
+    }
+    assert calls == ["buy", "sell"]
+
+
 def test_bot_cycle_settles_submitted_cancel_before_lineage_cancels():
     """An unconfirmed cancel must make the cycle wait, not stop the loop.
 

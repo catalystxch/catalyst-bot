@@ -865,10 +865,17 @@ class OfferManager:
         establish the runtime cancellation effect phase before invoking it.
         """
 
-        return {
-            "buy": self._advance_pending_refresh_lineage(open_buys, "buy"),
-            "sell": self._advance_pending_refresh_lineage(open_sells, "sell"),
-        }
+        result: Dict[str, Optional[str]] = {}
+        for side, open_offers in (("buy", open_buys), ("sell", open_sells)):
+            try:
+                result[side] = self._advance_pending_refresh_lineage(open_offers, side)
+            except mutation_gate.MutationBlocked:
+                # The other side's parent cancel was just submitted and now
+                # awaits on-chain proof, closing the gate. This side's cancel
+                # was refused before any wallet effect; it resumes on a later
+                # cycle once the proof settles (live, 2026-11-19 07:16).
+                result[side] = "awaiting_cancel_confirmation"
+        return result
 
     def __init__(self):
         # Track which offers the bot cancelled (vs externally filled).
