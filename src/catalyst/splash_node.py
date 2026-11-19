@@ -505,6 +505,26 @@ class SplashNode:
         # Add testnet flag if configured
         if getattr(cfg, "SPLASH_TESTNET", False):
             cmd.append("--testnet")
+        else:
+            # Splash's own introducer lookup is UDP-only and fails on routers
+            # that truncate the large TXT answer. Bootstrap from a peer found
+            # over DNS-over-TCP instead (rotating on each crash restart).
+            known_peer = str(getattr(cfg, "SPLASH_KNOWN_PEER", "") or "").strip()
+            if not known_peer:
+                try:
+                    import splash_peers
+
+                    known_peer = (
+                        splash_peers.choose_known_peer(
+                            splash_peers.resolve_known_peers(),
+                            self._restart_count,
+                        )
+                        or ""
+                    )
+                except Exception:
+                    known_peer = ""
+            if known_peer:
+                cmd.extend(["--known-peer", known_peer])
 
         launch_cmd = " ".join(
             display_hook
