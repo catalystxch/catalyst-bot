@@ -178,6 +178,42 @@ def test_cycle_pushes_targets_and_requotes_inner_only_when_moved(monkeypatch):
     assert saved.last_requote_at["sell"] >= NOW
 
 
+def test_both_sides_due_are_both_requoted(monkeypatch):
+    """Live 2026-11-19 07:10: creating the buy offers refreshed the offer book,
+    which re-ticked and saved the record mid-pass, and sell was then skipped
+    as "superseded" by that bot-internal save."""
+    _store(monkeypatch)
+    _cfg(monkeypatch)
+    buy, sell = _targets("0.5")
+    _save(priced={"buy": str(buy * D("0.98")), "sell": str(sell * D("1.02"))})
+    loop = _loop(monkeypatch)
+
+    result = loop._close_gap_cycle(_confidence(), now=NOW)
+    assert sorted(result["requote_sides"]) == ["buy", "sell"]
+
+    original = loop.offer_manager.requote_side
+
+    def requote_with_book_refresh(side, current_price, **kwargs):
+        outcome = original(side, current_price, **kwargs)
+        loop._close_gap_cycle(_confidence(), now=NOW + 5)
+        return outcome
+
+    loop.offer_manager.requote_side = requote_with_book_refresh
+    loop._handle_close_gap_requotes(D("0.0001"), {"b1"}, {"s1"})
+
+    assert sorted(side for side, _p, _k in loop.offer_manager.requotes) == [
+        "buy",
+        "sell",
+    ]
+    saved = close_gap.load_state(ASSET)
+    # Both sides are now recorded at a Close the Gap target (the mid-pass
+    # refresh moved progress on, so not necessarily the first decision's).
+    assert saved.last_priced["buy"] != str(buy * D("0.98"))
+    assert saved.last_priced["sell"] != str(sell * D("1.02"))
+    assert saved.last_requote_at["buy"] >= NOW
+    assert saved.last_requote_at["sell"] >= NOW
+
+
 def test_inner_requote_respects_step_and_cooldown(monkeypatch):
     _store(monkeypatch)
     _cfg(monkeypatch)

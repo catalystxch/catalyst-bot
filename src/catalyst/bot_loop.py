@@ -4064,6 +4064,16 @@ class BotLoop:
             # Without a full inner tier only the attempt time is kept, so the
             # cooldown spaces out retries and the side stays due.
             self._close_gap_mark_requoted(side, priced=priced, mode=mode)
+            # Creating this side's offers refreshes the offer book, which
+            # re-ticks and saves the record (new updated_at). That is the bot's
+            # own write, not an operator change, so carry it into the decision
+            # or the other side is skipped as superseded for a cycle. A Stop,
+            # pause or fill still fails the state check on the next side.
+            try:
+                decision = dict(decision or {})
+                decision["updated_at"] = self._close_gap_load().updated_at
+            except Exception:
+                pass
             if new_offers:
                 self._requoted_this_cycle.add(side)
                 if getattr(cfg, "SPLASH_ENABLED", False):
