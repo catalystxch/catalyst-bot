@@ -11316,7 +11316,7 @@ def _same_block_cancel_evidence(*, merged_amount=5020, return_amount=990):
 def test_cancel_with_unrelated_same_block_spend_is_proven():
     result = _classify(
         _same_block_cancel_evidence(),
-        cancel_context=_cancel_context(auxiliary_coin_ids=[_DUST, _POOL]),
+        cancel_context=_cancel_context(),
     )
     assert result["classification"] == CANCELLED_PROVEN
     assert result["fee_mojos"] == 10  # only the cancel's own fee
@@ -11330,7 +11330,7 @@ def test_ambiguous_same_block_returns_stay_unproven():
     # Two outputs both sit just below the offer input: no exact pairing.
     result = _classify(
         _same_block_cancel_evidence(merged_amount=995),
-        cancel_context=_cancel_context(auxiliary_coin_ids=[_DUST, _POOL]),
+        cancel_context=_cancel_context(),
     )
     assert result["classification"] != CANCELLED_PROVEN
 
@@ -11341,6 +11341,17 @@ def test_same_block_return_beyond_the_fee_bound_stays_unproven(monkeypatch):
     monkeypatch.setattr(offer_reconciliation, "_MAX_CANCEL_FEE_MOJOS", 5)
     result = _classify(
         _same_block_cancel_evidence(return_amount=990),
+        cancel_context=_cancel_context(),
+    )
+    assert result["classification"] != CANCELLED_PROVEN
+
+
+
+def test_unrelated_same_block_coins_are_never_bound_to_the_cancel():
+    # Listing the unrelated coins as the cancel's own auxiliary inputs would
+    # not match the Task 8 claim; that framing must not prove.
+    result = _classify(
+        _same_block_cancel_evidence(),
         cancel_context=_cancel_context(auxiliary_coin_ids=[_DUST, _POOL]),
     )
     assert result["classification"] != CANCELLED_PROVEN
