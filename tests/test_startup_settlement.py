@@ -314,3 +314,12 @@ def test_desktop_bridge_allows_wallet_setup_while_settling():
         app_bridge._bridge_runtime_api = original
     assert calls == ["begin"]
     assert refused["reason"] == "STARTUP_CONFIRMING"
+
+
+def test_every_unreconciled_wallet_effect_gets_coin_prep_recovery(desktop_app):
+    applies = desktop_app._coin_prep_recovery_applies
+    assert applies("WALLET_EFFECT_CRASH_UNRESOLVED_UNRECONCILED")
+    assert applies("WALLET_EFFECT_SUBMITTED_UNRECONCILED")
+    assert applies("COIN_PREP_RECOVERY_REQUIRED")
+    assert not applies("UNRESOLVED_OPERATIONS")
+    assert not applies(None)

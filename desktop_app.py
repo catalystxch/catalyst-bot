@@ -2036,6 +2036,24 @@ def _recover_startup_publication_claims(api_server, authorization: dict) -> dict
     return authorization
 
 
+def _coin_prep_recovery_applies(reason_code) -> bool:
+    """Coin-prep startup recovery settles every unreconciled wallet effect.
+
+    Live 2026-11-20: a top-up prepared but never sent surfaced as
+    WALLET_EFFECT_CRASH_UNRESOLVED_UNRECONCILED, which the old fixed list
+    missed, so settlement could never finish. Recovery is observation-only.
+    """
+    if type(reason_code) is not str:
+        return False
+    return reason_code in {
+        "COIN_PREP_EFFECT_UNKNOWN",
+        "COIN_PREP_RECOVERY_REQUIRED",
+    } or (
+        reason_code.startswith("WALLET_EFFECT_")
+        and reason_code.endswith("_UNRECONCILED")
+    )
+
+
 def _initialize_startup_ownership(*, initialize_storage: bool = True) -> dict:
     """Initialize storage, reconcile exact prep evidence, and acquire ownership."""
 
@@ -2064,13 +2082,7 @@ def _initialize_startup_ownership(*, initialize_storage: bool = True) -> dict:
     if (
         authorization.get("allowed") is False
         and authorization.get("failed_check") == "unresolved_operations"
-        and authorization.get("reason_code")
-        in {
-            "COIN_PREP_EFFECT_UNKNOWN",
-            "COIN_PREP_RECOVERY_REQUIRED",
-            "WALLET_EFFECT_SUBMITTED_UNRECONCILED",
-            "WALLET_EFFECT_UNKNOWN_UNRECONCILED",
-        }
+        and _coin_prep_recovery_applies(authorization.get("reason_code"))
     ):
         try:
             from coin_prep_worker import recover_coin_prep_operations_at_startup
