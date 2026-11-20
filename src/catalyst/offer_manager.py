@@ -10658,3 +10658,123 @@ def recover_sage_bulk_cancel_peer_rejection_at_startup() -> dict[str, int]:
         "recovered": recovered,
         "remaining": len(remaining_rows),
     }
+
+
+_UNSENT_CANCEL_MIN_AGE_SECONDS = 600.0
+
+
+def recover_unsent_claimed_cancels_at_startup(
+    *, now: Optional[float] = None, offers=None, pending=None
+) -> dict[str, int]:
+    """Settle a claimed cancel that provably never reached the wallet.
+
+    Live 2026-11-20 07:49: a trim cancel claimed its effect, then its final
+    journal write failed and the latch tripped with only a PREPARED event.
+    No recovery settled a claimed-but-unfinalized single cancel, so startup
+    stayed blocked forever. Proof-only, never a wallet action: the claim is
+    older than ten minutes, Sage reports the offer plainly active, and Sage
+    has no pending transactions. That is the state a Sage-rejected cancel
+    leaves, so it is recorded as CANCEL_FAILED (non-blocking) exactly as the
+    normal path would; the normal cancel retry and latch release follow.
+    """
+
+    import datetime as _dt
+    import wallet as _wallet
+
+    result = {"examined": 0, "recovered": 0}
+    latch = database.get_runtime_safety_latch()
+    if type(latch) is not dict or latch.get("state") != "tripped":
+        return result
+    try:
+        latched = json.loads(latch.get("blocking_operation_ids_json") or "[]")
+    except (TypeError, ValueError):
+        return result
+    candidates = [
+        op
+        for op in latched
+        if type(op) is str
+        and op.startswith("cancel:")
+        and re.fullmatch(r"cancel:[0-9a-f]{64}", op) is not None
+    ]
+    if not candidates:
+        return result
+    clock = time.time() if now is None else float(now)
+    if pending is None:
+        pending = _wallet.get_pending_transactions()
+    if type(pending) is not list or pending:
+        return result  # Unknown or something in flight: prove nothing.
+    if offers is None:
+        offers = get_all_offers(include_completed=False, start=0, end=500)
+    if type(offers) is not list:
+        return result
+    active = {
+        str(offer.get("trade_id") or offer.get("offer_id") or "").lower()
+        for offer in offers
+        if type(offer) is dict
+        and str(offer.get("status") or "").lower() == "active"
+    }
+    for operation_id in candidates:
+        result["examined"] += 1
+        trade_id = operation_id.split(":", 1)[1]
+        try:
+            events = [
+                database.validate_offer_operation_event(row)
+                for row in database.get_offer_operation_events(operation_id)
+            ]
+            if (
+                len(events) != 1
+                or events[0]["phase"] != "PREPARED"
+                or events[0]["attempt"] != 1
+            ):
+                continue
+            claim = database.get_offer_cancel_effect_claim(
+                operation_id=operation_id, attempt=1
+            )
+            if claim is None or trade_id not in active:
+                continue
+            claimed_at = _dt.datetime.fromisoformat(
+                str(claim["claimed_at"]).replace("Z", "+00:00")
+            ).timestamp()
+            if clock - claimed_at < _UNSENT_CANCEL_MIN_AGE_SECONDS:
+                continue
+            cancel_result = cancellation_result(
+                CANCEL_FAILED,
+                method="startup_unsent_claim_proof",
+                error="CANCEL_NOT_DELIVERED",
+                raw_response={
+                    "offer_status": "active",
+                    "pending_transactions": 0,
+                },
+            )
+            database.finalize_unsent_claimed_cancel_at_startup(
+                operation_id=operation_id,
+                trade_id=trade_id,
+                intent_id=events[0]["intent_id"],
+                cancel_result=cancel_result,
+                wallet_identity_json=json.loads(events[0]["wallet_identity_json"]),
+                evidence_json={
+                    "trade_id": trade_id,
+                    "attempt": 1,
+                    "cohort_id": None,
+                    "member_id": None,
+                    "effect_attempted": True,
+                    "cancel_result": cancel_result,
+                    "proof": "offer_active_no_pending_transactions",
+                },
+            )
+            result["recovered"] += 1
+            log_event(
+                "info",
+                "unsent_cancel_settled",
+                "A cancel from the last session never reached the wallet "
+                "(offer still active, nothing pending); recorded as failed",
+                data={"trade_id": trade_id},
+            )
+        except Exception as exc:
+            log_event(
+                "info",
+                "unsent_cancel_unproven",
+                f"Could not prove a pending cancel unsent: {exc}",
+                data={"trade_id": trade_id},
+            )
+    return result

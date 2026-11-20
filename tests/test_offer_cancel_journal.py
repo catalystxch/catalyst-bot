@@ -5941,3 +5941,95 @@ def test_production_cancellation_callers_route_or_deny_before_adapter():
     )[0]
     assert '"OFFER_CANCEL_JOURNAL_REQUIRED"' in facade_cancel
     assert '_run_wallet_mutation("cancel_offer"' not in facade_cancel
+
+
+# ---- Claimed cancel that never reached the wallet (live 2026-11-20) --------
+
+_CLAIMED_AT = "2026-08-16T12:00:01Z"
+_CLAIMED_EPOCH = datetime(2026, 8, 16, 12, 0, 1, tzinfo=timezone.utc).timestamp()
+
+
+def _claimed_unfinalized_cancel_with_latch():
+    database.prepare_offer_cancel(
+        operation_id=OPERATION_ID,
+        event_id=f"{OPERATION_ID}:attempt:1:prepared",
+        trade_id=TRADE_ID,
+        intent_id=INTENT_ID,
+        attempt=1,
+        wallet_identity_json={"snapshot_sha256": "b" * 64},
+        evidence_json={
+            "trade_id": TRADE_ID,
+            "effect_claim_protocol": "durable_cohort_claim_v1",
+        },
+        prepared_at=AT,
+    )
+    assert database.claim_offer_cancel_effect(
+        operation_id=OPERATION_ID, trade_id=TRADE_ID, attempt=1, claimed_at=_CLAIMED_AT
+    )
+    database.trip_runtime_safety_latch(
+        reason_code="UNRESOLVED_OPERATIONS",
+        reason="Cancellation outcome requires authoritative reconciliation",
+        blocking_operation_ids=[OPERATION_ID],
+        wallet_fingerprint_hash="e" * 64,
+        network="mainnet",
+    )
+
+
+_ACTIVE = [{"trade_id": TRADE_ID, "status": "active"}]
+
+
+def test_claimed_cancel_with_active_offer_and_nothing_pending_is_settled(
+    isolated_database,
+):
+    _claimed_unfinalized_cancel_with_latch()
+    result = offer_manager.recover_unsent_claimed_cancels_at_startup(
+        now=_CLAIMED_EPOCH + 700, offers=_ACTIVE, pending=[]
+    )
+    assert result == {"examined": 1, "recovered": 1}
+    events = database.get_offer_operation_events(OPERATION_ID)
+    assert [(e["phase"], e["outcome"], e["blocks_mutation"]) for e in events][-1] == (
+        "FINALIZED",
+        CANCEL_FAILED,
+        0,
+    )
+
+
+@pytest.mark.parametrize(
+    "now_offset, offers, pending",
+    [
+        (700, [{"trade_id": TRADE_ID, "status": "pending_cancel"}], []),
+        (700, [], []),
+        (700, _ACTIVE, [{"transaction_id": "f" * 64}]),
+        (700, _ACTIVE, None),
+        (60, _ACTIVE, []),
+    ],
+    ids=["not-active", "offer-missing", "tx-pending", "pending-unknown", "too-recent"],
+)
+def test_unproven_claimed_cancel_stays_blocked(
+    isolated_database, monkeypatch, now_offset, offers, pending
+):
+    _claimed_unfinalized_cancel_with_latch()
+    monkeypatch.setattr(wallet, "get_pending_transactions", lambda: None)
+    result = offer_manager.recover_unsent_claimed_cancels_at_startup(
+        now=_CLAIMED_EPOCH + now_offset, offers=offers, pending=pending
+    )
+    assert result["recovered"] == 0
+    assert [e["phase"] for e in database.get_offer_operation_events(OPERATION_ID)] == [
+        "PREPARED"
+    ]
+
+
+def test_unsent_cancel_recovery_refuses_while_a_runtime_owns_the_lease(
+    isolated_database,
+):
+    _claimed_unfinalized_cancel_with_latch()
+    conn = database.get_connection()
+    conn.execute(
+        "UPDATE runtime_mutation_lease SET active=1, expires_at='2999-01-01T00:00:00.000000Z' "
+        "WHERE singleton_id=1"
+    )
+    conn.commit()
+    result = offer_manager.recover_unsent_claimed_cancels_at_startup(
+        now=_CLAIMED_EPOCH + 700, offers=_ACTIVE, pending=[]
+    )
+    assert result["recovered"] == 0

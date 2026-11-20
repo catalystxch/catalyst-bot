@@ -24530,7 +24530,7 @@ def _finalize_offer_cancel_in_transaction(
             "WHERE operation_id=? AND attempt=?",
             (safe_operation_id, safe_attempt),
         ).fetchone()
-        if effect_claim is not None:
+        if effect_claim is not None and not values.get("startup_unsent_proof"):
             latch = conn.execute(
                 "SELECT generation,state FROM runtime_safety_latch WHERE singleton_id=1"
             ).fetchone()
@@ -24606,6 +24606,88 @@ def finalize_offer_cancel(
     conn = _stability_connection()
     try:
         conn.execute("BEGIN IMMEDIATE")
+        row = _finalize_offer_cancel_in_transaction(conn, values)
+        conn.commit()
+        return row
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def finalize_unsent_claimed_cancel_at_startup(
+    *,
+    operation_id: str,
+    trade_id: str,
+    intent_id: Optional[str],
+    cancel_result: Any,
+    wallet_identity_json: Any,
+    evidence_json: Any,
+) -> Dict[str, Any]:
+    """Record a claimed cancel proven never delivered, before startup ownership.
+
+    The normal completion fence refuses a claimed cancel while the latch is
+    tripped so a stale runtime cannot race recovery. This recovery-only
+    boundary instead requires, in one transaction: no live mutation lease
+    (no runtime exists to race), the latch tripped and naming this exact
+    operation, exactly one PREPARED journal event, an effect claim, and a
+    non-blocking CANCEL_FAILED result. Wallet proof (offer still active,
+    nothing pending) is the caller's; see
+    offer_manager.recover_unsent_claimed_cancels_at_startup.
+    """
+
+    values = _offer_cancel_finalization_values(
+        operation_id=operation_id,
+        event_id=f"{operation_id}:attempt:1:finalized",
+        trade_id=trade_id,
+        intent_id=intent_id,
+        attempt=1,
+        cancel_result=cancel_result,
+        wallet_identity_json=wallet_identity_json,
+        evidence_json=evidence_json,
+        finalized_at=None,
+        require_unclaimed=False,
+    )
+    if values["outcome"] != "CANCEL_FAILED":
+        raise ValueError("unsent cancel recovery records only CANCEL_FAILED")
+    values["startup_unsent_proof"] = True
+    conn = _stability_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        now = _stability_wall_clock()
+        lease = conn.execute(
+            "SELECT active, expires_at FROM runtime_mutation_lease WHERE singleton_id=1"
+        ).fetchone()
+        if lease is not None and int(lease["active"] or 0) == 1 and (
+            lease["expires_at"] and str(lease["expires_at"]) > now
+        ):
+            raise ValueError("unsent cancel recovery requires no live runtime lease")
+        latch = conn.execute(
+            "SELECT state, blocking_operation_ids_json FROM runtime_safety_latch "
+            "WHERE singleton_id=1"
+        ).fetchone()
+        if (
+            latch is None
+            or latch["state"] != "tripped"
+            or operation_id not in json.loads(latch["blocking_operation_ids_json"])
+        ):
+            raise ValueError("unsent cancel recovery requires its tripped latch")
+        events = conn.execute(
+            "SELECT phase FROM offer_operation_journal WHERE operation_id=?",
+            (operation_id,),
+        ).fetchall()
+        if [row["phase"] for row in events] != ["PREPARED"]:
+            raise ValueError("unsent cancel recovery requires only a PREPARED event")
+        if (
+            conn.execute(
+                "SELECT 1 FROM offer_cancel_effect_claims "
+                "WHERE operation_id=? AND attempt=1",
+                (operation_id,),
+            ).fetchone()
+            is None
+        ):
+            raise ValueError("unsent cancel recovery requires an effect claim")
         row = _finalize_offer_cancel_in_transaction(conn, values)
         conn.commit()
         return row
@@ -25737,12 +25819,18 @@ def record_coin_prep_operation_outcome(
                 raise ValueError("coin prep no-effect wallet identity differs")
             claim = conn.execute(
                 "SELECT claim.*, resolution.outcome AS resolution_outcome, "
-                "       dispatch.dispatch_token "
+                "       dispatch.dispatch_token, "
+                "       (SELECT COUNT(*) FROM wallet_effect_dispatches AS any_dispatch "
+                "         WHERE any_dispatch.claim_token=claim.claim_token) "
+                "         AS dispatch_count, "
+                "       (SELECT COUNT(*) FROM wallet_effect_claim_resolutions AS any_res "
+                "         WHERE any_res.claim_token=claim.claim_token) "
+                "         AS resolution_count "
                 "FROM wallet_effect_claims AS claim "
-                "JOIN wallet_effect_claim_resolutions AS resolution "
+                "LEFT JOIN wallet_effect_claim_resolutions AS resolution "
                 "  ON resolution.claim_token=claim.claim_token "
                 " AND resolution.generation=claim.generation "
-                "JOIN wallet_effect_dispatches AS dispatch "
+                "LEFT JOIN wallet_effect_dispatches AS dispatch "
                 "  ON dispatch.claim_token=claim.claim_token "
                 " AND dispatch.generation=claim.generation "
                 "WHERE claim.claim_token=? AND claim.generation=? "
@@ -25760,10 +25848,26 @@ def record_coin_prep_operation_outcome(
             expected_claim_sources = sorted(
                 norm_coin_id(value) for value in stored_sources
             )
+            submitted_unknown = (
+                claim is not None
+                and current["outcome"] == "SUBMITTED_UNKNOWN"
+                and claim["dispatch_token"] is not None
+                and claim["resolution_outcome"] in {"SUBMITTED", "UNKNOWN"}
+            )
+            # An operation whose claim has no dispatch row and no resolution
+            # never reached the wallet adapter: dispatch is recorded durably
+            # before the adapter is called. Recovery may already have marked
+            # it SUBMITTED_UNKNOWN when observation was unavailable. Live
+            # 2026-11-20: a top-up refused by its authority recheck before
+            # dispatch was retained, and this proof path rejected it forever.
+            never_dispatched = (
+                claim is not None
+                and current["outcome"] in {"PREPARED", "SUBMITTED_UNKNOWN"}
+                and int(claim["dispatch_count"]) == 0
+                and int(claim["resolution_count"]) == 0
+            )
             if (
-                current["outcome"] != "SUBMITTED_UNKNOWN"
-                or claim is None
-                or claim["resolution_outcome"] not in {"SUBMITTED", "UNKNOWN"}
+                not (submitted_unknown or never_dispatched)
                 or json.loads(claim["source_coin_ids_json"]) != expected_claim_sources
                 or json.loads(claim["fee_coin_ids_json"]) != supplied_fees
                 or claim["wallet_fingerprint_hash"]

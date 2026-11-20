@@ -2121,6 +2121,19 @@ def _initialize_startup_ownership(*, initialize_storage: bool = True) -> dict:
             # unchanged unspent inputs and an absent pending transaction are
             # all required. Any ambiguity preserves the original blocker.
             pass
+    if (
+        authorization.get("allowed") is False
+        and authorization.get("reason_code") == "UNRESOLVED_OPERATIONS"
+    ):
+        try:
+            # Proof-only: a claimed cancel whose offer Sage still reports
+            # active with nothing pending never reached the wallet. The
+            # legacy pass below then releases the latch through journal proof.
+            from offer_manager import recover_unsent_claimed_cancels_at_startup
+
+            recover_unsent_claimed_cancels_at_startup()
+        except Exception:
+            pass
     legacy_recovery_reasons = {
         "RESERVATION_RECONCILIATION_REQUIRED",
         "PUBLICATION_CLAIM_RECOVERY_REQUIRED",
