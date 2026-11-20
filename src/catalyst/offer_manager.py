@@ -5254,8 +5254,15 @@ class OfferManager:
                 # Coin exhaustion is an expected operational state (not a code
                 # defect) — already tracked by record_slot_coin_failure /
                 # slot_suspended, so downgrade to debug to avoid log spam.
+                # A creation the safety gate refused before any wallet effect
+                # (the latch is closed while a cancel settles) is an expected
+                # wait; live 2026-11-20 it logged ~30 ERRORs per cycle.
                 _fail_level = (
-                    "debug" if error_msg == "no_unique_coin_preselected" else "error"
+                    "debug"
+                    if error_msg == "no_unique_coin_preselected"
+                    else "info"
+                    if error_msg == "Offer creation authority denied"
+                    else "error"
                 )
                 if _fail_level != "debug":
                     print(f"  ❌ {fail_msg}", flush=True)
@@ -7376,6 +7383,16 @@ class OfferManager:
             is_batch_abort = result["method"] == "batch_abort_ambiguous"
             if is_batch_abort:
                 final_evidence_keys.add("aborted_by_operation_id")
+            # Startup proof that a claimed cancel never reached the wallet
+            # (recover_unsent_claimed_cancels_at_startup). Its first live
+            # record (2026-11-20) carried no cohort/member ids; the reader
+            # must accept it or the bot re-latches on it every cycle.
+            is_unsent_proof = (
+                result["method"] == "startup_unsent_claim_proof"
+                and result["outcome"] == CANCEL_FAILED
+            )
+            if is_unsent_proof:
+                final_evidence_keys.add("proof")
             is_relay_rejection = finalized["phase"] == "RECONCILED"
             if is_relay_rejection:
                 final_evidence_keys.add("relay_rejection")
@@ -7407,8 +7424,18 @@ class OfferManager:
                 or set(final_evidence) != final_evidence_keys
                 or final_evidence.get("trade_id") != intent.trade_id
                 or final_evidence.get("attempt") != latest_attempt
-                or final_evidence.get("cohort_id") != cohort_id
-                or final_evidence.get("member_id") != member_id
+                or (
+                    not is_unsent_proof
+                    and (
+                        final_evidence.get("cohort_id") != cohort_id
+                        or final_evidence.get("member_id") != member_id
+                    )
+                )
+                or (
+                    is_unsent_proof
+                    and final_evidence.get("proof")
+                    != "offer_active_no_pending_transactions"
+                )
                 or type(final_evidence.get("effect_attempted")) is not bool
                 or final_evidence.get("cancel_result") != result
                 or (
@@ -10737,6 +10764,7 @@ def recover_unsent_claimed_cancels_at_startup(
             ).timestamp()
             if clock - claimed_at < _UNSENT_CANCEL_MIN_AGE_SECONDS:
                 continue
+            prepared_evidence = json.loads(events[0]["evidence_json"])
             cancel_result = cancellation_result(
                 CANCEL_FAILED,
                 method="startup_unsent_claim_proof",
@@ -10755,8 +10783,8 @@ def recover_unsent_claimed_cancels_at_startup(
                 evidence_json={
                     "trade_id": trade_id,
                     "attempt": 1,
-                    "cohort_id": None,
-                    "member_id": None,
+                    "cohort_id": prepared_evidence.get("cohort_id"),
+                    "member_id": prepared_evidence.get("member_id"),
                     "effect_attempted": True,
                     "cancel_result": cancel_result,
                     "proof": "offer_active_no_pending_transactions",

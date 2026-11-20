@@ -111,3 +111,15 @@ def test_gate_refusal_reaching_the_loop_is_not_a_loop_error():
     gate = source.index("except mutation_gate.MutationBlocked")
     assert gate < source.index('"loop_error"')
     assert '"cycle_deferred_by_safety_gate"' in source[gate : gate + 400]
+
+
+def test_gate_refused_offer_creation_is_not_an_error():
+    import inspect
+
+    import offer_manager
+
+    source = inspect.getsource(offer_manager)
+    start = source.index('"offer_create_failed", fail_msg')
+    block = source[start - 900 : start]
+    assert 'if error_msg == "Offer creation authority denied"' in block
+    assert '"info"' in block

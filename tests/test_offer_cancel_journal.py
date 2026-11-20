@@ -6033,3 +6033,19 @@ def test_unsent_cancel_recovery_refuses_while_a_runtime_owns_the_lease(
         now=_CLAIMED_EPOCH + 700, offers=_ACTIVE, pending=[]
     )
     assert result["recovered"] == 0
+
+
+def test_reader_accepts_the_unsent_cancel_proof_record_shape():
+    """Live 2026-11-20 09:53: the reader rejected the recovery's FAILED
+    record (extra proof key, no cohort ids) as malformed and re-latched the
+    bot every cycle. Verified against the live record; the reader must keep
+    accepting exactly that shape for this method only."""
+    import inspect
+
+    source = inspect.getsource(OfferManager._read_existing_cancel_result)
+    assert 'result["method"] == "startup_unsent_claim_proof"' in source
+    assert 'final_evidence_keys.add("proof")' in source
+    assert '"offer_active_no_pending_transactions"' in source
+    writer = inspect.getsource(offer_manager.recover_unsent_claimed_cancels_at_startup)
+    assert '"proof": "offer_active_no_pending_transactions"' in writer
+    assert 'prepared_evidence.get("cohort_id")' in writer
