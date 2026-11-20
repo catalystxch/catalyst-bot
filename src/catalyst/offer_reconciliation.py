@@ -1369,13 +1369,27 @@ def _cancel_proof(
         else:
             return None
     fee = 0
+    unrelated_same_block_spend = False
     if unmatched_xch_inputs:
-        if len(unmatched_xch_inputs) != 1 or auxiliary:
+        if len(unmatched_xch_inputs) != 1:
             return None
         input_id, input_flow = unmatched_xch_inputs[0]
         xch_returns = sorted(
             (coin_id, flow) for coin_id, flow in available.items() if flow[1] == "xch"
         )
+        if auxiliary:
+            # Sage groups confirmed spends by block height, so an unrelated
+            # wallet spend in the same block (live 2026-11-20: a top-up
+            # combine) shows up as auxiliary inputs. The fee-reduced return is
+            # still exact when exactly one own XCH output sits just below the
+            # offer input, within the fee bound; the rest must balance alone.
+            xch_returns = [
+                (coin_id, flow)
+                for coin_id, flow in xch_returns
+                if input_flow[2] - _MAX_CANCEL_FEE_MOJOS <= flow[2] < input_flow[2]
+                and flow[3] == "own"
+            ]
+            unrelated_same_block_spend = True
         if len(xch_returns) != 1 or xch_returns[0][1][2] >= input_flow[2]:
             return None
         return_id, return_flow = xch_returns[0]
@@ -1402,7 +1416,10 @@ def _cancel_proof(
         return None
     if xch_out > xch_in:
         return None
-    fee += xch_in - xch_out
+    if not unrelated_same_block_spend:
+        # Only this cancel's own inputs fund its fee; an unrelated spend's fee
+        # in the same block is not attributed to the cancel.
+        fee += xch_in - xch_out
     for flow in created:
         record = coins.get(flow[0])
         if record is None or not _coin_matches_flow(record, flow, tx, spent=False):
@@ -1420,6 +1437,12 @@ def _cancel_proof(
             if row["input_coin_id"] in target_ids
         ],
     }
+
+
+# Upper bound on a cancel's network fee when its return must be told apart
+# from an unrelated same-block spend (0.01 XCH; the manual cancel fee is
+# about 0.0000131 XCH).
+_MAX_CANCEL_FEE_MOJOS = 10_000_000_000
 
 
 def _selected_inputs_are_exactly_owned_and_linked(

@@ -11274,3 +11274,73 @@ def test_authoritative_terminal_record_exposes_exact_journal_identity(
         "terminal_state": "filled",
     }
     assert terminal["event_id"] == "reconcile:intent-task9:attempt:1:finalized"
+
+
+_POOL = "6" * 64
+_DUST = "7" * 64
+_MERGED = "9" * 64
+
+
+def _same_block_cancel_evidence(*, merged_amount=5020, return_amount=990):
+    """Cancel of a 1000-mojo buy offer and an unrelated pool combine confirmed
+    in one block; Sage reports both as one transaction (live 2026-11-20)."""
+    spent = [
+        {"coin_id": COIN, "asset_id": "xch", "amount": 1000, "address_kind": "own"},
+        {"coin_id": _POOL, "asset_id": "xch", "amount": 5000, "address_kind": "own"},
+        {"coin_id": _DUST, "asset_id": "xch", "amount": 30, "address_kind": "own"},
+    ]
+    created = [
+        {"coin_id": RETURN, "asset_id": "xch", "amount": return_amount,
+         "address_kind": "own"},
+        {"coin_id": _MERGED, "asset_id": "xch", "amount": merged_amount,
+         "address_kind": "own"},
+    ]
+    return _evidence(
+        offers=[_offer(status=3)],
+        transactions=[_transaction(spent=spent, created=created)],
+        coins={
+            COIN: _coin(COIN, asset_id="xch", amount=1000, spent_height=42,
+                        transaction_id=TX, offer_id=TRADE),
+            _POOL: _coin(_POOL, asset_id="xch", amount=5000, spent_height=42,
+                         transaction_id=TX),
+            _DUST: _coin(_DUST, asset_id="xch", amount=30, spent_height=42,
+                         transaction_id=TX),
+            RETURN: _coin(RETURN, asset_id="xch", amount=return_amount,
+                          created_height=42, transaction_id=TX),
+            _MERGED: _coin(_MERGED, asset_id="xch", amount=merged_amount,
+                           created_height=42, transaction_id=TX),
+        },
+    )
+
+
+def test_cancel_with_unrelated_same_block_spend_is_proven():
+    result = _classify(
+        _same_block_cancel_evidence(),
+        cancel_context=_cancel_context(auxiliary_coin_ids=[_DUST, _POOL]),
+    )
+    assert result["classification"] == CANCELLED_PROVEN
+    assert result["fee_mojos"] == 10  # only the cancel's own fee
+    assert result["coin_rebindings"] == [
+        {"input_coin_id": COIN, "return_coin_id": RETURN, "asset_id": "xch",
+         "amount": 990}
+    ]
+
+
+def test_ambiguous_same_block_returns_stay_unproven():
+    # Two outputs both sit just below the offer input: no exact pairing.
+    result = _classify(
+        _same_block_cancel_evidence(merged_amount=995),
+        cancel_context=_cancel_context(auxiliary_coin_ids=[_DUST, _POOL]),
+    )
+    assert result["classification"] != CANCELLED_PROVEN
+
+
+def test_same_block_return_beyond_the_fee_bound_stays_unproven(monkeypatch):
+    import offer_reconciliation
+
+    monkeypatch.setattr(offer_reconciliation, "_MAX_CANCEL_FEE_MOJOS", 5)
+    result = _classify(
+        _same_block_cancel_evidence(return_amount=990),
+        cancel_context=_cancel_context(auxiliary_coin_ids=[_DUST, _POOL]),
+    )
+    assert result["classification"] != CANCELLED_PROVEN
