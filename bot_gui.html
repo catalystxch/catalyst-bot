@@ -4854,6 +4854,52 @@
         }
 
 /* Wallet sync health indicator */
+        .sage-restart-btn {
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+            padding: 4px 10px;
+            border-radius: 6px;
+            font-size: var(--text-xs);
+            font-weight: 600;
+            background: rgba(148,163,184,0.1);
+            color: var(--text-secondary);
+            border: 1px solid rgba(148,163,184,0.2);
+            cursor: pointer;
+            transition: border-color 0.2s, background 0.2s;
+        }
+        .sage-restart-btn:hover:not(:disabled) {
+            border-color: rgba(59,130,246,0.5);
+            background: rgba(59,130,246,0.08);
+        }
+        .sage-restart-btn:disabled { cursor: progress; opacity: 0.75; }
+        .sage-not-responding {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 4px 10px;
+            border-radius: 6px;
+            font-size: var(--text-xs);
+            font-weight: 600;
+            background: rgba(59,130,246,0.1);
+            color: var(--text-secondary);
+            border: 1px solid rgba(59,130,246,0.3);
+        }
+        .sage-not-responding[hidden] { display: none; }
+        .sage-not-responding.is-persistent {
+            background: rgba(245,158,11,0.12);
+            border-color: rgba(245,158,11,0.4);
+            color: var(--warning-300);
+        }
+        .sage-not-responding button {
+            background: none;
+            border: none;
+            padding: 0;
+            color: inherit;
+            font: inherit;
+            text-decoration: underline;
+            cursor: pointer;
+        }
         .sync-indicator {
             display: inline-flex;
             align-items: center;
@@ -9249,6 +9295,8 @@
                                 <span id="walletTypeIcon">⚡</span>
                                 <span id="walletTypeLabel">Sage</span>
                             </div>
+                            <span id="sageNotRespondingHint" class="sage-not-responding" role="status" hidden>Sage is not responding — <button type="button" data-action="restart-sage">Restart Sage</button></span>
+                            <button type="button" id="restartSageBtn" class="sage-restart-btn" data-action="restart-sage" title="Close Sage and open it again with the same wallet. Stop the bot first.">↻ <span id="restartSageLabel">Restart Sage</span></button>
                             <button type="button" id="fingerprintDisplay" aria-label="Change wallet fingerprint" onclick="showWalletPickerModal()" style="display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px; border-radius: 6px; font-family: var(--font-mono); font-size: var(--text-xs); font-weight: 600; background: rgba(148,163,184,0.1); color: var(--text-tertiary); border: 1px solid rgba(148,163,184,0.2); cursor: pointer; transition: all 0.2s;" onmouseover="this.style.borderColor='rgba(245,158,11,0.5)'; this.style.background='rgba(245,158,11,0.08)'" onmouseout="this.style.borderColor='rgba(148,163,184,0.2)'; this.style.background='rgba(148,163,184,0.1)'">🔑 <span id="fingerprintValue">—</span> <span class="cc-help">?<span class="cc-tooltip">Click to change your active wallet or fingerprint</span></span></button>
                         </div>
                     </div>
@@ -15421,6 +15469,7 @@
             if (m === 'GET'  && clean === 'sage/cert-candidates') return 'get_sage_cert_candidates';
             if (m === 'POST' && clean === 'sage/setup-certs')   return 'setup_certs';
             if (m === 'POST' && (clean === 'sage/restart' || clean === 'chia/restart')) return 'restart_sage';
+            if (m === 'GET'  && clean === 'sage/restart-status') return 'get_sage_restart_status';
 
             // --- Price / Dexie ---
             if (m === 'GET'  && clean === 'price')              return 'get_price_info';
@@ -31393,6 +31442,11 @@
                 indicator.title = wl + ' wallet is not reachable — click the 🔑 badge to connect';
             }
 
+            // Sage stopped answering (RPC unreachable / timing out) -> offer a restart.
+            const sageUnreachable = (status === 'unreachable' || status === 'wallet_down')
+                && !health.wallet_reachable;
+            _updateSageNotRespondingHint(!sageUnreachable);
+
             // Tie wallet type badge colour to sync state
             const walletBadge = document.getElementById('walletTypeBadge');
             if (walletBadge) {
@@ -31425,20 +31479,111 @@
             updateStartupChecklist(bot_state);
         }
         
-        async function restartSage() {
-            // Sage cannot be restarted programmatically — inform the user.
-            await showStyledConfirm({
-                icon: '🔄',
-                title: 'Restart Sage Manually',
-                message: 'Sage must be restarted outside the bot:\n\n' +
-                    '1. Close the Sage application\n' +
-                    '2. Reopen it and wait for sync\n' +
-                    '3. The bot will reconnect automatically',
-                confirmText: 'Got it',
-                cancelText: '',
-                style: 'info'
+        // ============ RESTART SAGE ============
+        // Closes Sage, reopens it with the same wallet and waits until it
+        // answers. The backend refuses while the bot runs or while a wallet
+        // action is mid-flight, and never submits, cancels or retries anything.
+        let _sageRestartBusy = false;
+        let _sageRestartPollTimer = null;
+
+        function _setSageRestartUi(busy, labelText) {
+            const label = document.getElementById('restartSageLabel');
+            if (label) label.textContent = labelText || (busy ? 'Restarting…' : 'Restart Sage');
+            document.querySelectorAll('[data-action="restart-sage"]').forEach(function(el) {
+                el.disabled = !!busy;
             });
         }
+
+        async function _pollSageRestartStatus() {
+            try {
+                const resp = await apiFetch(API_URL + '/sage/restart-status');
+                const data = await resp.json();
+                if (_sageRestartBusy && data && data.in_progress && data.message) {
+                    // textContent only: server text is never parsed as HTML.
+                    _setSageRestartUi(true, String(data.message).replace(/\.\.\.$/, '…'));
+                }
+            } catch (e) {
+                // Progress is best-effort; the POST result is authoritative.
+            }
+        }
+
+        async function restartSage() {
+            if (_sageRestartBusy) return;
+            const ok = await showStyledConfirm({
+                icon: '🔄',
+                title: 'Restart Sage?',
+                message: 'CATalyst will close Sage, open it again with the same wallet, ' +
+                    'and wait until it answers.\n\n' +
+                    'Nothing is submitted, cancelled or retried. ' +
+                    'The bot must be stopped first. This can take up to two minutes.',
+                confirmText: 'Restart Sage',
+                cancelText: 'Cancel',
+                style: 'warning'
+            });
+            if (!ok) return;
+
+            _sageRestartBusy = true;
+            _setSageRestartUi(true, 'Restarting…');
+            _sageRestartPollTimer = setInterval(_pollSageRestartStatus, 1000);
+            let result = null;
+            try {
+                const resp = await apiFetch(API_URL + '/sage/restart', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: '{}'
+                });
+                result = await resp.json();
+            } catch (e) {
+                result = { success: false, message: 'Could not reach CATalyst to restart Sage.' };
+            } finally {
+                clearInterval(_sageRestartPollTimer);
+                _sageRestartPollTimer = null;
+                _sageRestartBusy = false;
+                _setSageRestartUi(false);
+            }
+
+            const message = String((result && (result.message || result.error)) || 'Sage restart did not finish.');
+            if (result && result.success) {
+                _updateSageNotRespondingHint(true);
+                showToast(message, 'success', 6000);
+            } else if (result && result.refused) {
+                showToast(message, 'info', 8000);
+            } else {
+                showToast(message, 'error', 10000);
+            }
+        }
+
+        document.addEventListener('click', function(event) {
+            const trigger = event.target && event.target.closest
+                ? event.target.closest('[data-action="restart-sage"]')
+                : null;
+            if (!trigger || trigger.disabled) return;
+            event.preventDefault();
+            restartSage();
+        });
+
+        // "Sage is not responding" prompt: info at first, a warning only once
+        // the wallet has stayed unreachable for a while.
+        const SAGE_UNRESPONSIVE_INFO_MS = 30000;
+        const SAGE_UNRESPONSIVE_PERSIST_MS = 180000;
+        let _sageUnresponsiveSince = 0;
+
+        function _updateSageNotRespondingHint(reachable) {
+            const hint = document.getElementById('sageNotRespondingHint');
+            if (reachable) _sageUnresponsiveSince = 0;
+            if (!hint) return;
+            if (reachable || _sageRestartBusy) {
+                hint.hidden = true;
+                hint.classList.remove('is-persistent');
+                return;
+            }
+            const now = Date.now();
+            if (!_sageUnresponsiveSince) _sageUnresponsiveSince = now;
+            const elapsed = now - _sageUnresponsiveSince;
+            hint.hidden = elapsed < SAGE_UNRESPONSIVE_INFO_MS;
+            hint.classList.toggle('is-persistent', elapsed >= SAGE_UNRESPONSIVE_PERSIST_MS);
+        }
+
         const restartChia = restartSage;
 
         // Copy offer ID to clipboard

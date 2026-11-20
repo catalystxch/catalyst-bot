@@ -44,6 +44,9 @@ _node_status_cache_time: float = 0
 _NODE_STATUS_CACHE_MAX_AGE = 15  # seconds — serve cached data if fresh enough
 _preload_thread: Optional[threading.Thread] = None
 _preload_running = False
+# PID of the Sage process CATalyst itself launched (None if Sage was opened
+# by the user). Used by sage_restart on platforms without image-name kill.
+_launched_sage_pid: Optional[int] = None
 MIN_SUPPORTED_SAGE_VERSION = "0.12.9"
 
 # Fingerprint selection state
@@ -1914,6 +1917,8 @@ def _launch_sage_exe(exe_path: str) -> bool:
         else:
             proc = subprocess.Popen([exe_path])
 
+        global _launched_sage_pid
+        _launched_sage_pid = proc.pid
         print(
             f"[Sage] Launched {os.path.basename(exe_path)} (PID {proc.pid})", flush=True
         )

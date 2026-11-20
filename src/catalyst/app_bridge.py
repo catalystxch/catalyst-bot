@@ -1545,11 +1545,31 @@ class AppBridge:
 
     @_safe
     def restart_sage(self, _body=None):
-        """Restart Sage daemon. Sage must be restarted manually by the user."""
-        return {
-            "success": False,
-            "message": "Sage must be restarted manually. Close and reopen the Sage application.",
-        }
+        """Close and reopen Sage. Maps to POST /api/sage/restart.
+
+        A control method: the route takes its own mutation-gate permit and
+        makes it exclusive while Sage is down, so it must not run under
+        ``_mutation_guard`` (the exclusive fence would wait on that permit).
+        """
+        import api_server
+
+        with api_server.app.test_request_context(
+            "/api/sage/restart",
+            method="POST",
+            content_type="application/json",
+            data="{}",
+        ):
+            resp = api_server.api_sage_restart()
+        return _unwrap_flask_response(resp)
+
+    @_safe
+    def get_sage_restart_status(self):
+        """Sage restart progress. Maps to GET /api/sage/restart-status."""
+        import api_server
+
+        with api_server.app.test_request_context("/api/sage/restart-status"):
+            resp = api_server.api_sage_restart_status()
+        return _unwrap_flask_response(resp)
 
     # -----------------------------------------------------------------------
     # Dexie / Price
@@ -2003,6 +2023,7 @@ _APP_BRIDGE_CONTROL_METHODS = {
     "toggle_console",
 }
 _APP_BRIDGE_READ_ONLY_METHODS = {
+    "get_sage_restart_status",
     "check_resume",
     "check_splash_setup",
     "check_update",

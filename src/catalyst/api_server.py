@@ -229,6 +229,7 @@ _PRIVATE_READ_ROUTES = frozenset(
         "/api/config/validate",
         "/api/fees/status",
         "/api/fingerprint",
+        "/api/sage/restart-status",
         "/api/wallets/detect",
         "/api/cats",
         "/api/coin-prep/status",
@@ -400,6 +401,9 @@ _CONTROL_WRITE_API_ENDPOINTS = {
     # is unresolved.  The route acquires a normal mutation permit before it
     # can start any fresh wallet effect.
     "offers.api_cancel_all",
+    # Restart Sage takes its own normal mutation permit and makes it exclusive
+    # while Sage is down; it never starts a wallet effect.
+    "sage.api_sage_restart",
     "system.api_console_toggle",
     "watchdog.api_watchdog_shape_fix_abort",
 }
@@ -6762,6 +6766,8 @@ from blueprints.sage import (
     api_sage_set_fingerprint,
     api_sage_cert_candidates,
     api_sage_setup_certs,
+    api_sage_restart,
+    api_sage_restart_status,
 )
 from blueprints.cat import (
     bp as _cat_bp,
