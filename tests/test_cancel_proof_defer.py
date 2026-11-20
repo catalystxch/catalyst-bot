@@ -171,3 +171,49 @@ def test_no_latch_means_nothing_to_settle(monkeypatch):
     manager = _manager_with(monkeypatch, {"state": "resolved"}, runtime)
     assert manager.reconcile_submitted_cancels_only() == 0
     assert runtime.calls == []
+
+
+def test_cycle_cancel_settlement_checks_once_without_sleeping(monkeypatch):
+    """Live 2026-11-20: each cycle blocked up to CANCEL_MAX_WAIT_SECS (90s),
+    twice, while a cancel confirmed on chain, so cycles took 100-180s."""
+    import offer_manager
+    import offer_reconciliation
+    from offer_manager import OfferManager
+
+    intent = offer_manager._CanonicalOfferCancelIntent(
+        trade_id="a" * 64, intent_id="intent-a", operation_id=CANCEL_A
+    )
+    monkeypatch.setattr(
+        database,
+        "get_runtime_safety_latch",
+        lambda: {"state": "tripped", "generation": 5},
+    )
+    monkeypatch.setattr(
+        database,
+        "get_unresolved_offer_operation_blockers",
+        lambda: [{"operation_id": intent.operation_id}],
+    )
+    checks = []
+
+    def unproven(_intent_id):
+        checks.append(1)
+        raise RuntimeError("evidence not yet confirmed")
+
+    monkeypatch.setattr(database, "get_offer_intent", unproven)
+    monkeypatch.setattr(
+        offer_manager.time,
+        "sleep",
+        lambda _s: (_ for _ in ()).throw(AssertionError("cycle must not sleep")),
+    )
+    monkeypatch.setattr(offer_manager.cfg, "CANCEL_MAX_WAIT_SECS", 90)
+
+    assert OfferManager._settle_submitted_cancel(intent, wait=False) is False
+    assert checks == [1]
+
+
+def test_bot_loop_uses_non_blocking_cancel_settlement():
+    import inspect
+
+    source = inspect.getsource(bot_loop.BotLoop)
+    assert "retry_failed_cancels(wait=False)" in source
+    assert "reconcile_submitted_cancels_only(\n                wait=False" in source

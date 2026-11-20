@@ -9495,6 +9495,8 @@ class OfferManager:
     def _settle_submitted_sage_bulk_cancel(
         manifest: dict,
         blocking_operation_ids: list[str],
+        *,
+        wait: bool = True,
     ) -> bool:
         """Prove and settle every unresolved member of one Sage transaction."""
 
@@ -9527,7 +9529,10 @@ class OfferManager:
         if relay_resolution is not None:
             return relay_resolution
 
-        max_wait = max(0.0, float(cfg.CANCEL_MAX_WAIT_SECS))
+        # The bot loop checks once per cycle (wait=False): it re-checks every
+        # cycle anyway, and blocking up to CANCEL_MAX_WAIT_SECS per call made
+        # cycles take 100-180s while a cancel confirmed (live 2026-11-20).
+        max_wait = max(0.0, float(cfg.CANCEL_MAX_WAIT_SECS)) if wait else 0.0
         poll_interval = max(0.05, float(cfg.CANCEL_POLL_INTERVAL_SECS))
         deadline = time.monotonic() + max_wait
         while True:
@@ -9664,6 +9669,8 @@ class OfferManager:
     @staticmethod
     def _settle_submitted_cancel(
         intent: _CanonicalOfferCancelIntent,
+        *,
+        wait: bool = True,
     ) -> bool:
         """Release one cancel latch only after exact authoritative proof.
 
@@ -9691,7 +9698,10 @@ class OfferManager:
         except Exception:
             return False
 
-        max_wait = max(0.0, float(cfg.CANCEL_MAX_WAIT_SECS))
+        # The bot loop checks once per cycle (wait=False): it re-checks every
+        # cycle anyway, and blocking up to CANCEL_MAX_WAIT_SECS per call made
+        # cycles take 100-180s while a cancel confirmed (live 2026-11-20).
+        max_wait = max(0.0, float(cfg.CANCEL_MAX_WAIT_SECS)) if wait else 0.0
         poll_interval = max(0.05, float(cfg.CANCEL_POLL_INTERVAL_SECS))
         deadline = time.monotonic() + max_wait
         while True:
@@ -10036,7 +10046,7 @@ class OfferManager:
             return True
         return False
 
-    def reconcile_submitted_cancels_only(self) -> int:
+    def reconcile_submitted_cancels_only(self, *, wait: bool = True) -> int:
         """Settle submitted cancel blockers without initiating a wallet effect.
 
         This proof-only path is safe to expose while the mutation gate is
@@ -10070,6 +10080,7 @@ class OfferManager:
                     if not self._settle_submitted_sage_bulk_cancel(
                         bulk_manifest,
                         blocker_ids,
+                        wait=wait,
                     ):
                         return -1
                 finally:
@@ -10086,7 +10097,7 @@ class OfferManager:
                 if not self._begin_cancel_settlement(intent.operation_id):
                     return -1
                 try:
-                    if not self._settle_submitted_cancel(intent):
+                    if not self._settle_submitted_cancel(intent, wait=wait):
                         return -1
                 finally:
                     self._end_cancel_settlement(intent.operation_id)
@@ -10117,7 +10128,9 @@ class OfferManager:
             "exhausted_trade_ids": exhausted_trade_ids,
         }
 
-    def retry_failed_cancels(self, trade_ids: Optional[List[str]] = None) -> int:
+    def retry_failed_cancels(
+        self, trade_ids: Optional[List[str]] = None, *, wait: bool = True
+    ) -> int:
         """Retry exact durable failures; optionally constrain them to one batch.
 
         A stopped Cancel All workflow sequences fee-safe Sage cohorts.  Its
@@ -10137,7 +10150,7 @@ class OfferManager:
         # crosses the submitted-but-unconfirmed boundary. Reconcile that exact
         # blocker before reading or retrying failed peers; otherwise the retry
         # attempts a second wallet mutation behind a closed safety gate.
-        if self.reconcile_submitted_cancels_only() != 0:
+        if self.reconcile_submitted_cancels_only(wait=wait) != 0:
             return -1
 
         try:
@@ -10227,7 +10240,7 @@ class OfferManager:
                     return -1
                 outcome = result.get("outcome")
                 if outcome == CANCEL_SUBMITTED_UNCONFIRMED:
-                    if not self._settle_submitted_cancel(intent):
+                    if not self._settle_submitted_cancel(intent, wait=wait):
                         log_event(
                             "warning",
                             "cancel_retry_confirmation_pending",

@@ -10449,7 +10449,7 @@ class BotLoop:
         if not self._enter_runtime_effect_phase("cancel"):
             return False
         retry_started = self._runtime_recovery_monotonic()
-        retried = self.offer_manager.retry_failed_cancels()
+        retried = self.offer_manager.retry_failed_cancels(wait=False)
         retry_finished = self._runtime_recovery_monotonic()
         try:
             retry_elapsed = Decimal(str(retry_finished)) - Decimal(str(retry_started))
@@ -11336,7 +11336,9 @@ class BotLoop:
             # observed duration (as the step-7c retry pass does) so a slow
             # proof read is not mistaken for a clock discontinuity.
             proof_started = self._runtime_recovery_monotonic()
-            settle_result = self.offer_manager.reconcile_submitted_cancels_only()
+            settle_result = self.offer_manager.reconcile_submitted_cancels_only(
+                wait=False
+            )
             try:
                 proof_elapsed = Decimal(
                     str(self._runtime_recovery_monotonic())

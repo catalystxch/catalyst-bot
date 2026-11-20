@@ -483,7 +483,7 @@ class TestCancelSettlementOrdering(_OM):
             patch.object(
                 self._manager,
                 "_settle_submitted_cancel",
-                side_effect=lambda intent: (
+                side_effect=lambda intent, **_kw: (
                     order.append(("settle", intent.operation_id)) or True
                 ),
             ),

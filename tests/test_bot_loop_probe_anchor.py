@@ -420,7 +420,7 @@ class ProbeAnchorTests(unittest.TestCase):
     def test_submitted_cancel_retry_keeps_bot_alive_for_next_proof_poll(self):
         loop = bot_loop.BotLoop()
         loop._running = True
-        loop.offer_manager.retry_failed_cancels = lambda: -1
+        loop.offer_manager.retry_failed_cancels = lambda **_kw: -1
         events = []
         stop_calls = []
 

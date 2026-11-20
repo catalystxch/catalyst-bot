@@ -1032,7 +1032,7 @@ def test_bot_cycle_settles_submitted_cancel_before_lineage_cancels():
     from bot_loop import BotLoop
 
     source = inspect.getsource(BotLoop._run_one_cycle)
-    settle = source.index("self.offer_manager.reconcile_submitted_cancels_only()")
+    settle = source.index("self.offer_manager.reconcile_submitted_cancels_only(")
     lineage = source.index("resume_pending_refresh_lineages(")
     assert settle < lineage
     # The proof read's own duration is allowed at the next continuity
