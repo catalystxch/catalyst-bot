@@ -1594,3 +1594,34 @@ def test_cycle_release_tries_to_resolve_lineage_blockers(monkeypatch):
     assert manager._release_latch_with_resolved_cancels() == 0
     assert resolved == [lineage_op]
     assert runtime.calls == [(7, [cancel_op])]
+
+
+def test_startup_tries_to_resolve_lineage_blockers_before_ownership():
+    text = (Path(__file__).resolve().parents[1] / "desktop_app.py").read_text(
+        encoding="utf-8"
+    )
+    start = text.index("def _initialize_startup_ownership(")
+    source = text[start : text.index(chr(10) + "def ", start + 10)]
+    assert source.index("try_resolve_refresh_lineage_blockers()") < source.index(
+        "api_server.initialize_mutation_runtime()"
+    )
+
+
+def test_bulk_resolver_clears_an_exact_blocker(isolated_database):
+    database.init_database()
+    _live("still-open", slot_key=f"ladder:{_sha('asset-a')}:buy:2")
+    cohort = [_sha("trade:still-open")]
+    op = database.refresh_lineage_blocker_operation_id(
+        reason_code="refresh-lineage:y:coverage", cohort_trade_ids=cohort
+    )
+    database.record_refresh_lineage_blocker(
+        operation_id=op,
+        wallet_fingerprint_hash=_sha("wallet-a"),
+        network="mainnet",
+        side="buy",
+        asset_id=_sha("asset-a"),
+        cohort_trade_ids=cohort,
+        reason_code="refresh-lineage:y:coverage",
+    )
+    assert database.try_resolve_refresh_lineage_blockers() == 1
+    assert database.get_runtime_safety_latch()["state"] != "tripped"

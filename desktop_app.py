@@ -2050,6 +2050,14 @@ def _initialize_startup_ownership(*, initialize_storage: bool = True) -> dict:
         # dead-process proof. Any uncertainty remains visible to the normal
         # fail-closed startup checks below.
         pass
+    try:
+        # Proof-only: clears a refresh-lineage hold whose named offers are
+        # all exact again, which otherwise blocks startup forever.
+        from database import try_resolve_refresh_lineage_blockers
+
+        try_resolve_refresh_lineage_blockers()
+    except Exception:
+        pass
     import api_server
 
     authorization = api_server.initialize_mutation_runtime()

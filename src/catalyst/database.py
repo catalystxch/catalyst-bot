@@ -29846,6 +29846,38 @@ def get_refresh_lineage_blocker(operation_id: str) -> Optional[Dict[str, Any]]:
     return dict(row) if row is not None else None
 
 
+def try_resolve_refresh_lineage_blockers() -> int:
+    """Resolve every blocking refresh-lineage incident whose cohort is exact.
+
+    Database proof only, no wallet effect: safe at startup and between
+    cycles. Live 2026-11-20 the resolver had no caller, so one stale-snapshot
+    incident blocked startup and every cycle. Returns how many resolved.
+    """
+    rows = (
+        get_connection()
+        .execute(
+            "SELECT operation_id, cohort_trade_ids_json, snapshot_material_json "
+            "FROM offer_refresh_lineage_blockers WHERE state='blocking'"
+        )
+        .fetchall()
+    )
+    resolved = 0
+    for row in rows:
+        try:
+            result = resolve_refresh_lineage_blocker(
+                operation_id=row["operation_id"],
+                cohort_trade_ids=json.loads(row["cohort_trade_ids_json"]),
+                malformed_snapshot_entries=json.loads(
+                    row["snapshot_material_json"] or "[]"
+                ),
+            )
+        except Exception:
+            continue
+        if result.get("resolved"):
+            resolved += 1
+    return resolved
+
+
 def resolve_refresh_lineage_blocker(
     *,
     operation_id: str,
