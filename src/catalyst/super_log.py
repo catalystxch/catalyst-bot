@@ -715,8 +715,10 @@ def timed(category: str = "TIMING", slow_ms: float = 500):
 
     - Normal execution → DEBUG level
     - Slow execution (>slow_ms) → INFO level
-    - Very slow execution (>max(slow_ms * 10, 5000ms)) → WARN level
-    - Errors → ERROR level (triggers context dump)
+    - Very slow execution → INFO level too: a timing is not something an
+      operator can fix, so it never reads as a warning
+    - Errors → ERROR level (triggers context dump), except a safety-gate
+      refusal (MutationBlocked), which is an expected wait and logs INFO
     """
 
     def decorator(func):
@@ -727,9 +729,7 @@ def timed(category: str = "TIMING", slow_ms: float = 500):
             try:
                 result = func(*args, **kwargs)
                 elapsed_ms = (time.time() - start) * 1000
-                if elapsed_ms > max(slow_ms * 10, 5000):
-                    lvl = "warn"
-                elif elapsed_ms > slow_ms:
+                if elapsed_ms > slow_ms:
                     lvl = "info"
                 else:
                     lvl = "debug"
@@ -742,6 +742,14 @@ def timed(category: str = "TIMING", slow_ms: float = 500):
                 return result
             except Exception as e:
                 elapsed_ms = (time.time() - start) * 1000
+                if type(e).__name__ == "MutationBlocked":
+                    slog(
+                        category,
+                        f"<<< {fname} deferred by the safety gate: {e}",
+                        {"time_ms": f"{elapsed_ms:.1f}"},
+                        level="info",
+                    )
+                    raise
                 slog(
                     category,
                     f"!!! {fname} ERROR: {e}",

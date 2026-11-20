@@ -2049,17 +2049,40 @@ class BotLoop:
                 base = max(90.0, float(getattr(cfg, "REQUOTE_COOLDOWN_SECS", 60) or 60))
             except Exception:
                 base = 90.0
-        until = time.time() + base
+        now = time.time()
+        until = now + base
         self._requote_failure_backoff_until[side] = until
         self._force_requote[side] = False
-        payload = {"side": side, "reason": reason, "backoff_secs": round(base, 1)}
+        # One stalled requote is routine (a cancel still confirming). Only a
+        # long run of them is a problem worth a warning (live 2026-11-20:
+        # 54 warnings an hour for an expected wait hid the real fault).
+        streaks = self.__dict__.setdefault("_requote_stall_streak", {})
+        last_at, count = streaks.get(side, (0.0, 0))
+        count = count + 1 if now - last_at <= base * 2 + 120 else 1
+        streaks[side] = (now, count)
+        payload = {
+            "side": side,
+            "reason": reason,
+            "backoff_secs": round(base, 1),
+            "consecutive": count,
+        }
         if data:
             payload.update(data)
+        if count in (10, 30, 90):
+            log_event(
+                "warning",
+                "requote_stalled",
+                f"{side.capitalize()} offers have not been requoted for "
+                f"{count} tries in a row (about {count * base / 60:.0f} min). "
+                "If this keeps happening, restart CATalyst; if it continues "
+                "after a restart, send a debug bundle.",
+                data=payload,
+            )
         log_event(
-            "warning",
+            "info",
             "requote_failure_backoff",
-            f"{side} requote made no progress ({reason}) — backing off for "
-            f"{base:.0f}s so wallet cancels/coin reconciliation can settle",
+            f"{side} requote made no progress ({reason}) — retrying in "
+            f"{base:.0f}s once wallet cancels/coin reconciliation settle",
             data=payload,
         )
 
@@ -10440,7 +10463,7 @@ class BotLoop:
             return False
         if retried < 0:
             log_event(
-                "warning",
+                "info",
                 "cancel_retry_waiting_for_confirmation",
                 "A submitted cancel is awaiting authoritative confirmation; "
                 "pausing this cycle before any later wallet mutation and "
@@ -10449,7 +10472,7 @@ class BotLoop:
             return False
         if retry_elapsed >= self._runtime_recovery_gap_seconds:
             log_event(
-                "warning",
+                "info",
                 "cancel_retry_long_pass",
                 "Cancel recovery exceeded the runtime continuity window; "
                 "deferring later wallet mutations to a fresh market cycle",
@@ -11323,7 +11346,7 @@ class BotLoop:
                 return
             if settle_result != 0:
                 log_event(
-                    "warning",
+                    "info",
                     "refresh_lineage_waiting_for_cancel_confirmation",
                     "A submitted cancel is awaiting authoritative confirmation; "
                     "deferring refresh lineage recovery to the next cycle and "
@@ -13800,7 +13823,7 @@ class BotLoop:
                         # detection for a full cycle. Leave the force
                         # flag set so the next cycle retries.
                         log_event(
-                            "warning",
+                            "info",
                             "requote_no_progress",
                             f"{side} requote made zero progress "
                             f"(target {target_count_trunc}, original {original_target}) "
@@ -17304,7 +17327,7 @@ class BotLoop:
                     return True
                 except PublicationSuppressedError:
                     log_event(
-                        "warning",
+                        "info",
                         f"{publisher}_repost_quarantined",
                         "Skipped an offer whose uncertain prior publication was "
                         "safely suppressed during upgrade recovery",

@@ -1389,3 +1389,71 @@ def test_trim_pass_waits_quietly_for_cancel_proof():
     assert block.index("_trim_waits_for_proof") < block.index("elif _bootstrap_cycle_policy")
     trim = source.index('"trim_excess_error"')
     assert "except mutation_gate.MutationBlocked" in source[trim - 600 : trim]
+
+
+def _prove_terminal(intent_id: str, classification: str = "EXPIRED_PROVEN"):
+    evidence = {"source": "task-9-authoritative-test-proof", "intent": intent_id}
+    text = json.dumps(evidence, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+    return database.commit_offer_reconciliation(
+        intent_id=intent_id,
+        operation_id=f"reconcile:{intent_id}",
+        classification=classification,
+        reason_code="AUTHORITATIVE_TERMINAL_PROOF",
+        wallet_identity_json={
+            "wallet_fingerprint_hash": _sha("wallet-a"),
+            "network": "mainnet",
+        },
+        evidence_json=evidence,
+        evidence_sha256=hashlib.sha256(text.encode("utf-8")).hexdigest(),
+        reconciled_at="2026-08-15T12:03:00.000000Z",
+    )
+
+
+def _bound_lineage():
+    database.init_database()
+    for name in ("swept-parent", "swept-child"):
+        assert database.upsert_coin(
+            _sha(f"coin:{name}"),
+            "xch",
+            100,
+            tier="inner",
+            designation="tier_active",
+            assigned_tier="inner",
+            purpose="lifecycle",
+        )
+    _prepare("swept-parent", reserve_selected_coins=True)
+    _confirm("swept-parent", finalize_selected_coin_reservations=True)
+    _prepare(
+        "swept-child",
+        parent_intent_id="swept-parent",
+        generation=1,
+        reserve_selected_coins=True,
+    )
+    _confirm("swept-child", finalize_selected_coin_reservations=True)
+    database.bind_refresh_lineage("swept-parent", "swept-child")
+    database.record_offer_intent_visibility(
+        "swept-child", publication_identity="registry:swept-child"
+    )
+
+
+def test_lineage_with_both_offers_proven_terminal_is_no_longer_pending(
+    isolated_database,
+):
+    """Live 2026-11-20: one sweep filled a parent and its replacement. The
+    lineage could never commit and froze every sell requote for an hour."""
+    _bound_lineage()
+    _prove_terminal("swept-parent")
+    _prove_terminal("swept-child")
+
+    assert database.get_pending_refresh_lineage_parent_ids(
+        asset_id=_sha("asset-a"), side="buy", limit=8
+    ) == []
+
+
+def test_lineage_with_only_the_child_terminal_stays_pending(isolated_database):
+    _bound_lineage()
+    _prove_terminal("swept-child")
+
+    assert database.get_pending_refresh_lineage_parent_ids(
+        asset_id=_sha("asset-a"), side="buy", limit=8
+    ) == ["swept-parent"]

@@ -1697,7 +1697,9 @@ class Config:
                 f"SPREAD_BPS={spread} is very low (<10 bps) — nearly zero spread, "
                 f"risk of loss on every round-trip"
             )
-        elif spread > Decimal("5000"):
+        elif spread > Decimal("5000") and not getattr(self, "THIN_MARKET_MODE", False):
+            # Thin-market mode anchors to the outside bid/ask, so a wide
+            # SPREAD_BPS there is expected, not a mistake.
             warnings.append(
                 f"SPREAD_BPS={spread} is very high (>5000 bps) — offers will be "
                 f"far from market price and unlikely to fill"

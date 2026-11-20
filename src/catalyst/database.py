@@ -29617,9 +29617,31 @@ def get_pending_refresh_lineage_parent_ids(
         FROM offer_intents AS parent
         LEFT JOIN offer_refresh_lineage_commits AS committed
           ON committed.parent_intent_id=parent.intent_id
+        LEFT JOIN offer_intents AS child
+          ON child.intent_id=parent.child_intent_id
         WHERE parent.asset_id=? AND parent.side=?
           AND parent.child_intent_id IS NOT NULL
           AND committed.parent_intent_id IS NULL
+          -- A lineage whose parent and child both have authoritative
+          -- terminal proof (e.g. one sweep filled both) has nothing left
+          -- to protect; it can never commit, and holding it froze every
+          -- requote on that side (live 2026-11-20).
+          AND NOT (
+            parent.lifecycle_state='terminal'
+            AND child.lifecycle_state='terminal'
+            AND EXISTS (
+              SELECT 1 FROM offer_operation_journal AS pj
+              WHERE pj.intent_id=parent.intent_id
+                AND pj.operation_type='RECONCILE' AND pj.phase='FINALIZED'
+                AND pj.outcome IN ('FILLED_PROVEN','CANCELLED_PROVEN','EXPIRED_PROVEN')
+            )
+            AND EXISTS (
+              SELECT 1 FROM offer_operation_journal AS cj
+              WHERE cj.intent_id=child.intent_id
+                AND cj.operation_type='RECONCILE' AND cj.phase='FINALIZED'
+                AND cj.outcome IN ('FILLED_PROVEN','CANCELLED_PROVEN','EXPIRED_PROVEN')
+            )
+          )
         ORDER BY parent.updated_at, parent.intent_id
         LIMIT ?
         """,

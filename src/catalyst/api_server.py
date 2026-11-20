@@ -2206,7 +2206,7 @@ def _mutation_stop_handler(reason_code: str) -> None:
                             "SAFETY",
                             "Bot cancel settlement remains read-only pending exact proof",
                             {"reason_code": reason_code},
-                            level="warning",
+                            level="info",
                         )
                         return
                 except Exception:
