@@ -1372,3 +1372,20 @@ def test_malformed_nonempty_trade_id_latches_before_cancel_or_create(
         ],
     )
     assert repaired["resolved"] is True
+
+
+def test_trim_pass_waits_quietly_for_cancel_proof():
+    """Live 2026-11-20 01:36: the trim pass tried a cancel while another
+    awaited proof; the gate refused and an ERROR dump was logged."""
+    import inspect
+
+    import bot_loop
+
+    source = inspect.getsource(bot_loop.BotLoop)
+    guard = source.index("_trim_waits_for_proof = bool(")
+    block = source[guard : guard + 1200]
+    assert "_only_submitted_cancels_await_proof()" in block
+    assert '"trim_deferred"' in block
+    assert block.index("_trim_waits_for_proof") < block.index("elif _bootstrap_cycle_policy")
+    trim = source.index('"trim_excess_error"')
+    assert "except mutation_gate.MutationBlocked" in source[trim - 600 : trim]

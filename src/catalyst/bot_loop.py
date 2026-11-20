@@ -12978,7 +12978,23 @@ class BotLoop:
         # the furthest-from-mid offers back down to cap. With Fix 1 in
         # place this should rarely fire — but when it does, it stops the
         # overshoot from accumulating across cycles.
-        if _bootstrap_cycle_policy["follow_trim"]:
+        try:
+            _trim_waits_for_proof = bool(
+                _bootstrap_cycle_policy["follow_trim"]
+                and self._only_submitted_cancels_await_proof()
+            )
+        except Exception:
+            _trim_waits_for_proof = False  # The gate still refuses if needed.
+        if _trim_waits_for_proof:
+            # The gate refuses every cancel until the submitted one confirms;
+            # trying anyway logged an ERROR dump each cycle (live 2026-11-20
+            # 01:36). The excess is trimmed once the proof lands.
+            log_event(
+                "info",
+                "trim_deferred",
+                "Trim pass deferred while a submitted cancel awaits confirmation",
+            )
+        elif _bootstrap_cycle_policy["follow_trim"]:
             try:
                 # Filter out zombie wallet offers (cancelled in DB but still active
                 # in Sage) before passing to trim so the trim doesn't count those
@@ -13023,6 +13039,12 @@ class BotLoop:
                 elif getattr(self, "_trim_streak", 0) > 0:
                     self._trim_streak = 0
                     self._clear_alert("trim_sustained")
+            except mutation_gate.MutationBlocked as e:
+                log_event(
+                    "info",
+                    "trim_deferred",
+                    f"Trim pass deferred by the safety gate: {e.reason_code}",
+                )
             except Exception as e:
                 log_event(
                     "warning",
