@@ -1625,3 +1625,47 @@ def test_bulk_resolver_clears_an_exact_blocker(isolated_database):
     )
     assert database.try_resolve_refresh_lineage_blockers() == 1
     assert database.get_runtime_safety_latch()["state"] != "tripped"
+
+
+def test_refreshing_pair_owns_its_slot_once(isolated_database):
+    """Live 2026-11-20: a parent awaiting cancel and its live child in the
+    same slot read as two owners and paused all buy replenishment."""
+    database.init_database()
+    slot = f"ladder:{_sha('asset-a')}:buy:0"
+    _live("pair-parent", slot_key=slot)
+    _live("pair-child", slot_key=slot, parent_intent_id="pair-parent", generation=1)
+    database.bind_refresh_lineage("pair-parent", "pair-child")
+
+    assert database.get_active_offer_slot_keys(
+        asset_id=_sha("asset-a"), side="buy"
+    ) == [slot]
+
+
+def test_two_unrelated_owners_of_a_slot_still_fail_closed(isolated_database):
+    database.init_database()
+    slot = f"ladder:{_sha('asset-a')}:buy:0"
+    _live("owner-one", slot_key=slot)
+    _live("owner-two", slot_key=slot, generation=1)
+
+    with pytest.raises(RuntimeError, match="multiple active owners"):
+        database.get_active_offer_slot_keys(asset_id=_sha("asset-a"), side="buy")
+
+
+def test_requote_holds_the_side_when_the_lineage_cancel_is_refused(monkeypatch):
+    """Live 2026-11-20 07:11: the gate refused a lineage cancel inside
+    requote_side and the exception aborted the whole cycle."""
+    import mutation_gate
+    from offer_manager import OfferManager
+
+    manager = OfferManager.__new__(OfferManager)
+    monkeypatch.setattr(
+        "offer_manager.get_open_offers", lambda **_kw: [{"trade_id": "t", "tier": "mid"}]
+    )
+
+    def refuse(_offers, _side):
+        raise mutation_gate.MutationBlocked("UNRESOLVED_OPERATIONS", "wallet:cancel_offer")
+
+    manager._advance_pending_refresh_lineage = refuse
+    result = manager.requote_side("buy", Decimal("0.0001"))
+    assert result["refresh_paused"] is True
+    assert result["replaced_count"] == 0

@@ -7660,6 +7660,15 @@ class BotLoop:
 
             try:
                 self._run_one_cycle()
+            except mutation_gate.MutationBlocked as e:
+                # The gate refused a wallet change before any effect, usually
+                # while a cancel awaits on-chain proof. The next cycle retries.
+                log_event(
+                    "info",
+                    "cycle_deferred_by_safety_gate",
+                    f"Cycle paused by the safety gate ({e.reason_code}); "
+                    "retrying next cycle",
+                )
             except Exception as e:
                 log_event(
                     "error",

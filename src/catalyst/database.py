@@ -30147,15 +30147,26 @@ def get_active_offer_slot_keys(*, asset_id: str, side: str) -> List[str]:
     try:
         rows = conn.execute(
             f"""
-            SELECT slot_key, COUNT(*) AS owner_count
-            FROM offer_intents
-            WHERE asset_id=? AND side=?
-              AND slot_key IS NOT NULL
-              AND lifecycle_state IN ({placeholders})
-            GROUP BY slot_key
-            ORDER BY slot_key
+            SELECT intent.slot_key, COUNT(*) AS owner_count
+            FROM offer_intents AS intent
+            WHERE intent.asset_id=? AND intent.side=?
+              AND intent.slot_key IS NOT NULL
+              AND intent.lifecycle_state IN ({placeholders})
+              -- A parent whose bound replacement child is already active in
+              -- the same slot is mid child-first refresh: the pair owns the
+              -- slot once (the unique index is per generation). Counting both
+              -- paused all replenishment on that side (live 2026-11-20).
+              AND NOT EXISTS (
+                SELECT 1 FROM offer_intents AS child
+                WHERE child.intent_id=intent.child_intent_id
+                  AND child.parent_intent_id=intent.intent_id
+                  AND child.slot_key=intent.slot_key
+                  AND child.lifecycle_state IN ({placeholders})
+              )
+            GROUP BY intent.slot_key
+            ORDER BY intent.slot_key
             """,
-            (safe_asset_id, safe_side, *active_states),
+            (safe_asset_id, safe_side, *active_states, *active_states),
         ).fetchall()
     finally:
         conn.close()

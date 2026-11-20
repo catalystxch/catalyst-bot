@@ -74,3 +74,40 @@ def test_safety_gate_refusal_is_not_logged_as_an_error(monkeypatch):
     except RuntimeError:
         pass
     assert levels[-1] == "error"
+
+
+def test_hooked_methods_log_gate_refusals_and_slow_calls_as_info(monkeypatch):
+    import mutation_gate
+    import super_log_hooks
+
+    levels = []
+    monkeypatch.setattr(
+        super_log_hooks,
+        "slog",
+        lambda cat, msg, data=None, level="info": levels.append((level, msg)),
+    )
+
+    class Target:
+        def cancel(self):
+            raise mutation_gate.MutationBlocked("UNRESOLVED_OPERATIONS", "wallet:x")
+
+        def slow(self):
+            return 1
+
+    super_log_hooks._wrap_method(Target, "cancel", "OFFER")
+    super_log_hooks._wrap_method(Target, "slow", "OFFER", slow_ms=-1)
+    try:
+        Target().cancel()
+    except mutation_gate.MutationBlocked:
+        pass
+    Target().slow()
+    assert not any(level in ("error", "warn", "warning") for level, _ in levels)
+
+
+def test_gate_refusal_reaching_the_loop_is_not_a_loop_error():
+    import inspect
+
+    source = inspect.getsource(bot_loop.BotLoop._run_loop)
+    gate = source.index("except mutation_gate.MutationBlocked")
+    assert gate < source.index('"loop_error"')
+    assert '"cycle_deferred_by_safety_gate"' in source[gate : gate + 400]

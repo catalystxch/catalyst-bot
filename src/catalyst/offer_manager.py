@@ -5953,9 +5953,16 @@ class OfferManager:
             open_offers = [
                 o for o in all_open if o.get("tier") not in ("boost", "sniper")
             ]
-            pending_lineage_pause = self._advance_pending_refresh_lineage(
-                open_offers, side
-            )
+            try:
+                pending_lineage_pause = self._advance_pending_refresh_lineage(
+                    open_offers, side
+                )
+            except mutation_gate.MutationBlocked:
+                # Another cancel awaits on-chain proof, so the gate refused the
+                # lineage cancel before any wallet effect. Hold this side and
+                # retry next cycle instead of aborting the whole cycle (live
+                # 2026-11-20 07:11, loop_error).
+                pending_lineage_pause = "awaiting_cancel_confirmation"
             if pending_lineage_pause is not None:
                 log_event(
                     "info",
