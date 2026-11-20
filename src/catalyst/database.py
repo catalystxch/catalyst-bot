@@ -29834,6 +29834,18 @@ def record_refresh_lineage_blocker(
         conn.close()
 
 
+def get_refresh_lineage_blocker(operation_id: str) -> Optional[Dict[str, Any]]:
+    row = (
+        get_connection()
+        .execute(
+            "SELECT * FROM offer_refresh_lineage_blockers WHERE operation_id=?",
+            (str(operation_id),),
+        )
+        .fetchone()
+    )
+    return dict(row) if row is not None else None
+
+
 def resolve_refresh_lineage_blocker(
     *,
     operation_id: str,
@@ -29914,6 +29926,23 @@ def resolve_refresh_lineage_blocker(
                 break
             intent = dict(intent_row)
             if (
+                intent["lifecycle_state"] == "terminal"
+                and intent["side"] == blocker["side"]
+                and intent["asset_id"] == blocker["asset_id"]
+                and conn.execute(
+                    """SELECT 1 FROM offer_operation_journal
+                       WHERE intent_id=? AND operation_type='RECONCILE'
+                         AND phase='FINALIZED'
+                         AND outcome IN ('FILLED_PROVEN','CANCELLED_PROVEN','EXPIRED_PROVEN')
+                       LIMIT 1""",
+                    (intent["intent_id"],),
+                ).fetchone()
+                is not None
+            ):
+                # Proven closed since the snapshot (live 2026-11-20): it has
+                # legitimately left the book and needs no further repair.
+                continue
+            if (
                 intent["side"] != blocker["side"]
                 or intent["asset_id"] != blocker["asset_id"]
                 or intent["wallet_fingerprint_hash"]
@@ -29923,7 +29952,18 @@ def resolve_refresh_lineage_blocker(
             ):
                 repaired = False
                 break
-            if intent["parent_intent_id"]:
+            parent_edge_committed = intent["parent_intent_id"] and (
+                conn.execute(
+                    "SELECT 1 FROM offer_refresh_lineage_commits "
+                    "WHERE parent_intent_id=? AND child_intent_id=?",
+                    (intent["parent_intent_id"], intent["intent_id"]),
+                ).fetchone()
+                is not None
+            )
+            # A committed parent edge is closed history: the child may since
+            # have been replaced itself (A->B->C), which the open-edge check
+            # below would wrongly reject.
+            if intent["parent_intent_id"] and not parent_edge_committed:
                 try:
                     _refresh_lineage_rows(
                         conn, intent["parent_intent_id"], intent["intent_id"]

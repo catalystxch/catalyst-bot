@@ -1457,3 +1457,140 @@ def test_lineage_with_only_the_child_terminal_stays_pending(isolated_database):
     assert database.get_pending_refresh_lineage_parent_ids(
         asset_id=_sha("asset-a"), side="buy", limit=8
     ) == ["swept-parent"]
+
+
+# ---- Stale-snapshot lineage latch (live 2026-11-20 03:41) ------------------
+
+
+def _coin(name):
+    assert database.upsert_coin(
+        _sha(f"coin:{name}"),
+        "xch",
+        100,
+        tier="inner",
+        designation="tier_active",
+        assigned_tier="inner",
+        purpose="lifecycle",
+    )
+
+
+def _live(name, **kwargs):
+    _coin(name)
+    _prepare(name, reserve_selected_coins=True, **kwargs)
+    _confirm(name, finalize_selected_coin_reservations=True)
+
+
+def test_offer_proven_closed_after_the_snapshot_waits_instead_of_latching(
+    isolated_database, monkeypatch
+):
+    """A cancel confirmed between the open-offer snapshot and the lineage
+    check used to read as a registry conflict and latch the bot forever."""
+    database.init_database()
+    _live("just-cancelled", slot_key=f"ladder:{_sha('asset-a')}:buy:3")
+    _prove_terminal("just-cancelled")
+
+    from offer_manager import OfferManager
+
+    monkeypatch.setattr("offer_manager.cfg.CAT_ASSET_ID", _sha("asset-a"))
+    manager = OfferManager.__new__(OfferManager)
+    trips = []
+    manager._trip_refresh_lineage_latch = lambda **kw: trips.append(kw)
+
+    parents, pause = manager._collect_staged_refresh_parents(
+        [{"trade_id": _sha("trade:just-cancelled")}], "buy"
+    )
+
+    assert trips == []
+    assert parents == {}
+    assert pause == "awaiting_terminal_projection"
+
+
+def test_blocker_resolves_when_named_offers_closed_or_sit_mid_chain(
+    isolated_database,
+):
+    database.init_database()
+    slot = f"ladder:{_sha('asset-a')}:buy:1"
+    # A -> B committed, then B -> C staged: B sits mid-chain.
+    _live("chain-a", slot_key=slot)
+    _live("chain-b", slot_key=slot, parent_intent_id="chain-a", generation=1)
+    database.bind_refresh_lineage("chain-a", "chain-b")
+    database.record_offer_intent_visibility("chain-b", publication_identity="r:b")
+    _live("chain-c", slot_key=slot, parent_intent_id="chain-b", generation=2)
+    _live("closed-one")
+
+    cohort = [_sha("trade:chain-b"), _sha("trade:closed-one")]
+    op = database.refresh_lineage_blocker_operation_id(
+        reason_code="refresh-lineage:x:coverage", cohort_trade_ids=cohort
+    )
+    database.record_refresh_lineage_blocker(
+        operation_id=op,
+        wallet_fingerprint_hash=_sha("wallet-a"),
+        network="mainnet",
+        side="buy",
+        asset_id=_sha("asset-a"),
+        cohort_trade_ids=cohort,
+        reason_code="refresh-lineage:x:coverage",
+    )
+    database.bind_refresh_lineage("chain-b", "chain-c")
+    _prove_terminal("chain-a")
+    conn = database.get_connection()
+    conn.execute(
+        "INSERT INTO offer_refresh_lineage_commits (parent_intent_id, child_intent_id,"
+        " cancel_event_id, terminal_event_id, committed_at) VALUES (?,?,?,?,?)",
+        ("chain-a", "chain-b", "cancel-ev", "terminal-ev", "2026-08-15T12:04:00Z"),
+    )
+    conn.commit()
+    _prove_terminal("closed-one", "EXPIRED_PROVEN")
+
+    result = database.resolve_refresh_lineage_blocker(
+        operation_id=op, cohort_trade_ids=cohort
+    )
+    assert result["resolved"] is True
+    assert op not in (
+        database.get_runtime_safety_latch().get("blocking_operation_ids_json") or ""
+    )
+
+
+def test_cycle_release_tries_to_resolve_lineage_blockers(monkeypatch):
+    import mutation_gate
+    from offer_manager import OfferManager
+
+    lineage_op = "refresh-lineage:refresh-lineage:p:coverage:x"
+    cancel_op = "cancel:" + "a" * 64
+    latches = [
+        {
+            "state": "tripped",
+            "generation": 7,
+            "reason_code": "UNRESOLVED_OPERATIONS",
+            "blocking_operation_ids_json": json.dumps([cancel_op, lineage_op]),
+        },
+        {
+            "state": "tripped",
+            "generation": 7,
+            "reason_code": "UNRESOLVED_OPERATIONS",
+            "blocking_operation_ids_json": json.dumps([cancel_op]),
+        },
+    ]
+    monkeypatch.setattr(database, "get_runtime_safety_latch", lambda: latches.pop(0))
+    resolved = []
+    monkeypatch.setattr(
+        OfferManager,
+        "_try_resolve_refresh_lineage_blocker",
+        staticmethod(lambda op: resolved.append(op) or True),
+    )
+
+    class _Runtime:
+        def __init__(self):
+            self.calls = []
+
+        def release_resolved(self, generation, ids):
+            self.calls.append((generation, list(ids)))
+            return {"released": True}
+
+    runtime = _Runtime()
+    monkeypatch.setattr(mutation_gate, "current_runtime", lambda: runtime)
+    manager = OfferManager.__new__(OfferManager)
+
+    assert manager._release_latch_with_resolved_cancels() == 0
+    assert resolved == [lineage_op]
+    assert runtime.calls == [(7, [cancel_op])]

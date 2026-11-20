@@ -732,6 +732,13 @@ class OfferManager:
                         ("wait", intent, "awaiting_parent_completion")
                     )
                     continue
+            if intent.get("lifecycle_state") == "terminal":
+                # Task 9 proved this offer closed after the open-offer
+                # snapshot was read. That is a stale snapshot, not a
+                # conflict: wait for the next sync (live 2026-11-20 03:41, a
+                # confirmed cancel latched the bot permanently).
+                resume_actions.append(("wait", intent, "awaiting_terminal_projection"))
+                continue
             if intent.get("lifecycle_state") not in {"created", "visible"}:
                 issues.append(("registry_parent_conflict", intent))
                 continue
@@ -9915,11 +9922,29 @@ class OfferManager:
             # Not a cancel-settlement latch: nothing for this proof-only
             # path to settle (unchanged behaviour; the gate stays closed).
             return 0
-        generation = latch.get("generation")
         try:
             operation_ids = json.loads(latch.get("blocking_operation_ids_json") or "")
         except (TypeError, ValueError):
             return -1
+        if type(operation_ids) is list and any(
+            type(value) is str and value.startswith("refresh-lineage:")
+            for value in operation_ids
+        ):
+            # A refresh-lineage blocker clears itself once its recorded
+            # cohort is exact again; nothing else ever retried it.
+            for value in operation_ids:
+                if type(value) is str and value.startswith("refresh-lineage:"):
+                    self._try_resolve_refresh_lineage_blocker(value)
+            try:
+                latch = database.get_runtime_safety_latch()
+                operation_ids = json.loads(
+                    latch.get("blocking_operation_ids_json") or ""
+                )
+            except Exception:
+                return -1
+            if type(latch) is not dict or latch.get("state") != "tripped":
+                return 0
+        generation = latch.get("generation")
         if (
             type(generation) is not int
             or type(operation_ids) is not list
@@ -9946,6 +9971,36 @@ class OfferManager:
             )
             return 0
         return -1
+
+    @staticmethod
+    def _try_resolve_refresh_lineage_blocker(operation_id: str) -> bool:
+        try:
+            blocker = database.get_refresh_lineage_blocker(operation_id)
+            if type(blocker) is not dict or blocker.get("state") != "blocking":
+                return False
+            result = database.resolve_refresh_lineage_blocker(
+                operation_id=operation_id,
+                cohort_trade_ids=json.loads(blocker["cohort_trade_ids_json"]),
+                malformed_snapshot_entries=json.loads(
+                    blocker.get("snapshot_material_json") or "[]"
+                ),
+            )
+        except Exception as exc:
+            log_event(
+                "info",
+                "refresh_lineage_blocker_unresolved",
+                f"Refresh lineage blocker not yet resolvable: {exc}",
+            )
+            return False
+        if result.get("resolved"):
+            log_event(
+                "info",
+                "refresh_lineage_blocker_resolved",
+                "A refresh lineage safety hold cleared: every offer it named "
+                "is now proven open or closed",
+            )
+            return True
+        return False
 
     def reconcile_submitted_cancels_only(self) -> int:
         """Settle submitted cancel blockers without initiating a wallet effect.
