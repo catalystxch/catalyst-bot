@@ -2030,6 +2030,24 @@ class BotLoop:
         )
         return decision
 
+    def _apply_completed_requote_baselines(self, pending_lineages) -> None:
+        """Advance a side's drift baseline once its staged refresh is done."""
+
+        staged = self.__dict__.get("_staged_requote_baseline") or {}
+        for side in list(staged):
+            if side in (pending_lineages or {}):
+                continue
+            requote_mid, plain_mid = staged.pop(side)
+            self._last_quoted_price[side] = requote_mid
+            self._last_quoted_plain_mid[side] = plain_mid
+            self._ladder_grid_mid[side] = requote_mid
+            self._ladder_anchor_plain_mid[side] = plain_mid
+            log_event(
+                "info",
+                "requote_baseline_advanced_after_lineage",
+                f"{side} refresh completed; requote baseline is now {requote_mid}",
+            )
+
     def _requote_backoff_remaining(self, side: str) -> float:
         try:
             until = float(self._requote_failure_backoff_until.get(side, 0) or 0)
@@ -11370,6 +11388,7 @@ class BotLoop:
             pending_lineages = {
                 side: reason for side, reason in lineage_state.items() if reason
             }
+            self._apply_completed_requote_baselines(pending_lineages)
             if pending_lineages:
                 log_event(
                     "info",
@@ -13812,6 +13831,15 @@ class BotLoop:
                             f"{side} staged {lineage_pending_count} child offer(s); "
                             "parent cancellation remains proof-gated",
                         )
+                        # Remember the new quote; it becomes the drift
+                        # baseline once this side's lineage completes (see
+                        # _apply_completed_requote_baselines). Without it the
+                        # same drift re-fired after every completed refresh,
+                        # re-creating and re-cancelling the same offers
+                        # (live 2026-11-20: 6 times at a fee each).
+                        self.__dict__.setdefault("_staged_requote_baseline", {})[
+                            side
+                        ] = (requote_mid, mid_price)
                     elif tier_filter_drained:
                         log_event(
                             "info",

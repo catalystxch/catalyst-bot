@@ -1669,3 +1669,27 @@ def test_requote_holds_the_side_when_the_lineage_cancel_is_refused(monkeypatch):
     result = manager.requote_side("buy", Decimal("0.0001"))
     assert result["refresh_paused"] is True
     assert result["replaced_count"] == 0
+
+
+def test_completed_refresh_advances_the_requote_baseline_once():
+    """Live 2026-11-20: a staged refresh never advanced the drift baseline, so
+    the same 0.00007140 -> 0.00007172 drift re-requoted 6 offers repeatedly."""
+    from decimal import Decimal as D
+
+    import bot_loop
+
+    loop = bot_loop.BotLoop.__new__(bot_loop.BotLoop)
+    loop._last_quoted_price = {"buy": D("0.00007140")}
+    loop._last_quoted_plain_mid = {"buy": D("0.0001")}
+    loop._ladder_grid_mid = {"buy": D("0.00007140")}
+    loop._ladder_anchor_plain_mid = {"buy": D("0.0001")}
+    loop._staged_requote_baseline = {"buy": (D("0.00007172"), D("0.00012"))}
+
+    loop._apply_completed_requote_baselines({"buy": "awaiting_task8_task9"})
+    assert loop._last_quoted_price["buy"] == D("0.00007140")  # still pending
+
+    loop._apply_completed_requote_baselines({})
+    assert loop._last_quoted_price["buy"] == D("0.00007172")
+    assert loop._ladder_grid_mid["buy"] == D("0.00007172")
+    assert loop._last_quoted_plain_mid["buy"] == D("0.00012")
+    assert loop._staged_requote_baseline == {}
