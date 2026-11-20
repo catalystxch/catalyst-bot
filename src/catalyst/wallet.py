@@ -21,6 +21,7 @@ import hashlib
 import inspect
 import json
 import os
+import sys
 import threading
 import time
 from dotenv import load_dotenv
@@ -1087,9 +1088,17 @@ def validate_runtime_target_fingerprint(target) -> dict:
     try:
         runtime = mutation_gate.current_runtime()
         if runtime is None:
-            raise mutation_gate.MutationBlocked(
-                "MUTATION_RUNTIME_NOT_INITIALIZED", operation
+            # While startup settles there is no runtime yet; say so plainly
+            # so the page waits and retries instead of reporting an
+            # "identity safety check" failure (live 2026-11-20).
+            api = sys.modules.get("api_server")
+            settling = getattr(api, "startup_settlement_active", None)
+            reason = (
+                "STARTUP_CONFIRMING"
+                if callable(settling) and settling()
+                else "MUTATION_RUNTIME_NOT_INITIALIZED"
             )
+            raise mutation_gate.MutationBlocked(reason, operation)
         binding = runtime.require_wallet_identity_authority(operation)
         _require_bound_target_fingerprint(target, binding, operation)
         return {"success": True, "reason": "identity_target_verified"}

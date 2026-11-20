@@ -335,3 +335,36 @@ def test_unsent_cancel_recovery_runs_whatever_the_latch_label_says():
     guard = text.rindex("if authorization.get(", 0, start)
     assert 'reason_code") == "UNRESOLVED_OPERATIONS"' not in text[guard:start]
     assert "_resolve_cleared_startup_latch(_startup_database)" in text[start : start + 400]
+
+
+def test_wallet_selection_while_settling_reports_startup_confirming(monkeypatch):
+    """Live 2026-11-20: choosing the wallet while startup settled showed
+    "Wallet mutation blocked by identity safety check"."""
+    import api_server
+    import mutation_gate
+    import wallet
+
+    monkeypatch.setattr(mutation_gate, "current_runtime", lambda: None)
+    api_server.begin_startup_settlement({"reason_code": "LEASE_OWNED_BY_OTHER"})
+    try:
+        settling = wallet.validate_runtime_target_fingerprint(736588221)
+    finally:
+        api_server.complete_startup_settlement({"allowed": True})
+    assert settling["success"] is False
+    assert settling["reason"] == "STARTUP_CONFIRMING"
+
+    idle = wallet.validate_runtime_target_fingerprint(736588221)
+    assert idle["reason"] == "MUTATION_RUNTIME_NOT_INITIALIZED"
+
+
+def test_wallet_picker_waits_and_retries_while_settling():
+    from pathlib import Path
+
+    html = (Path(__file__).resolve().parents[1] / "bot_gui.html").read_text(
+        encoding="utf-8"
+    )
+    start = html.index("async function startupSelectFingerprint(")
+    body = html[start : start + 6000]
+    assert "result.reason === 'STARTUP_CONFIRMING'" in body
+    assert "setTimeout(() => startupSelectFingerprint(fingerprint, cardEl), 5000)" in body
+    assert "Finishing startup safety checks" in body

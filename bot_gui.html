@@ -38596,6 +38596,7 @@ async function startupSelectFingerprint(fingerprint, cardEl) {
         const result = await resp.json();
 
         if (result.success) {
+            startupSelectFingerprint._waits = 0;
             debugLog('[STARTUP] Start command accepted — beginning poll...');
             document.getElementById('startupStartingText').textContent =
                 _startupWalletLabel + ' start command sent — waiting for services to come online...';
@@ -38606,7 +38607,17 @@ async function startupSelectFingerprint(fingerprint, cardEl) {
                 result.sage_min_required_version || MIN_SUPPORTED_SAGE_VERSION,
                 result.error || ''
             );
+        } else if (result.reason === 'STARTUP_CONFIRMING' && (startupSelectFingerprint._waits || 0) < 36) {
+            // CATalyst is still finishing its startup safety checks (usually
+            // under two minutes). Wait and retry instead of reporting a
+            // failure the user cannot act on.
+            startupSelectFingerprint._waits = (startupSelectFingerprint._waits || 0) + 1;
+            document.getElementById('startupStartingText').textContent =
+                'Finishing startup safety checks — connecting ' + _startupWalletLabel + ' automatically...';
+            setTimeout(() => startupSelectFingerprint(fingerprint, cardEl), 5000);
+            return;
         } else {
+            startupSelectFingerprint._waits = 0;
             startupShowError('Failed to start ' + _startupWalletLabel + ': ' + (result.error || 'Unknown error'));
         }
     } catch (err) {
