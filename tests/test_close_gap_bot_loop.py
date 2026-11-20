@@ -830,3 +830,109 @@ def test_runtime_reset_clears_close_gap_caches():
     assert loop._close_gap_return_edges == {}
     assert loop._close_gap_decision is None
     assert loop._close_gap_requote_sides == []
+
+
+# ---- Fills from before the campaign was armed (live 2026-11-20) ------------
+
+ARMED = 1795135931.0  # 2026-11-20T00:52:11Z
+BEFORE = "2026-11-19T12:23:08.000000Z"  # sweep while the bot was stopped
+AFTER = "2026-11-20T00:55:00.000000Z"
+
+
+def _save_armed(mark=0):
+    close_gap.save_state(
+        close_gap.CloseGapState(
+            asset_id=ASSET,
+            state="running",
+            duration_seconds=1000.0,
+            active_seconds=0.0,
+            updated_at=ARMED,
+            fill_watermark=mark,
+            armed_at=ARMED,
+        )
+    )
+
+
+def _fill_times(monkeypatch, times):
+    monkeypatch.setattr(
+        database,
+        "get_fill_times",
+        lambda ids: {i: times[i] for i in ids if i in times},
+    )
+
+
+def test_cycle_fill_from_before_start_does_not_pause(monkeypatch):
+    _store(monkeypatch)
+    _cfg(monkeypatch)
+    _save_armed()
+    _fill_times(monkeypatch, {1: BEFORE})
+    loop = _loop(monkeypatch)
+
+    loop._close_gap_on_fills(
+        [{"fill_id": 1, "side": "sell", "tier": "inner", "price": D("0.000143")}],
+        now=ARMED + 16,
+    )
+    assert close_gap.load_state(ASSET).state == "running"
+
+
+def test_cycle_fill_after_start_still_pauses(monkeypatch):
+    _store(monkeypatch)
+    _cfg(monkeypatch)
+    _save_armed()
+    _fill_times(monkeypatch, {1: BEFORE, 2: AFTER})
+    loop = _loop(monkeypatch)
+
+    loop._close_gap_on_fills(
+        [
+            {"fill_id": 1, "side": "sell", "tier": "inner", "price": D("0.000143")},
+            {"fill_id": 2, "side": "buy", "tier": "inner", "price": D("0.00009")},
+        ],
+        now=ARMED + 200,
+    )
+    paused = close_gap.load_state(ASSET)
+    assert paused.state == "paused"
+    assert paused.last_fill["side"] == "buy"
+
+
+def test_cycle_fill_with_unknown_time_still_pauses(monkeypatch):
+    _store(monkeypatch)
+    _cfg(monkeypatch)
+    _save_armed()
+    _fill_times(monkeypatch, {})
+    loop = _loop(monkeypatch)
+
+    loop._close_gap_on_fills(
+        [{"side": "sell", "tier": "inner", "price": D("0.000143")}], now=ARMED + 5
+    )
+    assert close_gap.load_state(ASSET).state == "paused"
+
+
+def test_recorded_fill_from_before_start_advances_watermark_without_pausing(
+    monkeypatch,
+):
+    _store(monkeypatch)
+    _cfg(monkeypatch)
+    _save_armed(mark=0)
+    FILLS.append(
+        {"fill_id": 9, "side": "sell", "price_xch": "0.000143", "filled_at": BEFORE}
+    )
+    loop = _loop(monkeypatch)
+
+    assert loop._close_gap_cycle(_confidence(), now=ARMED + 30)["state"] == "running"
+    saved = close_gap.load_state(ASSET)
+    assert saved.state == "running"
+    assert saved.fill_watermark == 9
+
+
+def test_start_and_resume_arm_the_campaign_and_it_survives_reload(monkeypatch):
+    _store(monkeypatch)
+    started = close_gap.start(ASSET, 3600.0, now=100.0)
+    assert started.armed_at == 100.0
+    paused = close_gap.record_inner_fill(started, side="buy", price=D("1"), at=150.0)
+    resumed = close_gap.resume(paused, now=200.0)
+    assert resumed.armed_at == 200.0
+    close_gap.save_state(resumed)
+    assert close_gap.load_state(ASSET).armed_at == 200.0
+    assert close_gap.fill_predates_campaign(resumed, "1970-01-01T00:03:19Z")
+    assert not close_gap.fill_predates_campaign(resumed, "1970-01-01T00:03:21Z")
+    assert not close_gap.fill_predates_campaign(resumed, None)

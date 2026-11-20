@@ -3039,13 +3039,22 @@ class BotLoop:
                 )
         return retired
 
-    def _enter_recovery_mode(self, reason: str, buy_deficit: int, sell_deficit: int):
+    def _enter_recovery_mode(
+        self,
+        reason: str,
+        buy_deficit: int,
+        sell_deficit: int,
+        *,
+        refill_only: bool = False,
+    ):
         state = self._recovery_state
         if state.get("active"):
             state["reason"] = reason
             state["buy_deficit"] = int(buy_deficit)
             state["sell_deficit"] = int(sell_deficit)
-            self._set_state(status="recovering")
+            state["refill_only"] = bool(refill_only)
+            self._set_state(status="running" if refill_only else "recovering")
+            self._emit_recovery_alert(buy_deficit, sell_deficit, refill_only)
             return
 
         now = time.time()
@@ -3060,9 +3069,10 @@ class BotLoop:
                 "healthy_streak": 0,
                 "buy_deficit": int(buy_deficit),
                 "sell_deficit": int(sell_deficit),
+                "refill_only": bool(refill_only),
             }
         )
-        self._set_state(status="recovering")
+        self._set_state(status="running" if refill_only else "recovering")
         # Recovery mode is a controlled rebuild state. The alert still makes
         # the state visible; the log line should read as progress, not failure.
         _is_initial_deploy = not bool(state.get("book_ever_at_target"))
@@ -3072,14 +3082,41 @@ class BotLoop:
             f"{'Initial deploy in progress' if _is_initial_deploy else 'Recovery mode active'} - "
             f"{reason}. Current deficit: {buy_deficit} buy, {sell_deficit} sell.",
         )
+        self._emit_recovery_alert(buy_deficit, sell_deficit, refill_only)
+
+    def _emit_recovery_alert(
+        self, buy_deficit: int, sell_deficit: int, refill_only: bool
+    ) -> None:
+        """Tell the operator what the rebuild is doing.
+
+        Live 2026-11-20: a sell sweep left the ladder short and the panel
+        read "Bot Recovering" with a Stop Bot button, as if something were
+        wrong. Replacing filled offers is routine, so it reads as running.
+        Stopping never fixes a rebuild, so no alert offers it.
+        """
+        missing = []
+        if int(buy_deficit) > 0:
+            missing.append(f"{int(buy_deficit)} buy")
+        if int(sell_deficit) > 0:
+            missing.append(f"{int(sell_deficit)} sell")
+        gap = " and ".join(missing) or "the missing"
+        if refill_only:
+            self._emit_alert(
+                "bot_recovery",
+                "info",
+                "Refilling Offers",
+                f"Replacing {gap} offer(s) to bring the ladder back to target. "
+                "Probing, requotes and top-ups wait until it is full. "
+                "Nothing to do.",
+            )
+            return
         self._emit_alert(
             "bot_recovery",
             "warning",
             "Bot Recovering",
-            "Persistent book drift detected. Probing, requotes, and top-ups are "
-            "paused while the bot rebuilds missing offers from a fresh wallet view.",
-            action="stop_bot",
-            action_label="Stop Bot",
+            f"Rebuilding {gap} offer(s) from a fresh wallet view. Probing, "
+            "requotes and top-ups are paused until the ladder is healthy. "
+            "The bot keeps working; no action is needed unless this lasts.",
         )
 
     def _exit_recovery_mode(self):
@@ -3213,8 +3250,19 @@ class BotLoop:
                 "offer creation is stalling while the book is trying to recover"
             )
 
+        refill_only = (
+            not self._wallet_sync_stale_cycle
+            and state["wallet_stale_streak"] < self._recovery_wallet_stale_cycles
+            and state["probe_churn_streak"] < self._recovery_probe_churn_cycles
+            and state["create_stall_streak"] < self._recovery_create_stall_cycles
+        )
         if reasons:
-            self._enter_recovery_mode("; ".join(reasons), buy_deficit, sell_deficit)
+            self._enter_recovery_mode(
+                "; ".join(reasons),
+                buy_deficit,
+                sell_deficit,
+                refill_only=refill_only,
+            )
         elif state.get("active"):
             # Exit recovery only when both sides are fully filled (deficit == 0).
             # The entry threshold is deficit >= 2, so allowing exit at deficit <= 1
@@ -3235,17 +3283,9 @@ class BotLoop:
                     self._exit_recovery_mode()
             else:
                 state["healthy_streak"] = 0
-                self._set_state(status="recovering")
-                self._emit_alert(
-                    "bot_recovery",
-                    "warning",
-                    "Bot Recovering",
-                    "The bot is still rebuilding the main ladder from a fresh wallet "
-                    "view. Non-essential churn remains paused until the book is "
-                    "healthy again.",
-                    action="stop_bot",
-                    action_label="Stop Bot",
-                )
+                state["refill_only"] = bool(refill_only)
+                self._set_state(status="running" if refill_only else "recovering")
+                self._emit_recovery_alert(buy_deficit, sell_deficit, refill_only)
 
         state["cycle_probe_churn"] = False
         state["cycle_create_stalled"] = False
@@ -3667,6 +3707,13 @@ class BotLoop:
                 new = close_gap.with_fill_watermark(
                     state, max(int(fill["fill_id"]) for fill in fills)
                 )
+                fills = [
+                    fill
+                    for fill in fills
+                    if not close_gap.fill_predates_campaign(
+                        state, fill.get("filled_at")
+                    )
+                ]
         except Exception as exc:
             log_event(
                 "warning",
@@ -3937,6 +3984,22 @@ class BotLoop:
         state = self._close_gap_load()
         if state.state not in ("running", "holding"):
             return
+        if state.armed_at is not None:
+            try:
+                times = database.get_fill_times(
+                    [f.get("fill_id") for f in inner if f.get("fill_id") is not None]
+                )
+            except Exception:
+                times = {}  # Unknown times still pause.
+            inner = [
+                f
+                for f in inner
+                if not close_gap.fill_predates_campaign(
+                    state, times.get(f.get("fill_id"))
+                )
+            ]
+            if not inner:
+                return
         fill = max(inner, key=lambda f: float(f.get("timestamp") or 0))
         side = str(fill.get("side")).lower()
         try:

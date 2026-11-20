@@ -30472,6 +30472,8 @@
                 if (!a || a.dismissed) return false;
                 const id = String(a.id || '');
                 const actionId = String(a.action || '');
+                // A routine refill after fills needs nothing from the operator.
+                if (id === 'bot_recovery' && String(a.severity || '') === 'info') return false;
                 if (ACTIONABLE_ALERT_IDS.has(id)) return true;
                 return !!(canRunDashboardAction(actionId) && a.action_label);
             });

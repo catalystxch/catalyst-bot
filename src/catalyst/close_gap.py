@@ -45,6 +45,9 @@ class CloseGapState:
     # Highest recorded fill id already checked for inner-tier fills, so fills
     # recorded outside the cycle's fill detection still pause the campaign.
     fill_watermark: Optional[int] = None
+    # Wall-clock time the campaign was last started or resumed. A fill that
+    # happened on chain before this does not pause it.
+    armed_at: Optional[float] = None
 
     def __post_init__(self):
         # Frozen dataclass: fill mutable defaults without sharing instances.
@@ -83,6 +86,7 @@ def load_state(asset_id: str) -> CloseGapState:
         rails = data.get("rails") or {}
         last_fill = data.get("last_fill")
         watermark = data.get("fill_watermark")
+        armed = data.get("armed_at")
         return CloseGapState(
             asset_id=asset_id,
             state=state,
@@ -103,6 +107,11 @@ def load_state(asset_id: str) -> CloseGapState:
             fill_watermark=(
                 int(watermark)
                 if isinstance(watermark, int) and not isinstance(watermark, bool)
+                else None
+            ),
+            armed_at=(
+                float(armed)
+                if isinstance(armed, (int, float)) and not isinstance(armed, bool)
                 else None
             ),
         )
@@ -128,6 +137,7 @@ def save_state(state: CloseGapState) -> bool:
             "rails": state.rails,
             "updated_at": state.updated_at,
             "fill_watermark": state.fill_watermark,
+            "armed_at": state.armed_at,
         }
         saved = bool(database.set_setting(_key(state.asset_id), json.dumps(payload)))
         if not saved:
@@ -177,6 +187,7 @@ def start(
         last_requote_at=dict(carried.last_requote_at),
         updated_at=now,
         fill_watermark=fill_watermark,
+        armed_at=now,
     )
 
 
@@ -196,6 +207,7 @@ def resume(
         last_tick_at=now,
         updated_at=now,
         fill_watermark=fill_watermark,
+        armed_at=now,
     )
 
 
@@ -255,6 +267,40 @@ def tick(
     if new.state == "running" and progress(new) >= 1:
         new = replace(new, state="holding")
     return new
+
+
+def _filled_at_epoch(value) -> Optional[float]:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    from datetime import datetime, timezone
+
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+def fill_predates_campaign(state: CloseGapState, filled_at) -> bool:
+    """True when a fill happened on chain before the campaign was armed.
+
+    Live 2026-11-20: a sweep from 12 hours earlier, while the bot was
+    stopped, was detected 16 s after Start and paused the new campaign.
+    Unknown times count as current, so they still pause.
+    """
+    if state.armed_at is None:
+        return False
+    occurred = _filled_at_epoch(filled_at)
+    return occurred is not None and occurred < state.armed_at
 
 
 def record_inner_fill(

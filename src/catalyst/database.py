@@ -19314,6 +19314,19 @@ def get_max_fill_id(cat_asset_id: str) -> int:
     return int(row["max_id"] or 0) if row else 0
 
 
+def get_fill_times(fill_ids) -> Dict[int, str]:
+    """``filled_at`` (on-chain time) for each recorded fill id given."""
+    ids = sorted({int(fid) for fid in (fill_ids or []) if fid is not None})
+    if not ids:
+        return {}
+    conn = get_connection()
+    marks = ",".join("?" for _ in ids)
+    rows = conn.execute(
+        f"SELECT fill_id, filled_at FROM fills WHERE fill_id IN ({marks})", ids
+    ).fetchall()
+    return {int(row["fill_id"]): row["filled_at"] for row in rows}
+
+
 def get_inner_fills_after(
     cat_asset_id: str, after_fill_id: int, limit: int = 50
 ) -> List[Dict]:
