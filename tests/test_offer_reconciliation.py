@@ -11355,3 +11355,76 @@ def test_unrelated_same_block_coins_are_never_bound_to_the_cancel():
         cancel_context=_cancel_context(auxiliary_coin_ids=[_DUST, _POOL]),
     )
     assert result["classification"] != CANCELLED_PROVEN
+
+
+_OTHER_OFFER_COIN = "a" * 63 + "b"
+_CAT_RECEIPT = "c" * 63 + "d"
+_OTHER_TRADE = "e" * 63 + "f"
+
+
+def test_cancel_proven_when_another_offer_fills_in_the_same_block(monkeypatch):
+    """Live 2026-11-20 19:23: a buy cancel shared its block with a fill of a
+    different buy offer (XCH in, CAT receipt out)."""
+    import offer_reconciliation
+
+    monkeypatch.setattr(offer_reconciliation, "_MAX_CANCEL_FEE_MOJOS", 50)
+    spent = [
+        {"coin_id": COIN, "asset_id": "xch", "amount": 1000, "address_kind": "own"},
+        {"coin_id": _OTHER_OFFER_COIN, "asset_id": "xch", "amount": 1100,
+         "address_kind": "own"},
+    ]
+    created = [
+        {"coin_id": RETURN, "asset_id": "xch", "amount": 990, "address_kind": "own"},
+        {"coin_id": _CAT_RECEIPT, "asset_id": ASSET, "amount": 7,
+         "address_kind": "own"},
+        {"coin_id": _MERGED, "asset_id": "xch", "amount": 100, "address_kind": "own"},
+    ]
+    other = _offer(
+        status=4, trade_id=_OTHER_TRADE, selected_coin_ids=[_OTHER_OFFER_COIN]
+    )
+    evidence = _evidence(
+        offers=[_offer(status=3), other],
+        transactions=[_transaction(spent=spent, created=created)],
+        coins={
+            COIN: _coin(COIN, asset_id="xch", amount=1000, spent_height=42,
+                        transaction_id=TX, offer_id=TRADE),
+            _OTHER_OFFER_COIN: _coin(_OTHER_OFFER_COIN, asset_id="xch", amount=1100,
+                                     spent_height=42, transaction_id=TX,
+                                     offer_id=_OTHER_TRADE),
+            RETURN: _coin(RETURN, asset_id="xch", amount=990, created_height=42,
+                          transaction_id=TX),
+            _CAT_RECEIPT: _coin(_CAT_RECEIPT, asset_id=ASSET, amount=7,
+                                created_height=42, transaction_id=TX),
+            _MERGED: _coin(_MERGED, asset_id="xch", amount=100, created_height=42,
+                           transaction_id=TX),
+        },
+    )
+    result = _classify(evidence, cancel_context=_cancel_context())
+    assert result["classification"] == CANCELLED_PROVEN
+    assert result["fee_mojos"] == 10
+
+
+def test_unrelated_input_linked_to_this_offer_is_refused():
+    spent = [
+        {"coin_id": COIN, "asset_id": "xch", "amount": 1000, "address_kind": "own"},
+        {"coin_id": _OTHER_OFFER_COIN, "asset_id": "xch", "amount": 1100,
+         "address_kind": "own"},
+    ]
+    created = [
+        {"coin_id": RETURN, "asset_id": "xch", "amount": 990, "address_kind": "own"},
+    ]
+    evidence = _evidence(
+        offers=[_offer(status=3)],
+        transactions=[_transaction(spent=spent, created=created)],
+        coins={
+            COIN: _coin(COIN, asset_id="xch", amount=1000, spent_height=42,
+                        transaction_id=TX, offer_id=TRADE),
+            _OTHER_OFFER_COIN: _coin(_OTHER_OFFER_COIN, asset_id="xch", amount=1100,
+                                     spent_height=42, transaction_id=TX,
+                                     offer_id=TRADE),
+            RETURN: _coin(RETURN, asset_id="xch", amount=990, created_height=42,
+                          transaction_id=TX),
+        },
+    )
+    result = _classify(evidence, cancel_context=_cancel_context())
+    assert result["classification"] != CANCELLED_PROVEN

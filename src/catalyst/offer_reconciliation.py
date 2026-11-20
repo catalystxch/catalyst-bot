@@ -1280,10 +1280,26 @@ def _cancel_proof(
             and offer_id != expected_trade_by_coin[coin_id]
         ):
             return {"_conflict_reason": "CANCEL_COHORT_MEMBER_CONTRADICTION"}
-        if (coin_id in auxiliary or coin_id in unrelated) and (
-            flow[1] != "xch" or offer_id
-        ):
+        if coin_id in auxiliary and (flow[1] != "xch" or offer_id):
             return None
+        # An unrelated same-block spend may be another offer being filled
+        # (live 2026-11-20 19:23), so it may hold any asset and be linked to
+        # a different offer, but never to one of this cancel's offers.
+        if coin_id in unrelated and offer_id:
+            # Only a coin of a different offer that Sage reports filled is an
+            # unrelated spend; a cancelled peer belongs to a bulk cancel.
+            linked = [
+                row
+                for row in offers
+                if _hex_id(_first_present(row, "trade_id", "offer_id"))
+                == _hex_id(offer_id)
+            ]
+            if (
+                offer_id in set(expected_trade_by_coin.values())
+                or len(linked) != 1
+                or _status(linked[0].get("status")) not in _FILLED_STATUSES
+            ):
+                return None
     available = {flow[0]: flow for flow in created if flow}
     if len(available) != len(created):
         return None
@@ -1409,9 +1425,14 @@ def _cancel_proof(
                 "amount": return_flow[2],
             }
         )
-    remaining_spent = [
-        spent_by_id[coin_id] for coin_id in (*auxiliary, *sorted(unrelated))
-    ]
+    if unrelated:
+        # The unrelated spend's own inputs and outputs (fills receive CAT,
+        # combines pay fees) are not this cancel's flows; nothing of theirs
+        # is balanced against or charged to the cancel.
+        remaining_spent = []
+        available = {}
+    else:
+        remaining_spent = [spent_by_id[coin_id] for coin_id in auxiliary]
     if Counter(
         (flow[1], flow[2]) for flow in remaining_spent if flow[1] != "xch"
     ) != Counter((flow[1], flow[2]) for flow in available.values() if flow[1] != "xch"):
