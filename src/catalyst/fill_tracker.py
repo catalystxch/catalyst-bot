@@ -173,6 +173,31 @@ def _spacescan_verify_backoff_remaining() -> float:
         return 0.0
 
 
+def _fill_precedes(buy_fill: Dict, sell_fill: Dict) -> bool:
+    """False only when both fill times are known and the buy came after.
+
+    Without both times the pair is still proposed and the durable round-trip
+    authority decides, as before.
+    """
+
+    def _when(fill):
+        value = fill.get("filled_at") or fill.get("timestamp")
+        if type(value) is not str or not value:
+            return None
+        try:
+            parsed = _dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=_dt.timezone.utc)
+        return parsed
+
+    buy_at, sell_at = _when(buy_fill), _when(sell_fill)
+    if buy_at is None or sell_at is None:
+        return True
+    return buy_at <= sell_at
+
+
 class FillTracker:
     """Detects fills and matches round-trip PnL.
 
@@ -2361,6 +2386,13 @@ class FillTracker:
 
                 for sell_fill in valid_sells:
                     if sell_fill["fill_id"] in used_sell_ids:
+                        continue
+
+                    # The durable round-trip authority records only a buy
+                    # followed by a later sell; proposing a sell-first pair
+                    # was refused on every pass and logged as an ERROR
+                    # (live 2026-11-20).
+                    if not _fill_precedes(buy_fill, sell_fill):
                         continue
 
                     sell_xch = Decimal(str(sell_fill.get("size_xch", 0)))
