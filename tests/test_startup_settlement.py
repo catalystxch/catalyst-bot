@@ -323,3 +323,15 @@ def test_every_unreconciled_wallet_effect_gets_coin_prep_recovery(desktop_app):
     assert applies("COIN_PREP_RECOVERY_REQUIRED")
     assert not applies("UNRESOLVED_OPERATIONS")
     assert not applies(None)
+
+
+def test_unsent_cancel_recovery_runs_whatever_the_latch_label_says():
+    from pathlib import Path
+
+    text = (Path(__file__).resolve().parents[1] / "desktop_app.py").read_text(
+        encoding="utf-8"
+    )
+    start = text.index("recover_unsent_claimed_cancels_at_startup()")
+    guard = text.rindex("if authorization.get(", 0, start)
+    assert 'reason_code") == "UNRESOLVED_OPERATIONS"' not in text[guard:start]
+    assert "_resolve_cleared_startup_latch(_startup_database)" in text[start : start + 400]

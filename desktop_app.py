@@ -2121,17 +2121,22 @@ def _initialize_startup_ownership(*, initialize_storage: bool = True) -> dict:
             # unchanged unspent inputs and an absent pending transaction are
             # all required. Any ambiguity preserves the original blocker.
             pass
-    if (
-        authorization.get("allowed") is False
-        and authorization.get("reason_code") == "UNRESOLVED_OPERATIONS"
-    ):
+    if authorization.get("allowed") is False:
         try:
             # Proof-only: a claimed cancel whose offer Sage still reports
-            # active with nothing pending never reached the wallet. The
-            # legacy pass below then releases the latch through journal proof.
+            # active with nothing pending never reached the wallet. The latch
+            # label may still name an earlier blocker (live 2026-11-20 it
+            # read COIN_PREP_RECOVERY_REQUIRED after coin prep had settled),
+            # so this runs whenever the latch names a cancel, then releases
+            # the latch through the database's journal proof gate.
+            from legacy_startup_recovery import _resolve_cleared_startup_latch
             from offer_manager import recover_unsent_claimed_cancels_at_startup
+            import database as _startup_database
 
-            recover_unsent_claimed_cancels_at_startup()
+            recovered = recover_unsent_claimed_cancels_at_startup()
+            if recovered.get("recovered", 0) > 0:
+                _resolve_cleared_startup_latch(_startup_database)
+                authorization = api_server.initialize_mutation_runtime()
         except Exception:
             pass
     legacy_recovery_reasons = {
