@@ -4198,6 +4198,15 @@ def enforce_local_runtime_guard():
         ) and _write_endpoint_requires_mutation(endpoint)
         if wallet_setup_bootstrap_allows(f"api:{endpoint}"):
             requires_mutation = False
+        if (
+            startup_settlement_active()
+            and f"api:{endpoint}" in _WALLET_SETUP_BOOTSTRAP_OPERATIONS
+        ):
+            # Settlement must read the wallet to confirm unfinished actions,
+            # so connecting Sage cannot wait for settlement (live 2026-11-20:
+            # "Failed to start Sage: mutation_gate_blocked"). These setup
+            # calls never trade or move coins.
+            requires_mutation = False
         if endpoint == "bot.api_shutdown":
             try:
                 requires_mutation = bool(

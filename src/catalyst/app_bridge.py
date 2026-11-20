@@ -137,6 +137,25 @@ def _mutation_guard(operation: str):
             api = _bridge_runtime_api(self)
             if api.wallet_setup_bootstrap_allows(operation):
                 return func(self, *args, **kwargs)
+            settling = getattr(api, "startup_settlement_active", None)
+            if callable(settling) and settling():
+                # Wallet setup must run so settlement can read the wallet;
+                # anything else waits for settlement without re-running
+                # startup recovery per call (live 2026-11-20).
+                if operation in getattr(
+                    api, "_WALLET_SETUP_BOOTSTRAP_OPERATIONS", frozenset()
+                ):
+                    return func(self, *args, **kwargs)
+                return {
+                    "success": False,
+                    "error": "mutation_gate_blocked",
+                    "reason": "STARTUP_CONFIRMING",
+                    "message": (
+                        "CATalyst is still confirming unfinished wallet actions "
+                        "from the last session. This unlocks automatically."
+                    ),
+                    "operation": operation,
+                }
             api._ensure_mutation_runtime()
             permit = None
             try:

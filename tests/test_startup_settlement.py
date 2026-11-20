@@ -241,3 +241,76 @@ def test_restart_only_closes_a_verified_live_catalyst(desktop_app, monkeypatch):
     monkeypatch.setattr(read_only_diagnostics, "read_safety_status", lambda: status(False))
     desktop_app._restart_catalyst_from_diagnostics()
     assert events == [("spawn", "1"), ("exit", 0)]
+
+
+def test_wallet_connection_is_allowed_while_settling(monkeypatch):
+    """Live 2026-11-20: settlement needs the wallet, but connecting Sage was
+    refused with mutation_gate_blocked, so nothing could ever settle."""
+    import api_server
+
+    api_server.begin_startup_settlement({"reason_code": "UNRESOLVED_OPERATIONS"})
+    try:
+        monkeypatch.setattr(api_server, "_ensure_mutation_runtime", lambda: (
+            pytest.fail("wallet setup must not need the mutation gate")
+        ))
+        monkeypatch.setitem(
+            api_server.app.view_functions,
+            "sage.api_sage_daemon_start",
+            lambda: ({"success": True}, 200),
+        )
+        client = api_server.app.test_client()
+        response = client.post(
+            "/api/sage/daemon/start",
+            headers={
+                api_server._LOCAL_API_TOKEN_HEADER: api_server._LOCAL_API_TOKEN,
+                "Origin": "http://127.0.0.1:5000",
+            },
+            base_url="http://127.0.0.1:5000",
+            environ_base={"REMOTE_ADDR": "127.0.0.1"},
+        )
+        assert response.status_code == 200, response.get_data(as_text=True)
+    finally:
+        api_server.complete_startup_settlement({"allowed": True})
+
+
+def test_desktop_bridge_allows_wallet_setup_while_settling():
+    import app_bridge
+
+    calls = []
+
+    class Api:
+        _WALLET_SETUP_BOOTSTRAP_OPERATIONS = frozenset({"app_bridge:begin_startup"})
+
+        @staticmethod
+        def wallet_setup_bootstrap_allows(_op):
+            return False
+
+        @staticmethod
+        def startup_settlement_active():
+            return True
+
+        @staticmethod
+        def _ensure_mutation_runtime():
+            raise AssertionError("must not re-run startup recovery")
+
+    class Bridge:
+        @app_bridge._mutation_guard("app_bridge:begin_startup")
+        def begin(self):
+            calls.append("begin")
+            return {"success": True}
+
+        @app_bridge._mutation_guard("app_bridge:start_bot")
+        def start(self):
+            calls.append("start")
+            return {"success": True}
+
+    bridge = Bridge()
+    original = app_bridge._bridge_runtime_api
+    app_bridge._bridge_runtime_api = lambda _self: Api
+    try:
+        assert bridge.begin() == {"success": True}
+        refused = bridge.start()
+    finally:
+        app_bridge._bridge_runtime_api = original
+    assert calls == ["begin"]
+    assert refused["reason"] == "STARTUP_CONFIRMING"
