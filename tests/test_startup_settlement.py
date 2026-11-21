@@ -334,7 +334,7 @@ def test_unsent_cancel_recovery_runs_whatever_the_latch_label_says():
     start = text.index("recover_unsent_claimed_cancels_at_startup()")
     guard = text.rindex("if authorization.get(", 0, start)
     assert 'reason_code") == "UNRESOLVED_OPERATIONS"' not in text[guard:start]
-    assert "_resolve_cleared_startup_latch(_startup_database)" in text[start : start + 400]
+    assert "_resolve_cleared_startup_latch(_startup_database)" in text[start : start + 1500]
 
 
 def test_wallet_selection_while_settling_reports_startup_confirming(monkeypatch):
@@ -368,3 +368,14 @@ def test_wallet_picker_waits_and_retries_while_settling():
     assert "result.reason === 'STARTUP_CONFIRMING'" in body
     assert "setTimeout(() => startupSelectFingerprint(fingerprint, cardEl), 5000)" in body
     assert "Finishing startup safety checks" in body
+
+
+
+def test_startup_closes_cancels_overtaken_by_a_fill():
+    from pathlib import Path
+
+    text = (Path(__file__).resolve().parents[1] / "desktop_app.py").read_text(
+        encoding="utf-8"
+    )
+    start = text.index("recover_unsent_claimed_cancels_at_startup()")
+    assert "resolve_cancel_superseded_by_terminal(" in text[start : start + 1500]

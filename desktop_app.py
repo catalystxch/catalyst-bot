@@ -2134,6 +2134,18 @@ def _initialize_startup_ownership(*, initialize_storage: bool = True) -> dict:
             import database as _startup_database
 
             recovered = recover_unsent_claimed_cancels_at_startup()
+            latch_now = _startup_database.get_runtime_safety_latch() or {}
+            import json as _json
+
+            for _op in _json.loads(latch_now.get("blocking_operation_ids_json") or "[]"):
+                if type(_op) is str and _op.startswith("cancel:"):
+                    try:
+                        if _startup_database.resolve_cancel_superseded_by_terminal(
+                            _op
+                        ).get("resolved"):
+                            recovered["recovered"] = recovered.get("recovered", 0) + 1
+                    except Exception:
+                        pass
             if recovered.get("recovered", 0) > 0:
                 _resolve_cleared_startup_latch(_startup_database)
                 authorization = api_server.initialize_mutation_runtime()

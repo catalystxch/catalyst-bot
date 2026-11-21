@@ -24948,6 +24948,127 @@ def reconcile_rejected_offer_cancel_cohort(
         conn.close()
 
 
+def resolve_cancel_superseded_by_terminal(operation_id: str) -> Dict[str, Any]:
+    """Close a submitted cancel whose offer already has terminal proof.
+
+    Live 2026-11-21 09:58: a buy cancel was submitted while a sweep filled
+    the offer in the next block. Task 9 recorded FILLED_PROVEN, but nothing
+    closed the cancel's CANCEL_SUBMITTED_UNCONFIRMED blocker, so the latch
+    never cleared. Once the offer is proven filled or expired its coins can
+    no longer be cancelled, so the cancel is recorded RECONCILED/CANCEL_FAILED
+    (non-blocking) and its latch blocker resolved. Database proof only.
+    """
+
+    op = _required_stability_text(operation_id, "cancel operation_id")
+    if not op.startswith("cancel:"):
+        raise ValueError("superseded cancel requires a cancel operation")
+    conn = _stability_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        rows = conn.execute(
+            "SELECT * FROM offer_operation_journal WHERE operation_id=? "
+            "ORDER BY sequence",
+            (op,),
+        ).fetchall()
+        events = [validate_offer_operation_event(dict(row)) for row in rows]
+        if (
+            len(events) != 2
+            or events[0]["phase"] != "PREPARED"
+            or events[1]["phase"] != "FINALIZED"
+            or events[1]["outcome"] not in {"CANCEL_SUBMITTED_UNCONFIRMED", "CANCEL_UNKNOWN"}
+            or events[1]["blocks_mutation"] != 1
+        ):
+            conn.commit()
+            return {"resolved": False, "reason": "cancel_not_submitted_unconfirmed"}
+        finalized = events[1]
+        intent_id = finalized["intent_id"]
+        intent_row = conn.execute(
+            "SELECT * FROM offer_intents WHERE intent_id=?", (intent_id,)
+        ).fetchone()
+        terminal_row = conn.execute(
+            "SELECT * FROM offer_operation_journal WHERE intent_id=? "
+            "AND operation_type='RECONCILE' AND phase='FINALIZED' "
+            "AND outcome IN ('FILLED_PROVEN','EXPIRED_PROVEN') "
+            "ORDER BY sequence DESC LIMIT 1",
+            (intent_id,),
+        ).fetchone()
+        if (
+            intent_row is None
+            or dict(intent_row)["lifecycle_state"] != "terminal"
+            or terminal_row is None
+            or "cancel:" + str(dict(intent_row)["sage_trade_id"]) != op
+        ):
+            conn.commit()
+            return {"resolved": False, "reason": "offer_not_terminal"}
+        terminal = dict(terminal_row)
+        finalized_evidence = json.loads(finalized["evidence_json"])
+        from cancel_outcomes import cancellation_result
+
+        cancel_result = cancellation_result(
+            "CANCEL_FAILED",
+            method="superseded_by_terminal",
+            error="OFFER_ALREADY_TERMINAL",
+            raw_response={"terminal_outcome": terminal["outcome"]},
+        )
+        evidence = {
+            "trade_id": finalized_evidence.get("trade_id"),
+            "attempt": finalized["attempt"],
+            "cohort_id": finalized_evidence.get("cohort_id"),
+            "member_id": finalized_evidence.get("member_id"),
+            "effect_attempted": True,
+            "cancel_result": cancel_result,
+            "superseded_by": {
+                "terminal_event_id": terminal["event_id"],
+                "terminal_outcome": terminal["outcome"],
+            },
+        }
+        when = _stability_wall_clock()
+        journal = _journal_values(
+            event_id=f"{op}:attempt:{finalized['attempt']}:reconciled",
+            operation_id=op,
+            intent_id=intent_id,
+            operation_type="CANCEL",
+            attempt=finalized["attempt"],
+            phase="RECONCILED",
+            outcome="CANCEL_FAILED",
+            request_timestamp=when,
+            wallet_identity_json=json.loads(finalized["wallet_identity_json"]),
+            transaction_id=None,
+            spend_identity=None,
+            evidence_json=evidence,
+            evidence_sha256=None,
+            reason_code="CANCEL_SUPERSEDED_BY_TERMINAL",
+            blocks_mutation=False,
+            created_at=when,
+        )
+        event = _insert_offer_operation_event(conn, journal)
+        latch = conn.execute(
+            "SELECT wallet_fingerprint_hash, network FROM runtime_safety_latch "
+            "WHERE singleton_id=1"
+        ).fetchone()
+        intent = dict(intent_row)
+        _reconciliation_latch_update(
+            conn,
+            operation_id=op,
+            wallet_fingerprint_hash=str(
+                (latch["wallet_fingerprint_hash"] if latch else None)
+                or intent["wallet_fingerprint_hash"]
+            ),
+            network=str((latch["network"] if latch else None) or intent["network"]),
+            reason_code="CANCEL_SUPERSEDED_BY_TERMINAL",
+            reason="the offer was proven filled or expired before the cancel landed",
+            reconciled_at=when,
+            blocking=False,
+        )
+        conn.commit()
+        return {"resolved": True, "event": event}
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
 def _canonical_coin_prep_wallet_identity(value: Any) -> tuple[str, str, str]:
     """Return canonical Task 5 identity payload, fingerprint hash, and network."""
 

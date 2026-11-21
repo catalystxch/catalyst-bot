@@ -7394,13 +7394,23 @@ class OfferManager:
             )
             if is_unsent_proof:
                 final_evidence_keys.add("proof")
-            is_relay_rejection = finalized["phase"] == "RECONCILED"
+            is_superseded = (
+                finalized["phase"] == "RECONCILED"
+                and finalized["reason_code"] == "CANCEL_SUPERSEDED_BY_TERMINAL"
+            )
+            is_relay_rejection = finalized["phase"] == "RECONCILED" and not is_superseded
             if is_relay_rejection:
                 final_evidence_keys.add("relay_rejection")
+            if is_superseded:
+                # database.resolve_cancel_superseded_by_terminal: the offer
+                # was proven filled/expired before the submitted cancel landed.
+                final_evidence_keys.add("superseded_by")
             expected_blocks = int(
                 result["outcome"] in {CANCEL_SUBMITTED_UNCONFIRMED, CANCEL_UNKNOWN}
             )
-            expected_suffix = "reconciled" if is_relay_rejection else "finalized"
+            expected_suffix = (
+                "reconciled" if is_relay_rejection or is_superseded else "finalized"
+            )
             if (
                 finalized["event_id"]
                 != f"{intent.operation_id}:attempt:{latest_attempt}:{expected_suffix}"
@@ -7409,7 +7419,7 @@ class OfferManager:
                 or finalized["operation_type"] != "CANCEL"
                 or finalized["attempt"] != latest_attempt
                 or finalized["phase"]
-                != ("RECONCILED" if is_relay_rejection else "FINALIZED")
+                != ("RECONCILED" if is_relay_rejection or is_superseded else "FINALIZED")
                 or finalized["outcome"] != result["outcome"]
                 or finalized["transaction_id"] != (result["transaction_id"] or None)
                 or finalized["spend_identity"] != (result["spend_identity"] or None)
@@ -7419,6 +7429,7 @@ class OfferManager:
                     is_relay_rejection
                     and finalized["reason_code"] == "SAGE_RELAY_REJECTED"
                 )
+                and not is_superseded
                 or finalized["request_timestamp"] != finalized["created_at"]
                 or finalized["wallet_identity_json"] != prepared["wallet_identity_json"]
                 or type(final_evidence) is not dict
@@ -7439,6 +7450,17 @@ class OfferManager:
                 )
                 or type(final_evidence.get("effect_attempted")) is not bool
                 or final_evidence.get("cancel_result") != result
+                or (
+                    is_superseded
+                    and (
+                        len(events) != 3
+                        or events[1]["phase"] != "FINALIZED"
+                        or events[1]["outcome"]
+                        not in {CANCEL_SUBMITTED_UNCONFIRMED, CANCEL_UNKNOWN}
+                        or result["outcome"] != CANCEL_FAILED
+                        or type(final_evidence.get("superseded_by")) is not dict
+                    )
+                )
                 or (
                     is_relay_rejection
                     and (
@@ -10095,6 +10117,23 @@ class OfferManager:
                 intent = self._canonical_cancel_intent(
                     operation_id.removeprefix("cancel:")
                 )
+                try:
+                    # The offer may already be proven filled or expired (a
+                    # taker beat the cancel); then the cancel is moot.
+                    superseded = database.resolve_cancel_superseded_by_terminal(
+                        intent.operation_id
+                    )
+                except Exception:
+                    superseded = {}
+                if superseded.get("resolved"):
+                    log_event(
+                        "info",
+                        "cancel_superseded_by_fill",
+                        "A pending cancel was overtaken: the offer was already "
+                        "filled or expired, so the cancel is closed",
+                        data={"operation_id": intent.operation_id},
+                    )
+                    return self._release_latch_with_resolved_cancels()
                 if not self._begin_cancel_settlement(intent.operation_id):
                     return -1
                 try:

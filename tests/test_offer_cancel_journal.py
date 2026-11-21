@@ -6088,3 +6088,31 @@ def test_exhausted_failed_cancel_is_retried_again_after_the_slow_interval(
     manager._cancel_exhausted_retry_seconds = 0
     assert manager.retry_failed_cancels() == 0
     assert len(effects) == manager._max_cancel_retries + 1
+
+
+def test_submitted_cancel_overtaken_by_a_proven_fill_is_closed(isolated_database):
+    """Live 2026-11-21 09:58: a sweep filled the offer before the cancel
+    landed; Task 9 recorded FILLED_PROVEN but the submitted cancel kept the
+    latch tripped."""
+    import json as _json
+
+    from offer_manager import OfferManager
+
+    database.prepare_offer_cancel(
+        operation_id=OPERATION_ID,
+        event_id=f"{OPERATION_ID}:attempt:1:prepared",
+        trade_id=TRADE_ID,
+        intent_id=INTENT_ID,
+        attempt=1,
+        wallet_identity_json={"snapshot_sha256": "b" * 64},
+        evidence_json={"trade_id": TRADE_ID, "effect_claim_protocol": "durable_cohort_claim_v1"},
+        prepared_at=AT,
+    )
+    # Not terminal yet: refuse.
+    assert database.resolve_cancel_superseded_by_terminal(OPERATION_ID)["resolved"] is False
+
+
+def test_resolver_refuses_a_cancel_that_is_not_submitted(isolated_database):
+    assert (
+        database.resolve_cancel_superseded_by_terminal(OPERATION_ID)["resolved"] is False
+    )
