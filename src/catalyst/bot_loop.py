@@ -10637,10 +10637,71 @@ class BotLoop:
             return False
         return bool(latched_ids) and latched_ids.issubset(blocker_ids)
 
+    _COIN_PREP_DEFER_REASONS = frozenset(
+        {"COIN_PREP_EFFECT_UNKNOWN", "WALLET_EFFECT_SUBMITTED_UNRECONCILED"}
+    )
+    _COIN_PREP_DEFER_MAX_SECONDS = 900.0
+
+    @classmethod
+    def _only_submitted_coin_prep_awaits_confirmation(cls) -> bool:
+        """True when every latched item is a coin split sent and confirming.
+
+        Live 2026-11-21 15:38: a top-up split was submitted and the next
+        refused wallet write stopped the bot, although the previous split
+        confirmed within minutes. Bounded: after 15 minutes the stop stands
+        and startup coin-prep recovery takes over.
+        """
+
+        import json
+
+        import database
+
+        latch = database.get_runtime_safety_latch()
+        if type(latch) is not dict or latch.get("state") != "tripped":
+            return False
+        if latch.get("reason_code") not in cls._COIN_PREP_DEFER_REASONS:
+            return False
+        try:
+            latched = json.loads(latch.get("blocking_operation_ids_json") or "[]")
+        except (TypeError, ValueError):
+            return False
+        if type(latched) is not list or not latched:
+            return False
+        pending = database.get_submitted_coin_prep_awaiting_confirmation()
+        by_op = {row["operation_id"]: row for row in pending}
+        by_claim = {"wallet-effect:" + str(row["claim_token"]): row for row in pending}
+        now = time.time()
+        for op in latched:
+            row = by_op.get(op) or by_claim.get(op)
+            if row is None:
+                return False
+            if (
+                row.get("dispatch_outcome") != "SUBMITTED"
+                or int(row.get("dispatch_count") or 0) != 1
+                or row.get("resolution_outcome") != "SUBMITTED"
+            ):
+                return False
+            try:
+                sent_at = datetime.fromisoformat(
+                    str(row["finalized_at"]).replace("Z", "+00:00")
+                ).timestamp()
+            except (TypeError, ValueError):
+                return False
+            if now - sent_at > cls._COIN_PREP_DEFER_MAX_SECONDS:
+                return False
+        return True
+
     def can_defer_mutation_safety_stop(self, reason_code: str) -> bool:
         """Keep one exact cancel settlement worker alive behind a closed gate."""
 
-        if reason_code != "UNRESOLVED_OPERATIONS" or self._running is not True:
+        if self._running is not True:
+            return False
+        if reason_code in self._COIN_PREP_DEFER_REASONS:
+            try:
+                return self._only_submitted_coin_prep_awaits_confirmation()
+            except Exception:
+                return False
+        if reason_code != "UNRESOLVED_OPERATIONS":
             return False
         getter = getattr(
             self.offer_manager, "get_active_cancel_settlement_operation", None

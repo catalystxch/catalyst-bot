@@ -2199,7 +2199,11 @@ def _mutation_stop_handler(reason_code: str) -> None:
     try:
         if current_bot.is_running():
             defer_reader = getattr(current_bot, "can_defer_mutation_safety_stop", None)
-            if reason_code == "UNRESOLVED_OPERATIONS" and callable(defer_reader):
+            if reason_code in {
+                "UNRESOLVED_OPERATIONS",
+                "COIN_PREP_EFFECT_UNKNOWN",
+                "WALLET_EFFECT_SUBMITTED_UNRECONCILED",
+            } and callable(defer_reader):
                 try:
                     if defer_reader(reason_code) is True:
                         slog(

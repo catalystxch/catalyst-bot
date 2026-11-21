@@ -26292,6 +26292,34 @@ def get_coin_prep_operation_for_observation(operation_id: str) -> Dict[str, Any]
         conn.close()
 
 
+def get_submitted_coin_prep_awaiting_confirmation() -> List[Dict[str, Any]]:
+    """Read-only: coin prep effects sent to the wallet and not yet proven.
+
+    Used to keep the bot running (read-only) while a top-up split confirms,
+    instead of a safety stop (live 2026-11-21 15:38).
+    """
+
+    rows = (
+        get_connection()
+        .execute(
+            """
+            SELECT prep.operation_id, prep.outcome, prep.finalized_at,
+                   prep.effect_claim_token AS claim_token,
+                   json_extract(prep.outcome_evidence_json, '$.dispatch_outcome')
+                       AS dispatch_outcome,
+                   (SELECT COUNT(*) FROM wallet_effect_dispatches AS d
+                     WHERE d.claim_token=prep.effect_claim_token) AS dispatch_count,
+                   (SELECT r.outcome FROM wallet_effect_claim_resolutions AS r
+                     WHERE r.claim_token=prep.effect_claim_token) AS resolution_outcome
+              FROM coin_prep_operations AS prep
+             WHERE prep.outcome='SUBMITTED_UNKNOWN'
+            """
+        )
+        .fetchall()
+    )
+    return [dict(row) for row in rows]
+
+
 def get_recoverable_coin_prep_operations(*, limit: int = 128) -> List[Dict[str, Any]]:
     """Return restart inventory and durably fence it before observation."""
 

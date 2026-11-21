@@ -217,3 +217,57 @@ def test_bot_loop_uses_non_blocking_cancel_settlement():
     source = inspect.getsource(bot_loop.BotLoop)
     assert "retry_failed_cancels(wait=False)" in source
     assert "reconcile_submitted_cancels_only(\n                wait=False" in source
+
+
+def _coin_latch(monkeypatch, latched, pending, reason="COIN_PREP_EFFECT_UNKNOWN"):
+    monkeypatch.setattr(
+        database,
+        "get_runtime_safety_latch",
+        lambda: {
+            "state": "tripped",
+            "reason_code": reason,
+            "blocking_operation_ids_json": json.dumps(latched),
+        },
+    )
+    monkeypatch.setattr(
+        database, "get_submitted_coin_prep_awaiting_confirmation", lambda: pending
+    )
+
+
+def _pending(op="coin-prep:" + "1" * 64, claim="2" * 64, **overrides):
+    from datetime import datetime, timezone
+
+    row = {
+        "operation_id": op,
+        "claim_token": claim,
+        "outcome": "SUBMITTED_UNKNOWN",
+        "finalized_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "dispatch_outcome": "SUBMITTED",
+        "dispatch_count": 1,
+        "resolution_outcome": "SUBMITTED",
+    }
+    row.update(overrides)
+    return row
+
+
+def test_sent_coin_split_waits_instead_of_stopping(monkeypatch):
+    """Live 2026-11-21 15:38: a submitted top-up split stopped the bot."""
+    row = _pending()
+    _coin_latch(monkeypatch, [row["operation_id"], "wallet-effect:" + row["claim_token"]], [row])
+    assert _loop().can_defer_mutation_safety_stop("COIN_PREP_EFFECT_UNKNOWN") is True
+
+
+def test_unsent_or_old_coin_action_still_stops(monkeypatch):
+    for row in (
+        _pending(dispatch_outcome="PREPARED"),
+        _pending(resolution_outcome=None),
+        _pending(finalized_at="2020-01-01T00:00:00Z"),
+    ):
+        _coin_latch(monkeypatch, [row["operation_id"]], [row])
+        assert _loop().can_defer_mutation_safety_stop("COIN_PREP_EFFECT_UNKNOWN") is False
+
+
+def test_coin_latch_naming_something_else_still_stops(monkeypatch):
+    row = _pending()
+    _coin_latch(monkeypatch, [row["operation_id"], "create:" + "3" * 64], [row])
+    assert _loop().can_defer_mutation_safety_stop("COIN_PREP_EFFECT_UNKNOWN") is False
