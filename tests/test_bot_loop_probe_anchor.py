@@ -962,7 +962,7 @@ class ProbeAnchorTests(unittest.TestCase):
             if call.args[1] == "db_only_offer_unproven"
         ]
         self.assertEqual(len(parked_events), 1)
-        self.assertEqual(parked_events[0].args[0], "warning")
+        self.assertEqual(parked_events[0].args[0], "info")
 
     def test_wallet_missing_elapsed_offer_retires_only_after_authoritative_proof(self):
         loop = bot_loop.BotLoop()

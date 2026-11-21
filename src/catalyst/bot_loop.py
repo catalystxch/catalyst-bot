@@ -3065,20 +3065,51 @@ class BotLoop:
                                 f"offer {tid[:16]}...; preserving the open row: {exc}",
                                 data={"side": side, "trade_id": tid},
                             )
-                log_event(
-                    "warning",
-                    "db_only_offer_unproven",
-                    f"{side} offer {tid[:16]}... was still absent from a fresh "
-                    f"wallet view after {age_secs:.0f}s; preserving the open DB "
-                    "row and locked coin until authoritative reconciliation",
-                    data={
-                        "side": side,
-                        "trade_id": tid,
-                        "age_secs": round(age_secs, 1),
-                        "grace_secs": round(grace, 1),
-                    },
+                self._note_db_only_offer_unproven(
+                    side,
+                    tid,
+                    age_secs,
+                    grace,
+                    cancel_in_flight=bool(
+                        submitted_cancel_trade_ids
+                        and tid in submitted_cancel_trade_ids
+                    ),
                 )
         return retired
+
+    # An offer missing from the wallet is normally a fill or cancel whose
+    # proof has not landed yet; the bot waits for it automatically. Say so
+    # once, and warn only if it stays unproven long enough to matter.
+    _DB_ONLY_UNPROVEN_WARN_SECS = 1800.0
+
+    def _note_db_only_offer_unproven(
+        self, side, tid, age_secs, grace, *, cancel_in_flight=False
+    ):
+        noted = getattr(self, "_db_only_unproven_noted", None)
+        if noted is None:
+            noted = self._db_only_unproven_noted = {}
+        stage = noted.get(tid)
+        data = {
+            "side": side,
+            "trade_id": tid,
+            "age_secs": round(age_secs, 1),
+            "grace_secs": round(grace, 1),
+        }
+        message = (
+            f"{side} offer {tid[:16]}... is no longer in the wallet's open "
+            f"offers ({age_secs:.0f}s old); keeping its row and coin locked "
+            "until the fill or cancel is proven"
+        )
+        if (
+            not cancel_in_flight
+            and age_secs >= self._DB_ONLY_UNPROVEN_WARN_SECS
+            and stage != "warned"
+        ):
+            noted[tid] = "warned"
+            log_event("warning", "db_only_offer_unproven", message, data=data)
+        elif stage is None:
+            noted[tid] = "noted"
+            log_event("info", "db_only_offer_unproven", message, data=data)
 
     def _enter_recovery_mode(
         self,
