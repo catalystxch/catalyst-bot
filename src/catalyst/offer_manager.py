@@ -911,6 +911,7 @@ class OfferManager:
         self._pending_cancel_retries: Dict[str, Dict] = {}
         self._max_cancel_retries: int = 5
         self._cancel_retry_backoff_seconds: int = 30
+        self._cancel_exhausted_retry_seconds: int = 600
         # A retry that submits a Sage cancellation must remain the sole
         # mutation owner while Task 9 proves the resulting spend.  The API
         # safety callback reads this exact operation ID so it can defer its
@@ -10222,8 +10223,14 @@ class OfferManager:
                 # to submit a redundant wallet mutation for an elapsed offer.
                 continue
             if attempt >= self._max_cancel_retries:
-                continue
-            retry_after = self._cancel_retry_backoff_seconds * (2 ** (attempt - 1))
+                # Every retained attempt is a proven CANCEL_FAILED (Sage
+                # rejected it before any effect, e.g. while it had no peers).
+                # Giving up for good left a refresh lineage stuck for hours
+                # after the network came back (live 2026-11-21 06:22-08:15),
+                # so keep retrying, slowly.
+                retry_after = float(self._cancel_exhausted_retry_seconds)
+            else:
+                retry_after = self._cancel_retry_backoff_seconds * (2 ** (attempt - 1))
             if now < failed_timestamp + retry_after:
                 continue
             if not self._begin_cancel_settlement(intent.operation_id):

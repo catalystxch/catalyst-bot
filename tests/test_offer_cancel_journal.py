@@ -6049,3 +6049,42 @@ def test_reader_accepts_the_unsent_cancel_proof_record_shape():
     writer = inspect.getsource(offer_manager.recover_unsent_claimed_cancels_at_startup)
     assert '"proof": "offer_active_no_pending_transactions"' in writer
     assert 'prepared_evidence.get("cohort_id")' in writer
+
+
+def test_exhausted_failed_cancel_is_retried_again_after_the_slow_interval(
+    isolated_database,
+    monkeypatch,
+):
+    """Live 2026-11-21: all five attempts were rejected while Sage had no
+    peers; giving up for good left a refresh lineage stuck for hours."""
+    _seed_locked_offer()
+    effects = []
+
+    def effect(trade_id, *_args, _identity_recheck=None, **_kwargs):
+        _identity_recheck("cancel_offer")
+        effects.append(trade_id)
+        return cancellation_result(
+            CANCEL_FAILED,
+            method="single_rpc",
+            raw_response={"success": False},
+        )
+
+    _stub_cancel_continuation_authority(
+        monkeypatch,
+        effect=effect,
+        identity_count=20,
+    )
+    manager = OfferManager()
+    manager._cancel_retry_backoff_seconds = 0
+    manager.cancel_offers([TRADE_ID], force_storm=True)
+    for _attempt in range(1, manager._max_cancel_retries):
+        assert manager.retry_failed_cancels() == 0
+    assert len(effects) == manager._max_cancel_retries
+
+    # Before the slow interval elapses nothing more is sent.
+    assert manager.retry_failed_cancels() == 0
+    assert len(effects) == manager._max_cancel_retries
+
+    manager._cancel_exhausted_retry_seconds = 0
+    assert manager.retry_failed_cancels() == 0
+    assert len(effects) == manager._max_cancel_retries + 1
