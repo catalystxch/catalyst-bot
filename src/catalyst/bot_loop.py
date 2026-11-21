@@ -11473,6 +11473,7 @@ class BotLoop:
                     "deferring refresh lineage recovery to the next cycle and "
                     "keeping the bot active",
                 )
+                self._post_queued_offers_while_cancel_pending()
                 return
             lineage_state = self.offer_manager.resume_pending_refresh_lineages(
                 _db_buy_all, _db_sell_all
@@ -11788,6 +11789,7 @@ class BotLoop:
         # ---- Step 7c: Retry failed cancels (V1 parity) ----
         self._set_cycle_step("step7c_cancel_recovery")
         if not self._run_cancel_retry_pass():
+            self._post_queued_offers_while_cancel_pending()
             return False
 
         # Retain exhausted failures as evidence, but never describe them as
@@ -15462,6 +15464,46 @@ class BotLoop:
                 log_event("debug", "splash_error", f"Splash flush failed: {e}")
         else:
             print("   [11b] Splash OFF", flush=True)
+
+    def _post_queued_offers_while_cancel_pending(self) -> None:
+        """Publish already-created offers while a cancel awaits confirmation.
+
+        Cycles that pause for cancel proof return before step 11, so offers the
+        previous publication pass left queued (per-cycle time budget) stayed
+        off Dexie until every pending cancel settled -- about 25 minutes during
+        a Close the Gap step (live 2026-11-21 23:05). Posting is not a wallet
+        mutation. When an offer first needs an oversized-coin reclaim (a
+        cancel, which the pending proof blocks), leave the queue to the normal
+        path so nothing unsafe becomes public.
+        """
+        try:
+            dexie_pending = bool(cfg.DEXIE_AUTO_POST) and bool(
+                getattr(self.dexie_manager, "_queue", None)
+            )
+            splash_pending = bool(getattr(cfg, "SPLASH_ENABLED", False)) and bool(
+                getattr(self.splash_manager, "_queue", None)
+            )
+            if not (dexie_pending or splash_pending):
+                return
+            if getattr(cfg, "TIER_ENABLED", False):
+                from database import get_oversized_locked_offers
+
+                base_ratio = float(getattr(cfg, "COIN_MAX_SIZE_RATIO", 1.5) or 1.5)
+                fallback_ratio = float(
+                    getattr(cfg, "COIN_OVERSIZE_FALLBACK_RATIO", 2.0) or 2.0
+                )
+                if get_oversized_locked_offers(
+                    max_ratio=max(base_ratio, fallback_ratio),
+                    cat_decimals=int(getattr(cfg, "CAT_DECIMALS", 3) or 3),
+                ):
+                    return
+            self._flush_public_offer_queues()
+        except Exception as e:
+            log_event(
+                "debug",
+                "publication_during_cancel_wait_failed",
+                f"Posting queued offers during a cancel wait failed: {e}",
+            )
 
     def _reclaim_oversized_locked_offers(self) -> bool:
         """Cancel offers that are pinning reserve/oversized topup coins."""
