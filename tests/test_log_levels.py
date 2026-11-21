@@ -123,3 +123,25 @@ def test_gate_refused_offer_creation_is_not_an_error():
     block = source[start - 900 : start]
     assert 'if error_msg == "Offer creation authority denied"' in block
     assert '"info"' in block
+
+
+def _requote_warnings(requote, spread):
+    from decimal import Decimal
+
+    from config import cfg
+
+    old = (cfg.REQUOTE_BPS, cfg.SPREAD_BPS)
+    try:
+        cfg.REQUOTE_BPS, cfg.SPREAD_BPS = Decimal(requote), Decimal(spread)
+        return [w for w in cfg.validate()["warnings"] if w.startswith("REQUOTE_BPS")]
+    finally:
+        cfg.REQUOTE_BPS, cfg.SPREAD_BPS = old
+
+
+def test_wide_requote_inside_a_wider_spread_does_not_warn():
+    # Smart Settings derives ~4920 from an ~8940 bps thin-market spread.
+    assert _requote_warnings("4920", "8940") == []
+
+
+def test_requote_wider_than_the_spread_still_warns():
+    assert _requote_warnings("4920", "800")

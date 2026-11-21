@@ -433,6 +433,17 @@ def trigger_start(fingerprint: str) -> Dict:
     }
 
 
+_SAGE_LOGIN_CONNECT_ATTEMPTS = 6
+_SAGE_LOGIN_CONNECT_RETRY_SECONDS = 5
+
+
+def _is_sage_connection_error(result) -> bool:
+    if not isinstance(result, dict):
+        return False
+    code = result.get("error_code") or result.get("error")
+    return code == "SAGE_CONNECTION_ERROR"
+
+
 def _log_in_fingerprint(fingerprint: str) -> bool:
     """Log in to a specific fingerprint via wallet RPC.
 
@@ -470,11 +481,17 @@ def _log_in_fingerprint(fingerprint: str) -> bool:
             try:
                 from wallet import sage_login
 
-                login_result = sage_login(int(fingerprint))
-                success = login_result is True or (
-                    isinstance(login_result, dict)
-                    and login_result.get("success") is True
-                )
+                # Sage's RPC can still be coming up right after it reports
+                # started; a connection error then is not a real failure.
+                for _attempt in range(_SAGE_LOGIN_CONNECT_ATTEMPTS):
+                    login_result = sage_login(int(fingerprint))
+                    success = login_result is True or (
+                        isinstance(login_result, dict)
+                        and login_result.get("success") is True
+                    )
+                    if success or not _is_sage_connection_error(login_result):
+                        break
+                    time.sleep(_SAGE_LOGIN_CONNECT_RETRY_SECONDS)
                 if success:
                     with _phase_lock:
                         _sage_startup_phase = (

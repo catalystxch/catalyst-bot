@@ -1745,7 +1745,10 @@ class Config:
                 f"REQUOTE_BPS={requote} is zero or negative — requoting is effectively "
                 f"disabled (offers will never refresh based on price drift)"
             )
-        elif requote > Decimal("2000"):
+        elif requote > Decimal("2000") and requote >= self.SPREAD_BPS:
+            # A wide requote threshold inside a wider spread is fine (Smart
+            # Settings derives it from the spread); it only risks stale fills
+            # when the price can move past our offers before we requote.
             warnings.append(
                 f"REQUOTE_BPS={requote} is very high (>2000 bps) — requotes will only "
                 f"fire after a 20%+ price move; stale offers may fill at bad prices"
