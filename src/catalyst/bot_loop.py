@@ -17629,8 +17629,12 @@ class BotLoop:
                     or splash_result.get("budget_exhausted") is True
                     or posted + skipped < splash_count
                 ):
+                    # Splash is a secondary broadcast. If the node accepted
+                    # posts it is working; leftovers (e.g. one held back after
+                    # a restart to avoid a double post) retry on their own.
+                    # Only a node that took nothing needs the user.
                     log_event(
-                        "warning",
+                        "warning" if posted == 0 else "info",
                         "splash_repost_failed",
                         "Splash local submission is incomplete; peer delivery is "
                         "unverified",

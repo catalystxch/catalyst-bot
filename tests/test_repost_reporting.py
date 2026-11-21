@@ -212,3 +212,56 @@ def test_dexie_mapped_open_offer_is_still_submitted_to_splash(
     assert not dexie_queued
     assert splash_queued == [True]
     assert splash_flushes == [True]
+
+
+@pytest.mark.parametrize(
+    ("splash_result", "expected_level"),
+    [
+        # Node took most posts; one held back after a restart -> not a user problem.
+        ({"posted": 9, "failed": 1, "skipped": 0, "requeued": 0}, "info"),
+        # Node took nothing -> user should check the Splash node.
+        ({"posted": 0, "failed": 1, "skipped": 0, "requeued": 1}, "warning"),
+    ],
+)
+def test_incomplete_splash_repost_warns_only_when_node_took_nothing(
+    monkeypatch, splash_result, expected_level
+):
+    events = []
+    loop = object.__new__(bot_loop.BotLoop)
+    loop._running = True
+    loop._enter_runtime_effect_phase = lambda _phase: True
+    offers = [{"trade_id": f"t{i}", "side": "buy"} for i in range(10)]
+    loop.offer_manager = SimpleNamespace(
+        sync_from_wallet_with_meta=lambda: (
+            (offers, [], []),
+            {"fresh": True, "using_cache": False},
+        )
+    )
+    loop.dexie_manager = SimpleNamespace(
+        queue_post=lambda *_a, **_k: None,
+        flush_queue=lambda **_k: {"posted": 10, "failed": 0, "skipped": 0, "requeued": 0},
+    )
+    loop.splash_manager = SimpleNamespace(
+        queue_post=lambda *_a, **_k: None,
+        flush_queue=lambda **_k: dict(splash_result),
+    )
+    monkeypatch.setattr(bot_loop.cfg, "DEXIE_AUTO_POST", True)
+    monkeypatch.setattr(bot_loop.cfg, "SPLASH_ENABLED", True)
+    monkeypatch.setattr(bot_loop.cfg, "CAT_ASSET_ID", "a" * 64)
+    monkeypatch.setattr(
+        database,
+        "get_offers_for_repost",
+        lambda **_k: [
+            {"trade_id": f"t{i}", "side": "buy", "offer_bech32": "offer1x", "dexie_id": None}
+            for i in range(10)
+        ],
+    )
+    monkeypatch.setattr(
+        bot_loop,
+        "log_event",
+        lambda level, event, message, data=None: events.append((level, event)),
+    )
+
+    loop._repost_active_offers_to_dexie(reason="startup_resume")
+
+    assert (expected_level, "splash_repost_failed") in events
