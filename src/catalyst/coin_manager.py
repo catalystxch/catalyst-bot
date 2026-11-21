@@ -393,6 +393,14 @@ def _run_claimed_wallet_effect(
                 dispatch_outcome=dispatch_outcome,
             )
         return result
+    if _wallet_mutations_waiting_on_unresolved_operation():
+        log_event(
+            "info",
+            f"{operation}_deferred_unresolved_operation",
+            "Wallet effect deferred until a pending offer operation confirms.",
+            data={"operation": operation, "input_count": len(exact_sources)},
+        )
+        return _WALLET_EFFECT_DENIED
     log_event(
         "warning",
         f"{operation}_coin_authority_denied",
@@ -401,6 +409,24 @@ def _run_claimed_wallet_effect(
         data={"operation": operation, "input_count": len(exact_sources)},
     )
     return _WALLET_EFFECT_DENIED
+
+
+def _wallet_mutations_waiting_on_unresolved_operation() -> bool:
+    """True only when the gate is closed because an operation awaits proof.
+
+    That block clears by itself once the operation confirms, so callers treat
+    it as "try again next cycle" rather than a coin problem. Any other gate
+    reason (including an uninitialized runtime) returns False and keeps the
+    existing handling.
+    """
+    try:
+        gate = mutation_gate.read_only_status()
+    except Exception:
+        return False
+    return (
+        not bool(getattr(gate, "allowed", True))
+        and getattr(gate, "reason_code", None) == "UNRESOLVED_OPERATIONS"
+    )
 
 
 def _topup_event_log_level(event_type: str) -> str:
@@ -6280,6 +6306,18 @@ class CoinManager:
         so a stale True from a previous drip cycle doesn't leak through and
         bypass the emergency cooldown semantics.
         """
+        if _wallet_mutations_waiting_on_unresolved_operation():
+            # Every spend the worker would try is refused until the pending
+            # operation (usually a requote's cancel) confirms. Starting now
+            # only produced a burst of authority-denied warnings
+            # (live 2026-11-21 20:29 and 21:05); wait for the next cycle.
+            log_event(
+                "debug",
+                "topup_deferred_unresolved_operation",
+                "Live coin top-up deferred until a pending offer operation "
+                "confirms.",
+            )
+            return False
         with self._lock:
             if self._topup_running or self._prep_running:
                 return False
