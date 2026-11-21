@@ -4109,7 +4109,33 @@ def _derive_sage_bulk_cancel_context(
         *([fee_coin_id] if shared_wallet_effect["fee_mojos"] > 0 else []),
     }
     contexts: list[dict[str, Any]] = []
-    representative = durable_members[0]["intent"]
+    # Authoritative evidence is loaded for one intent and scoped to its own
+    # selected coins, so the proof must be classified for that same intent.
+    # Once an earlier manifest member is reconciled it is no longer the one
+    # the caller loads evidence for; classifying it here returned
+    # EVIDENCE_SCOPE_MISMATCH and left the remaining member blocked forever
+    # (live 2026-11-21 16:48-19:00, 2-offer cohort, one member settled).
+    scope_coin_ids = (
+        evidence["transaction_history"].get("scope_selected_coin_ids")
+        if type(evidence.get("transaction_history")) is dict
+        else None
+    )
+    representative = None
+    if type(scope_coin_ids) is list:
+        scope_set = {_hex_id(value) for value in scope_coin_ids}
+        for durable in durable_members:
+            if {_hex_id(value) for value in durable["selected_coin_ids"]} == scope_set:
+                representative = durable["intent"]
+                break
+    if representative is None:
+        representative = next(
+            (
+                durable["intent"]
+                for durable in durable_members
+                if durable["manifest"]["operation_id"] in blocker_ids
+            ),
+            durable_members[0]["intent"],
+        )
     for row in transactions:
         transaction = _exact_confirmed_transaction(row)
         if transaction is None:

@@ -3,6 +3,7 @@ from __future__ import annotations
 import socket
 import threading
 import hashlib
+import copy
 import json
 import os
 import pickle
@@ -2887,6 +2888,215 @@ def test_retry_failed_cancels_recovers_after_partial_bulk_settlement_crash(
         "cancelled",
         "cancelled",
     ]
+
+
+def test_partial_bulk_settlement_finishes_with_intent_scoped_evidence(
+    isolated_database,
+    monkeypatch,
+):
+    """Live 2026-11-21: one member of a 2-offer Sage bulk cancel settled, the
+    other stayed blocked for hours because its proof was classified for the
+    already-reconciled first member using evidence scoped to its own coin."""
+
+    trade_ids = ["a" * 64, "b" * 64]
+    source_coin_ids = ["c" * 64, "d" * 64]
+    fee_coin_id = "e" * 64
+    transaction_id = "1" * 64
+    spend_identity = "sha256:" + "2" * 64
+    wallet_fingerprint_hash = mutation_gate.wallet_fingerprint_hash(
+        _binding().fingerprint
+    )
+    for index, (trade_id, coin_id) in enumerate(
+        zip(trade_ids, source_coin_ids), start=1
+    ):
+        _seed_task7_created_offer(
+            trade_id=trade_id,
+            coin_id=coin_id,
+            intent_seed=f"sage-bulk-scoped-recovery-{index}",
+            wallet_fingerprint_hash=wallet_fingerprint_hash,
+        )
+
+    def batch_effect(selected_trade_ids, *_args, _identity_recheck=None, **_kwargs):
+        _identity_recheck("cancel_offers")
+        shared = cancellation_result(
+            CANCEL_SUBMITTED_UNCONFIRMED,
+            method="sage_native_cancel_offers",
+            raw_response={"success": True, "transaction_id": transaction_id},
+            transaction_id=transaction_id,
+            spend_identity=spend_identity,
+        )
+        return {trade_id: dict(shared) for trade_id in selected_trade_ids}
+
+    _stub_cancel_continuation_authority(
+        monkeypatch,
+        effect=lambda *_args, **_kwargs: pytest.fail("serial cancel is forbidden"),
+        batch_effect=batch_effect,
+        identity_count=8,
+    )
+    monkeypatch.setattr(
+        offer_manager,
+        "get_effective_transaction_fee_mojos",
+        lambda: 13_079_100,
+    )
+    manager = OfferManager()
+    manager._fee_pool = SimpleNamespace(
+        reserve=lambda minimum_amount_mojos=0: fee_coin_id
+    )
+    manager.cancel_offers(trade_ids, force_storm=True)
+
+    evidence = _confirmed_sage_bulk_cancel_evidence(
+        trade_ids=trade_ids,
+        source_coin_ids=source_coin_ids,
+        fee_coin_id=fee_coin_id,
+        transaction_id=transaction_id,
+        spend_identity=spend_identity,
+    )
+    loaded_for = []
+
+    def scoped_evidence(intent):
+        # Sage evidence is bound to the requesting intent's selected coins.
+        loaded_for.append(intent["sage_trade_id"])
+        scoped = copy.deepcopy(evidence)
+        scoped["transaction_history"]["scope_selected_coin_ids"] = json.loads(
+            intent["selected_coin_ids_json"]
+        )
+        return scoped
+
+    monkeypatch.setattr(
+        offer_reconciliation, "load_authoritative_evidence", scoped_evidence
+    )
+    monkeypatch.setattr(
+        offer_reconciliation, "_clock_utc", lambda: evidence["observed_at"]
+    )
+    monkeypatch.setattr(offer_manager.cfg, "CANCEL_MAX_WAIT_SECS", 0)
+    monkeypatch.setattr(
+        mutation_gate,
+        "current_runtime",
+        lambda: SimpleNamespace(
+            release_resolved=lambda *_args, **_kwargs: {"released": True},
+            status=lambda: {"allowed": True},
+        ),
+    )
+
+    # Same-pass settlement: both members commit, each with its own evidence.
+    assert OfferManager().reconcile_submitted_cancels_only(wait=False) == 0
+    assert database.get_unresolved_offer_operation_blockers() == []
+    assert database.get_runtime_safety_latch()["state"] == "resolved"
+    assert [database.get_offer(t)["status"] for t in trade_ids] == [
+        "cancelled",
+        "cancelled",
+    ]
+    assert loaded_for == trade_ids
+
+
+def test_bulk_context_classifies_for_the_intent_the_evidence_covers(
+    isolated_database,
+    monkeypatch,
+):
+    """With the first member already reconciled, evidence loaded for the
+    remaining member must still yield the full-cohort cancel context."""
+
+    trade_ids = ["a" * 64, "b" * 64]
+    source_coin_ids = ["c" * 64, "d" * 64]
+    fee_coin_id = "e" * 64
+    transaction_id = "1" * 64
+    spend_identity = "sha256:" + "2" * 64
+    wallet_fingerprint_hash = mutation_gate.wallet_fingerprint_hash(
+        _binding().fingerprint
+    )
+    for index, (trade_id, coin_id) in enumerate(
+        zip(trade_ids, source_coin_ids), start=1
+    ):
+        _seed_task7_created_offer(
+            trade_id=trade_id,
+            coin_id=coin_id,
+            intent_seed=f"sage-bulk-scoped-context-{index}",
+            wallet_fingerprint_hash=wallet_fingerprint_hash,
+        )
+
+    def batch_effect(selected_trade_ids, *_args, _identity_recheck=None, **_kwargs):
+        _identity_recheck("cancel_offers")
+        shared = cancellation_result(
+            CANCEL_SUBMITTED_UNCONFIRMED,
+            method="sage_native_cancel_offers",
+            raw_response={"success": True, "transaction_id": transaction_id},
+            transaction_id=transaction_id,
+            spend_identity=spend_identity,
+        )
+        return {trade_id: dict(shared) for trade_id in selected_trade_ids}
+
+    _stub_cancel_continuation_authority(
+        monkeypatch,
+        effect=lambda *_args, **_kwargs: pytest.fail("serial cancel is forbidden"),
+        batch_effect=batch_effect,
+        identity_count=8,
+    )
+    monkeypatch.setattr(
+        offer_manager,
+        "get_effective_transaction_fee_mojos",
+        lambda: 13_079_100,
+    )
+    manager = OfferManager()
+    manager._fee_pool = SimpleNamespace(
+        reserve=lambda minimum_amount_mojos=0: fee_coin_id
+    )
+    manager.cancel_offers(trade_ids, force_storm=True)
+    evidence = _confirmed_sage_bulk_cancel_evidence(
+        trade_ids=trade_ids,
+        source_coin_ids=source_coin_ids,
+        fee_coin_id=fee_coin_id,
+        transaction_id=transaction_id,
+        spend_identity=spend_identity,
+    )
+
+    def scoped_for(trade_id):
+        intent = database.get_offer_intent_by_trade_id(trade_id)
+        scoped = copy.deepcopy(evidence)
+        scoped["transaction_history"]["scope_selected_coin_ids"] = json.loads(
+            intent["selected_coin_ids_json"]
+        )
+        return intent, scoped
+
+    blockers = database.get_unresolved_offer_operation_blockers()
+    manifest = OfferManager._sage_bulk_cancel_manifest_for_blockers(blockers)
+    first_intent, first_evidence = scoped_for(trade_ids[0])
+    first_context = offer_reconciliation._derive_sage_bulk_cancel_context(
+        manifest,
+        [row["operation_id"] for row in blockers],
+        first_evidence,
+        database_module=database,
+        observed_at=evidence["observed_at"],
+    )
+    assert first_context is not None
+    reconciled = offer_reconciliation.reconcile_offer(
+        first_intent["intent_id"],
+        evidence=first_evidence,
+        cancel_context=first_context,
+        now=evidence["observed_at"],
+    )
+    assert reconciled["applied"] is True
+
+    remaining = database.get_unresolved_offer_operation_blockers()
+    assert [row["operation_id"] for row in remaining] == [f"cancel:{trade_ids[1]}"]
+    second_intent, second_evidence = scoped_for(trade_ids[1])
+    second_context = offer_reconciliation._derive_sage_bulk_cancel_context(
+        manifest,
+        [row["operation_id"] for row in remaining],
+        second_evidence,
+        database_module=database,
+        observed_at=evidence["observed_at"],
+    )
+    assert second_context is not None
+    assert len(second_context["members"]) == 2
+    assert (
+        offer_reconciliation.classify_terminal_evidence(
+            second_intent,
+            second_evidence,
+            cancel_context=second_context,
+            now=evidence["observed_at"],
+        )["classification"]
+        == offer_reconciliation.CANCELLED_PROVEN
+    )
 
 
 def test_offer_manager_refreshes_each_prepared_continuation_before_dispatch(

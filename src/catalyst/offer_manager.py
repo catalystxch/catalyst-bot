@@ -9591,11 +9591,36 @@ class OfferManager:
                     representative_intent
                 )
                 observed_at = offer_reconciliation._clock_utc()
+                evidence_operation_id = current_ids[0]
                 while current_ids:
                     # Each commit advances one member's Task 8 journal from
                     # submitted to reconciled.  Re-derive the context from the
-                    # unchanged authoritative wallet evidence and the freshly
-                    # committed journal before settling the next member.
+                    # authoritative wallet evidence and the freshly committed
+                    # journal before settling the next member.  Evidence is
+                    # scoped to one intent's coins, so load it for the member
+                    # being settled; reusing the first member's evidence made
+                    # every later member's proof a scope mismatch.
+                    if current_ids[0] != evidence_operation_id:
+                        next_member = members_by_operation.get(current_ids[0])
+                        if next_member is None:
+                            raise ValueError(
+                                "native bulk cancellation blocker set changed"
+                            )
+                        next_intent = database.get_offer_intent(
+                            next_member["intent_id"]
+                        )
+                        if (
+                            type(next_intent) is not dict
+                            or next_intent.get("sage_trade_id")
+                            != next_member["trade_id"]
+                        ):
+                            raise ValueError(
+                                "native bulk cancellation intent binding changed"
+                            )
+                        evidence = offer_reconciliation.load_authoritative_evidence(
+                            next_intent
+                        )
+                        evidence_operation_id = current_ids[0]
                     cancel_context = (
                         offer_reconciliation._derive_sage_bulk_cancel_context(
                             exact_manifest,
