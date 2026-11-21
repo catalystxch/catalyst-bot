@@ -507,7 +507,7 @@ def begin_startup_settlement(authorization: Any) -> None:
         "SAFETY",
         "App opened while startup safety recovery settles in the background",
         {"reason_code": _settlement_reason(authorization)},
-        level="warning",
+        level="info",
     )
 
 
