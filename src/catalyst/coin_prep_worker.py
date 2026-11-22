@@ -9657,8 +9657,14 @@ class CoinPrepWorker:
                 next_progress_log_s += 30
         return None
 
-    def _recover_coin_prep_operations_read_only(self, observer) -> bool:
-        """Resolve PREPARED/effect-unknown rows by observation, never replay."""
+    def _recover_coin_prep_operations_read_only(
+        self, observer, *, only_operation_id: str | None = None
+    ) -> bool:
+        """Resolve PREPARED/effect-unknown rows by observation, never replay.
+
+        ``only_operation_id`` limits recovery to one operation the caller owns,
+        so a concurrent PREPARED row about to dispatch is never touched.
+        """
 
         if not callable(observer):
             raise TypeError("coin prep recovery observer must be callable")
@@ -9667,6 +9673,12 @@ class CoinPrepWorker:
         except Exception as exc:
             self.log(f"Coin prep recovery inventory unavailable: {exc}")
             return False
+        if only_operation_id is not None:
+            operations = [
+                op for op in operations if op.get("operation_id") == only_operation_id
+            ]
+            if not operations:
+                return False
         all_confirmed = True
         for operation in operations:
             try:
@@ -11652,9 +11664,7 @@ def _recover_legacy_sage_consolidation(worker: CoinPrepWorker) -> bool:
         return False
 
 
-def recover_coin_prep_operations_at_startup() -> bool:
-    """Resolve prior prep effects from exact wallet observations, never replay."""
-
+def _read_only_recovery_worker() -> "CoinPrepWorker":
     worker = CoinPrepWorker.__new__(CoinPrepWorker)
     worker.wallet_type = os.getenv("WALLET_TYPE", "sage").lower().strip()
     worker.is_sage = worker.wallet_type == "sage"
@@ -11675,6 +11685,37 @@ def recover_coin_prep_operations_at_startup() -> bool:
 
     worker.log = _recovery_log
     worker.update_status = lambda *_args, **_kwargs: None
+    return worker
+
+
+def recover_never_dispatched_coin_prep_operation(operation_id: str) -> bool:
+    """Prove one aborted, never-dispatched top-up had no wallet effect.
+
+    Called by the thread that prepared the operation after its authority
+    recheck failed before dispatch (live 2026-11-22 20:53: the retained claim
+    stopped the bot until a restart ran this same read-only proof).
+    """
+
+    try:
+        worker = _read_only_recovery_worker()
+        return worker._recover_coin_prep_operations_read_only(
+            worker._observe_recoverable_coin_prep_operation,
+            only_operation_id=str(operation_id),
+        )
+    except Exception as exc:
+        slog(
+            "COIN_PREP",
+            "Aborted top-up no-effect proof remained unresolved",
+            {"error_type": type(exc).__name__},
+            level="warning",
+        )
+        return False
+
+
+def recover_coin_prep_operations_at_startup() -> bool:
+    """Resolve prior prep effects from exact wallet observations, never replay."""
+
+    worker = _read_only_recovery_worker()
     legacy_recovered = _recover_legacy_sage_consolidation(worker)
     try:
         if not get_recoverable_coin_prep_operations():

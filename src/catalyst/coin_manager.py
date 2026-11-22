@@ -159,8 +159,44 @@ def _current_coin_prep_wallet_identity() -> dict:
 
 
 _COIN_PREP_PROCESS_FENCE_REASONS = frozenset(
-    {"COIN_PREP_EFFECT_UNKNOWN", "WALLET_EFFECT_SUBMITTED_UNRECONCILED"}
+    {
+        "COIN_PREP_EFFECT_UNKNOWN",
+        "WALLET_EFFECT_SUBMITTED_UNRECONCILED",
+        "WALLET_EFFECT_UNKNOWN_UNRECONCILED",
+    }
 )
+
+
+def _prove_aborted_topup_no_effect(prepared_operation) -> bool:
+    """Settle a top-up whose authority recheck failed before dispatch.
+
+    Dispatch is recorded durably before the wallet adapter runs, so the
+    retained claim never reached the wallet. Prove it from the wallet view
+    now instead of leaving the claim to stop the bot until a restart (live
+    2026-11-22 20:53).
+    """
+
+    if type(prepared_operation) is not dict:
+        return False
+    operation_id = prepared_operation.get("operation_id")
+    if not operation_id:
+        return False
+    try:
+        from coin_prep_worker import recover_never_dispatched_coin_prep_operation
+
+        proved = bool(recover_never_dispatched_coin_prep_operation(str(operation_id)))
+    except Exception:
+        proved = False
+    if proved:
+        log_event(
+            "info",
+            "aborted_topup_no_effect_proved",
+            "Top-up stopped before reaching the wallet; its coins were proven "
+            "unspent and released",
+            data={"operation_id": str(operation_id)},
+        )
+        _release_process_fence_after_coin_prep(str(operation_id))
+    return proved
 
 
 def _release_process_fence_after_coin_prep(operation_id: str) -> bool:
@@ -393,6 +429,7 @@ def _run_claimed_wallet_effect(
             reason_code="AUTHORITY_RECHECK_FAILED_BEFORE_EFFECT",
         )
         claim = None
+        _prove_aborted_topup_no_effect(prepared_operation)
     if claim is not None:
         dispatch = begin_wallet_effect_dispatch(
             claim["claim_token"],
@@ -408,6 +445,7 @@ def _run_claimed_wallet_effect(
                 reason_code="DISPATCH_AUTHORITY_RECHECK_FAILED",
             )
             claim = None
+            _prove_aborted_topup_no_effect(prepared_operation)
     if claim is not None:
         try:
             with wallet_effect_adapter_dispatch_authority(dispatch):
