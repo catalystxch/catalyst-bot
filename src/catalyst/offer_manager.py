@@ -1471,6 +1471,57 @@ class OfferManager:
             return 2
         return 3
 
+    # A sell may shrink to a tier coin holding at least this share of it.
+    _SELL_SHRINK_MIN_FRACTION = Decimal("0.80")
+
+    def _shrunk_sell_coin(
+        self,
+        *,
+        coin_size_tier: str,
+        spend_amount: int,
+        spendable_amounts: Dict[str, int],
+        used_coin_ids: set,
+    ) -> Optional[tuple]:
+        """Largest free tier coin that covers most of a sell that outgrew it.
+
+        Close the Gap lowers the sell price, so the same XCH size needs more
+        CAT than the tier coins were split for (live 2026-11-22: inner sells
+        needed ~25.4k MZ, the inner coins held 21.6k-22.6k, and every sell was
+        skipped). The caller sells the whole coin at the target price instead.
+        Returns ``(wallet_coin_id, amount_mojos)`` or None.
+        """
+
+        if spend_amount <= 0:
+            return None
+        floor = int(Decimal(spend_amount) * self._SELL_SHRINK_MIN_FRACTION)
+
+        def _norm(value) -> str:
+            return str(value or "").strip().lower().removeprefix("0x")
+
+        spendable = {_norm(k): (k, int(v)) for k, v in spendable_amounts.items()}
+        used = {_norm(c) for c in used_coin_ids} | {
+            _norm(c) for c in (getattr(self, "_cycle_used_coin_ids", None) or set())
+        }
+        try:
+            rows = database.get_free_coins("cat")
+        except Exception:
+            return None
+        best = None
+        for row in rows:
+            if row.get("designation") != "tier_spare":
+                continue
+            if str(row.get("assigned_tier") or "").lower() != coin_size_tier:
+                continue
+            key = _norm(row.get("coin_id"))
+            if key in used or key not in spendable:
+                continue
+            wallet_coin_id, amount = spendable[key]
+            if not floor <= amount < spend_amount:
+                continue
+            if best is None or amount > best[1]:
+                best = (wallet_coin_id, amount)
+        return best
+
     def _select_coin_for_offer(
         self,
         wallet_id: int,
@@ -4967,7 +5018,36 @@ class OfferManager:
                     max_amount_mojos=_max_coin,
                     tier_sizes_mojos=_tier_sizes_mojos_for_select,
                 )
+                shrunk_to_coin = None
+                if not coin_id and side == "sell" and exact_tier_spend_mode:
+                    shrunk_to_coin = self._shrunk_sell_coin(
+                        coin_size_tier=coin_size_pref,
+                        spend_amount=spend_amount,
+                        spendable_amounts=spendable_amounts,
+                        used_coin_ids=used_coin_ids,
+                    )
+                    if shrunk_to_coin is not None:
+                        coin_id = shrunk_to_coin[0]
                 spec["coin_id"] = coin_id
+                if shrunk_to_coin is not None:
+                    coin_amount = int(shrunk_to_coin[1])
+                    shrunk_cat = mojos_to_cat(coin_amount, decimals)
+                    shrunk_xch_mojos = xch_to_mojos(shrunk_cat * spec["price"])
+                    log_event(
+                        "info",
+                        "sell_offer_shrunk_to_coin",
+                        f"Sell slot {spec['slot']} ({spec['tier']}) outgrew its "
+                        f"coins at {spec['price']:.8f}; selling a whole "
+                        f"{shrunk_cat} CAT coin instead of "
+                        f"{mojos_to_cat(spend_amount, decimals)}",
+                        data={"slot": spec["slot"], "tier": spec["tier"]},
+                    )
+                    spec["size_xch"] = mojos_to_xch(shrunk_xch_mojos)
+                    spec["cat_amount"] = shrunk_cat
+                    spec["offer_dict"] = {
+                        str(wallet_cat): -coin_amount,
+                        str(cfg.WALLET_ID_XCH): int(shrunk_xch_mojos),
+                    }
                 if coin_id:
                     spec["selected_coin_amount"] = spendable_amounts.get(coin_id)
                     used_coin_ids.add(coin_id)
