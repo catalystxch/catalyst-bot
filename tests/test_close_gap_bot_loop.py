@@ -995,3 +995,69 @@ def test_overlapping_inner_is_zero_when_the_book_cannot_be_read(monkeypatch):
 
     monkeypatch.setattr(database, "get_open_offers", _boom)
     assert loop._close_gap_overlapping_inner("sell") == 0
+
+
+# ---- Refill vs. Close the Gap cancels on the mutation gate (live 2026-11-22) -
+
+
+def _both_sides_due(monkeypatch):
+    _store(monkeypatch)
+    _cfg(monkeypatch)
+    buy, sell = _targets("0.5")
+    _save(priced={"buy": str(buy * D("0.98")), "sell": str(sell * D("1.02"))})
+    loop = _loop(monkeypatch)
+    result = loop._close_gap_cycle(_confidence(), now=NOW)
+    assert sorted(result["requote_sides"]) == ["buy", "sell"]
+    return loop
+
+
+def test_close_gap_yields_one_cycle_when_refill_was_refused(monkeypatch):
+    loop = _both_sides_due(monkeypatch)
+    loop._wallet_mutations_wait_on_unresolved_operation = lambda: False
+    loop._close_gap_yield_to_refill = True
+
+    loop._handle_close_gap_requotes(D("0.0001"), {"b1"}, {"s1"})
+
+    assert loop.offer_manager.requotes == []
+    assert loop._close_gap_yield_to_refill is False
+    # The sides stay due: the next decision requotes them.
+    result = loop._close_gap_cycle(_confidence(), now=NOW + 1)
+    assert sorted(result["requote_sides"]) == ["buy", "sell"]
+    loop._handle_close_gap_requotes(D("0.0001"), {"b1"}, {"s1"})
+    assert len(loop.offer_manager.requotes) == 2
+
+
+def test_close_gap_stops_once_a_cancel_closes_the_gate(monkeypatch):
+    loop = _both_sides_due(monkeypatch)
+    loop._wallet_mutations_wait_on_unresolved_operation = lambda: bool(
+        loop.offer_manager.requotes
+    )
+
+    loop._handle_close_gap_requotes(D("0.0001"), {"b1"}, {"s1"})
+
+    assert len(loop.offer_manager.requotes) == 1
+
+
+def test_side_still_staging_new_inner_offers_goes_first(monkeypatch):
+    loop = _both_sides_due(monkeypatch)
+    loop._wallet_mutations_wait_on_unresolved_operation = lambda: False
+    loop._close_gap_overlapping_inner = lambda side: 3 if side == "buy" else 0
+
+    loop._handle_close_gap_requotes(D("0.0001"), {"b1"}, {"s1"})
+
+    assert [side for side, _p, _k in loop.offer_manager.requotes] == ["sell", "buy"]
+
+
+def test_ladder_short_for_refill_ignores_close_gap_overlap(monkeypatch):
+    _store(monkeypatch)
+    _cfg(monkeypatch)
+    monkeypatch.setattr(bot_loop.cfg, "MAX_ACTIVE_BUY_OFFERS", 4, raising=False)
+    monkeypatch.setattr(bot_loop.cfg, "MAX_ACTIVE_SELL_OFFERS", 4, raising=False)
+    loop = _loop(monkeypatch)
+    full = {"a", "b", "c", "d"}
+    loop._close_gap_engaged = lambda: False
+    loop._close_gap_overlapping_inner = lambda side: 1
+    assert loop._ladder_short_for_refill(full, full) is False
+    assert loop._ladder_short_for_refill({"a"}, full) is True
+    loop._close_gap_engaged = lambda: True
+    assert loop._ladder_short_for_refill(full, full) is True

@@ -3763,6 +3763,36 @@ class BotLoop:
             return 0
         return max(0, live_inner - self._close_gap_inner_count(side))
 
+    @staticmethod
+    def _wallet_mutations_wait_on_unresolved_operation() -> bool:
+        """Is the mutation gate closed only until a submitted cancel confirms?"""
+        try:
+            gate = mutation_gate.read_only_status()
+        except Exception:
+            return False
+        return (
+            not bool(getattr(gate, "allowed", True))
+            and getattr(gate, "reason_code", None) == "UNRESOLVED_OPERATIONS"
+        )
+
+    def _ladder_short_for_refill(self, current_buy_ids, current_sell_ids) -> bool:
+        """Is either side below its cap once Close the Gap overlap is ignored?"""
+        engaged = self._close_gap_engaged()
+        for side, ids in (("buy", current_buy_ids), ("sell", current_sell_ids)):
+            if not self._config_enables_side(side):
+                continue
+            prefix = "BUY" if side == "buy" else "SELL"
+            try:
+                cap = int(getattr(cfg, f"MAX_ACTIVE_{prefix}_OFFERS", 0) or 0)
+            except (TypeError, ValueError):
+                continue
+            live = len(ids or ())
+            if engaged:
+                live -= self._close_gap_overlapping_inner(side)
+            if cap > 0 and live < cap:
+                return True
+        return False
+
     def _close_gap_engaged(self) -> bool:
         """Close the Gap is running, or still owes the inner tier a return."""
         try:
@@ -4160,6 +4190,21 @@ class BotLoop:
         self._close_gap_decision = None
         if not sides or not bool(getattr(cfg, "THIN_MARKET_MODE", False)):
             return
+        if getattr(self, "_close_gap_yield_to_refill", False):
+            # Last cycle's refill was refused because a Close the Gap cancel
+            # held the gate. Submit no cancel this cycle so step 10 refills
+            # the missing slots first; the sides stay due for the next cycle.
+            self._close_gap_yield_to_refill = False
+            log_event(
+                "info",
+                "close_gap_yield_to_refill",
+                "Close the Gap waits one cycle so missing offers refill first",
+            )
+            return
+        # A side still to stage its new inner offers goes first: creates are
+        # refused once any cancel is submitted, so a cancel-only side first
+        # would starve the other side's new prices.
+        sides.sort(key=lambda s: self._close_gap_overlapping_inner(s) > 0)
         mode = (decision or {}).get("mode", "tighten")
         budget = float(getattr(cfg, "REQUOTE_TIME_BUDGET_SECS", 30) or 30)
         for side in sides:
@@ -4200,6 +4245,10 @@ class BotLoop:
                 continue
             if "inner" in (self._defensive_cancel_active_tiers(side=side) or set()):
                 continue
+            if self._wallet_mutations_wait_on_unresolved_operation():
+                # The previous side's cancel holds the gate; this side's
+                # creates and cancels would only be refused. Next cycle.
+                break
 
             requote_mid = self._get_probe_anchored_mid(side, mid_price)
             log_event(
@@ -13130,16 +13179,31 @@ class BotLoop:
                 data={"protected_sides": _skipped},
             )
 
-        created_offer_ids = self._create_offers_if_needed(
-            mid_price,
-            len(current_buy_ids),
-            len(current_sell_ids),
-            current_buy_ids=current_buy_ids,
-            current_sell_ids=current_sell_ids,
-            arb_gap=arb_gap,
-            skip_buy=_skip_buy,
-            skip_sell=_skip_sell,
-        )
+        created_offer_ids = None
+        if self._wallet_mutations_wait_on_unresolved_operation():
+            # A cancel submitted earlier in this cycle holds every wallet
+            # mutation until its proof lands, so each create would only be
+            # refused. Skip creation and, if the ladder is short while Close
+            # the Gap keeps submitting cancels, let the next clear cycle
+            # refill first (live 2026-11-22: outer buys stuck at 3/6).
+            if self._ladder_short_for_refill(current_buy_ids, current_sell_ids):
+                self._close_gap_yield_to_refill = self._close_gap_engaged()
+            log_event(
+                "info",
+                "step10_deferred_unresolved_operation",
+                "Offer creation waits for a submitted cancel to confirm",
+            )
+        else:
+            created_offer_ids = self._create_offers_if_needed(
+                mid_price,
+                len(current_buy_ids),
+                len(current_sell_ids),
+                current_buy_ids=current_buy_ids,
+                current_sell_ids=current_sell_ids,
+                arb_gap=arb_gap,
+                skip_buy=_skip_buy,
+                skip_sell=_skip_sell,
+            )
         if isinstance(created_offer_ids, dict):
             current_buy_ids.update(created_offer_ids.get("buy", set()) or set())
             current_sell_ids.update(created_offer_ids.get("sell", set()) or set())
