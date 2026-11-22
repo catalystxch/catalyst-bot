@@ -6113,6 +6113,22 @@ class BotLoop:
             # configured counts so the watchdog continues to fail visibly.
             pass
 
+        # Close the Gap stages new inner offers beside the old ones, which
+        # stay live until their cancel is proven. That overlap is allowed,
+        # so widen the inner tier by it rather than warn about the count.
+        try:
+            if self._close_gap_engaged():
+                buy_counts = dict(buy_counts)
+                sell_counts = dict(sell_counts)
+                buy_counts["inner"] = int(buy_counts.get("inner", 0) or 0) + max(
+                    0, int(self._close_gap_overlapping_inner("buy") or 0)
+                )
+                sell_counts["inner"] = int(sell_counts.get("inner", 0) or 0) + max(
+                    0, int(self._close_gap_overlapping_inner("sell") or 0)
+                )
+        except Exception:
+            pass
+
         # Wallet + inventory totals (for the invariant checks).
         # Snapshot under the coin_manager lock to avoid torn reads while
         # coin_manager is mid-update on another thread.

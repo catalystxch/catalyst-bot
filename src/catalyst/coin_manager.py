@@ -158,6 +158,49 @@ def _current_coin_prep_wallet_identity() -> dict:
     return mutation_gate.wallet_identity_binding_payload(binding)
 
 
+_COIN_PREP_PROCESS_FENCE_REASONS = frozenset(
+    {"COIN_PREP_EFFECT_UNKNOWN", "WALLET_EFFECT_SUBMITTED_UNRECONCILED"}
+)
+
+
+def _release_process_fence_after_coin_prep(operation_id: str) -> bool:
+    """Clear this process's copy of a coin-prep stop once it is durably resolved.
+
+    A mutation boundary that samples the latch while a top-up confirms copies
+    the stop into process memory. Recording the outcome resolves the durable
+    latch, but nothing released that copy, so cancels stayed refused for good
+    (live 2026-11-22 12:53, Close the Gap stalled). ``release_resolved`` only
+    clears it when the durable latch is resolved at the same generation.
+    """
+
+    try:
+        status = mutation_gate.read_only_status()
+    except Exception:
+        return False
+    if (
+        status.allowed
+        or status.source != "process"
+        or status.reason_code not in _COIN_PREP_PROCESS_FENCE_REASONS
+    ):
+        return False
+    try:
+        released = mutation_gate.release_resolved(
+            int(status.latch_generation), [str(operation_id)]
+        )
+    except Exception:
+        return False
+    ok = bool(released.get("released"))
+    log_event(
+        "info" if ok else "debug",
+        "coin_prep_process_fence_released" if ok else "coin_prep_process_fence_kept",
+        "Coin prep confirmed; wallet actions may resume"
+        if ok
+        else "Coin prep resolved but the process stop is still held",
+        data={"operation_id": str(operation_id)[:40], "reason": released.get("reason")},
+    )
+    return ok
+
+
 def _record_runtime_topup_dispatch_outcome(
     operation: dict,
     *,
@@ -192,6 +235,8 @@ def _record_runtime_topup_dispatch_outcome(
     record_coin_prep_operation_outcome(
         operation["operation_id"], outcome=outcome, evidence_json=evidence
     )
+    if outcome != "SUBMITTED_UNKNOWN":
+        _release_process_fence_after_coin_prep(operation["operation_id"])
 
 
 def _run_claimed_wallet_effect(
@@ -9656,6 +9701,7 @@ class CoinManager:
                     "expected_wallet_identity": expected_identity,
                 },
             )
+            _release_process_fence_after_coin_prep(operation["operation_id"])
             return True
         except Exception as exc:
             log_event(
