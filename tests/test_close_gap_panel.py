@@ -106,3 +106,11 @@ def test_start_enforces_the_server_duration_bounds():
     body = _function_body("cgStart")
     assert "CG_MIN_SECONDS" in body and "CG_MAX_SECONDS" in body
     assert 'max="720"' in _panel()
+
+
+def test_failed_action_keeps_its_error_after_the_refresh():
+    """Live 2026-11-22: Resume failed, then the refresh overwrote the error
+    with the paused note, so the click looked like it did nothing."""
+    body = _function_body("cgPost")
+    refresh = body.index("await cgRefresh()")
+    assert "cgSetNote(failure)" in body[refresh:]

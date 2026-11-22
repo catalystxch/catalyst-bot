@@ -33462,18 +33462,22 @@
                 options.headers = { 'Content-Type': 'application/json' };
                 options.body = JSON.stringify(body);
             }
+            let failure = '';
             try {
                 const resp = await apiFetch(path, options);
-                const result = await resp.json();
-                if (result && result.success) {
-                    cgSetNote('');
-                } else {
-                    cgSetNote(cgReasonText(result));
+                const result = await resp.json().catch(() => null);
+                if (resp.status === 401 || resp.status === 403) {
+                    failure = 'This window is not signed in to the bot. Use the CATalyst window opened at startup, or restart the app.';
+                } else if (!(result && result.success)) {
+                    failure = cgReasonText(result);
                 }
             } catch (e) {
-                cgSetNote('Close the Gap could not reach the bot. Try again.');
+                failure = 'Close the Gap could not reach the bot. Try again.';
             }
+            cgSetNote(failure);
             await cgRefresh();
+            // The refresh redraws the status note; keep the failure visible.
+            if (failure) cgSetNote(failure);
         }
 
         const CG_MIN_SECONDS = 900;
