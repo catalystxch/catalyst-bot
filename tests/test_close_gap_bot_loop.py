@@ -742,7 +742,8 @@ def test_inner_requote_covers_the_whole_inner_tier(monkeypatch):
     loop._close_gap_cycle(_confidence(), now=NOW)
     loop._handle_close_gap_requotes(D("0.0001"), {"b1"}, {"s1"})
 
-    assert loop.offer_manager.requotes[0][2]["max_offers"] >= 7
+    # 0 = uncapped: every inner offer, stragglers included (live 2026-11-22).
+    assert loop.offer_manager.requotes[0][2]["max_offers"] == 0
     saved = close_gap.load_state(ASSET)
     # Only 6 of 7 inner offers moved: still due once the cooldown passes.
     assert saved.last_priced["sell"] == str(sell * D("1.02"))
@@ -936,3 +937,36 @@ def test_start_and_resume_arm_the_campaign_and_it_survives_reload(monkeypatch):
     assert close_gap.fill_predates_campaign(resumed, "1970-01-01T00:03:19Z")
     assert not close_gap.fill_predates_campaign(resumed, "1970-01-01T00:03:21Z")
     assert not close_gap.fill_predates_campaign(resumed, None)
+
+
+# ---- Drift requotes while Close the Gap is engaged -------------------------
+
+
+def test_inner_only_requote_cap_is_lifted_while_engaged():
+    cap = bot_loop.BotLoop._close_gap_inner_requote_cap
+    assert cap(6, {"inner"}) == 0
+    assert cap(6, {"inner", "mid"}) == 6
+    assert cap(6, None) == 6
+    assert cap(0, {"inner", "mid"}) == 0
+
+
+def test_close_gap_engaged_follows_saved_state(monkeypatch):
+    _store(monkeypatch)
+    _cfg(monkeypatch)
+    loop = _loop(monkeypatch)
+    assert loop._close_gap_engaged() is False
+    buy, sell = _targets("0.5")
+    _save(priced={"buy": str(buy), "sell": str(sell)})
+    loop._close_gap_state = None
+    assert loop._close_gap_engaged() is True
+
+
+def test_capped_requote_does_not_count_as_fully_priced():
+    fully = bot_loop.BotLoop._close_gap_inner_fully_priced
+    capped = {
+        "offers": [{"trade_id": "t"}] * 6,
+        "target_count": 6,
+        "original_target_count": 7,
+    }
+    assert fully(capped) is False
+    assert fully(dict(capped, offers=[{"trade_id": "t"}] * 7)) is True

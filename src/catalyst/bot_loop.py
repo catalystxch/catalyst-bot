@@ -3730,6 +3730,34 @@ class BotLoop:
         return max(0, count)
 
     @staticmethod
+    def _close_gap_inner_requote_cap(base_cap: int, allowed_tiers) -> int:
+        """Per-pass cancel cap for a requote while Close the Gap is engaged.
+
+        An inner-only pass is uncapped (0) so it reprices every inner offer,
+        including stragglers a capped pass left at an old price. The per-cycle
+        cap sorts the furthest-from-mid offer last, so a capped pass skipped
+        the same straggler every time and they piled up (live 2026-11-22: 10
+        inner buys). Wider scopes keep their normal cap.
+        """
+        try:
+            cap = int(base_cap or 0)
+        except (TypeError, ValueError):
+            cap = 0
+        if cap <= 0:
+            return 0
+        if allowed_tiers is not None and set(allowed_tiers) == {"inner"}:
+            return 0
+        return cap
+
+    def _close_gap_engaged(self) -> bool:
+        """Close the Gap is running, or still owes the inner tier a return."""
+        try:
+            state = self._close_gap_load()
+        except Exception:
+            return False
+        return state.state != "off" or close_gap.return_pending(state)
+
+    @staticmethod
     def _close_gap_inner_fully_priced(requote_result) -> bool:
         """Did this inner-only requote cover the whole inner tier?
 
@@ -4180,11 +4208,10 @@ class BotLoop:
                     self._get_probe_price_boundary(side) if side == "sell" else None
                 ),
                 live_offer_ids=(current_buy_ids if side == "buy" else current_sell_ids),
-                # The whole inner tier in one pass, so no inner offer is
-                # left behind at the old price.
-                max_offers=max(
-                    int(getattr(cfg, "CYCLE_MAX_CANCELS", 6) or 0),
-                    self._close_gap_inner_count(side),
+                # The whole inner tier in one pass, stragglers included, so
+                # no inner offer is left behind at the old price.
+                max_offers=self._close_gap_inner_requote_cap(
+                    int(getattr(cfg, "CYCLE_MAX_CANCELS", 6) or 0), {"inner"}
                 ),
                 allowed_tiers={"inner"},
                 force_cancel_storm=False,
@@ -13836,6 +13863,13 @@ class BotLoop:
                         continue
 
                 _live_ids_req = current_buy_ids if side == "buy" else current_sell_ids
+                if (
+                    severity not in (RequoteSeverity.FULL, RequoteSeverity.EMERGENCY)
+                    and self._close_gap_engaged()
+                ):
+                    _max_offers = self._close_gap_inner_requote_cap(
+                        _max_offers, _allowed_tiers
+                    )
                 if not self._enter_runtime_effect_phase("requote"):
                     return
                 requote_result = self.offer_manager.requote_side(
@@ -14023,10 +14057,18 @@ class BotLoop:
                     self._requoted_this_cycle.add(side)
                 # A drift requote that covered the inner tier priced it at the
                 # Close the Gap target too; record that so it is not redone.
-                if made_progress and (
-                    severity in (RequoteSeverity.FULL, RequoteSeverity.EMERGENCY)
-                    or not _allowed_tiers
-                    or "inner" in _allowed_tiers
+                # Only a requote that replaced every offer in its scope counts:
+                # a capped pass (6 of 7, live 2026-11-22 00:03 and 00:28)
+                # leaves an inner offer at the old price, so Close the Gap must
+                # still finish the tier itself.
+                if (
+                    made_progress
+                    and (
+                        severity in (RequoteSeverity.FULL, RequoteSeverity.EMERGENCY)
+                        or not _allowed_tiers
+                        or "inner" in _allowed_tiers
+                    )
+                    and self._close_gap_inner_fully_priced(requote_result)
                 ):
                     self._close_gap_mark_requoted(side, priced=True)
                 # Splash broadcast — requote_side queues to Dexie internally,
