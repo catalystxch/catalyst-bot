@@ -3749,6 +3749,20 @@ class BotLoop:
             return 0
         return cap
 
+    def _close_gap_overlapping_inner(self, side: str) -> int:
+        """Live inner offers above the inner template (old ones awaiting cancel)."""
+        try:
+            from database import get_open_offers
+
+            live_inner = sum(
+                1
+                for offer in get_open_offers(side=side, cat_asset_id=cfg.CAT_ASSET_ID)
+                if str(offer.get("tier") or "").lower() == "inner"
+            )
+        except Exception:
+            return 0
+        return max(0, live_inner - self._close_gap_inner_count(side))
+
     def _close_gap_engaged(self) -> bool:
         """Close the Gap is running, or still owes the inner tier a return."""
         try:
@@ -14803,6 +14817,19 @@ class BotLoop:
         effective_buy_count += self.offer_manager.get_recently_created_count("buy")
         effective_sell_count = max(0, current_sell_count)
         effective_sell_count += self.offer_manager.get_recently_created_count("sell")
+        # During a Close the Gap swap the new inner offers sit next to the old
+        # ones until each cancel is proven. Those extra inner offers do not
+        # hold a ladder slot, so they must not stop expired outer/mid/extreme
+        # slots from being refilled (operator decision 2026-11-22: a side may
+        # run above its target while inner offers overlap).
+        _close_gap_engaged = self._close_gap_engaged()
+        if _close_gap_engaged:
+            effective_buy_count = max(
+                0, effective_buy_count - self._close_gap_overlapping_inner("buy")
+            )
+            effective_sell_count = max(
+                0, effective_sell_count - self._close_gap_overlapping_inner("sell")
+            )
         adaptive_targets = self._get_effective_offer_targets(
             mid_price,
             current_buy_count=current_buy_count,
@@ -14829,6 +14856,13 @@ class BotLoop:
         # coin selection fails 3 times per slot, and those slots get
         # suspended (ladder degradation that persists across cycles).
         _rq = getattr(self, "_requoted_this_cycle", set())
+        if _close_gap_engaged:
+            # Close the Gap requotes touch only inner slots and inner coins, and
+            # the gaps between its swaps are the only cycles in which creation
+            # is allowed at all. Refilling the other tiers here is what keeps
+            # expired outer/mid/extreme slots from staying empty for the whole
+            # campaign (live 2026-11-22: outer buys fell to 4 of 6).
+            _rq = set()
         if "buy" in _rq:
             skip_buy = True
             log_event(

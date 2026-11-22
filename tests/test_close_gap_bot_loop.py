@@ -970,3 +970,28 @@ def test_capped_requote_does_not_count_as_fully_priced():
     }
     assert fully(capped) is False
     assert fully(dict(capped, offers=[{"trade_id": "t"}] * 7)) is True
+
+
+# ---- Refill during overlapping inner swaps (operator decision 2026-11-22) ---
+
+
+def test_overlapping_inner_counts_only_offers_above_the_template(monkeypatch):
+    _cfg(monkeypatch)
+    loop = _loop(monkeypatch)
+    offers = [{"tier": "inner"}] * 11 + [{"tier": "outer"}] * 4
+    monkeypatch.setattr(database, "get_open_offers", lambda **_k: offers)
+    assert loop._close_gap_overlapping_inner("buy") == 11 - loop._close_gap_inner_count("buy")
+
+    monkeypatch.setattr(database, "get_open_offers", lambda **_k: [{"tier": "inner"}] * 3)
+    assert loop._close_gap_overlapping_inner("buy") == 0
+
+
+def test_overlapping_inner_is_zero_when_the_book_cannot_be_read(monkeypatch):
+    _cfg(monkeypatch)
+    loop = _loop(monkeypatch)
+
+    def _boom(**_k):
+        raise RuntimeError("db")
+
+    monkeypatch.setattr(database, "get_open_offers", _boom)
+    assert loop._close_gap_overlapping_inner("sell") == 0
