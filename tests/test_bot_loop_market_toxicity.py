@@ -270,3 +270,30 @@ def test_reset_runtime_state_clears_toxicity_sweep_memory(monkeypatch):
     assert get_state()["sweep_count_in_window"] == 0
     assert get_coordinator() is not old_coordinator
     assert get_coordinator().get_pending_summary()["pending_fill_count"] == 0
+
+
+def test_toxicity_warning_fires_on_change_not_every_cycle(monkeypatch):
+    loop = _loop()
+    events = []
+    monkeypatch.setattr(
+        bot_loop, "log_event", lambda level, event, *a, **k: events.append((level, event))
+    )
+    monkeypatch.setattr(bot_loop.time, "time", lambda: 1000.0)
+
+    def run(level, throttled):
+        loop.market_toxicity_guard.snapshot = ToxicitySnapshot(
+            score=66, buy_score=66, level=level, throttled_sides=throttled
+        )
+        events.clear()
+        loop._update_market_toxicity(
+            price_data={}, mid_price=Decimal("0.01"), arb_gap=Decimal("0"),
+            open_buys=[], open_sells=[], buy_fills=[], sell_fills=[],
+        )
+        return [lvl for lvl, ev in events if ev == "market_toxicity_guard"]
+
+    assert run("extreme", ["buy"]) == ["warning"]
+    assert run("extreme", ["buy"]) == ["debug"]
+    assert run("high", ["buy"]) == ["warning"]
+    assert run("high", ["buy"]) == ["debug"]
+    assert run("mild", []) == []
+    assert run("high", ["buy"]) == ["warning"]

@@ -5052,13 +5052,24 @@ class BotLoop:
             self.risk_manager.set_market_toxicity(snapshot)
             self._set_state(market_toxicity=snapshot.to_dict())
             if snapshot.level in ("high", "extreme") or snapshot.throttled_sides:
+                # Warn when the guard engages or its level/throttled sides
+                # change; the same state re-logged every cycle is noise (live
+                # 2026-11-22: a WARNING each 30s for the whole cool-down).
+                signature = (
+                    str(snapshot.level),
+                    tuple(sorted(snapshot.throttled_sides or ())),
+                )
+                changed = signature != getattr(self, "_toxicity_warned_signature", None)
+                self._toxicity_warned_signature = signature
                 log_event(
-                    "warning",
+                    "warning" if changed else "debug",
                     "market_toxicity_guard",
                     f"Market toxicity {snapshot.level} ({snapshot.score}/100): "
                     f"{snapshot.suggested_action}",
                     data=snapshot.to_dict(),
                 )
+            else:
+                self._toxicity_warned_signature = None
             return snapshot
         except Exception as e:
             log_event(
