@@ -677,6 +677,23 @@ class OfferManager:
                 issues.append(("registry_parent_conflict", intent))
                 continue
             if intent.get("child_intent_id"):
+                released = database.release_terminal_refresh_child(
+                    intent["intent_id"]
+                )
+                if released.get("released"):
+                    log_event(
+                        "info",
+                        "refresh_lineage_dead_child_released",
+                        f"{side} replacement offer closed before its parent "
+                        "was retired; the parent stays live as an ordinary offer",
+                        data={
+                            "side": side,
+                            "parent_intent_id": intent["intent_id"],
+                            "child_intent_id": released.get("child_intent_id"),
+                        },
+                    )
+                    intent = released["parent"]
+            if intent.get("child_intent_id"):
                 completion = database.refresh_lineage_completion(
                     intent["intent_id"], require_visible=True
                 )

@@ -29649,6 +29649,85 @@ def record_offer_intent_visibility(
         conn.close()
 
 
+def release_terminal_refresh_child(parent_intent_id: str) -> Dict[str, Any]:
+    """Unbind a replacement child that Task 9 proved closed from its live parent.
+
+    A child can fill or expire before its parent is retired.  It can then
+    never prove visibility, so the lineage would wait forever (live
+    2026-11-22: one dead buy child froze every buy requote for nine hours).
+    The parent is still the slot's live offer, so it simply becomes an
+    ordinary ladder offer again.  No wallet or network effect is performed or
+    inferred; only an already-durable terminal child is released.
+    """
+
+    parent_id = _required_stability_text(parent_intent_id, "parent_intent_id")
+    conn = _stability_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        parent_row = conn.execute(
+            "SELECT * FROM offer_intents WHERE intent_id=?", (parent_id,)
+        ).fetchone()
+        if parent_row is None:
+            conn.commit()
+            return {"released": False, "reason": "parent_missing"}
+        parent = dict(parent_row)
+        child_id = parent.get("child_intent_id")
+        if not child_id:
+            conn.commit()
+            return {"released": False, "reason": "child_not_bound"}
+        if parent["lifecycle_state"] == "terminal":
+            conn.commit()
+            return {"released": False, "reason": "parent_terminal"}
+        try:
+            _parent, child = _refresh_lineage_rows(conn, parent_id, str(child_id))
+        except ValueError:
+            conn.commit()
+            return {"released": False, "reason": "invalid_lineage"}
+        if child["lifecycle_state"] != "terminal" or not child.get("terminal_at"):
+            conn.commit()
+            return {"released": False, "reason": "child_not_terminal"}
+        if conn.execute(
+            "SELECT 1 FROM offer_refresh_lineage_commits WHERE parent_intent_id=?",
+            (parent_id,),
+        ).fetchone():
+            conn.commit()
+            return {"released": False, "reason": "lineage_committed"}
+        cursor = conn.execute(
+            """
+            UPDATE offer_intents
+            SET child_intent_id=NULL, row_version=row_version+1, updated_at=?
+            WHERE intent_id=? AND child_intent_id=? AND row_version=?
+              AND lifecycle_state!='terminal'
+            """,
+            (
+                _stability_wall_clock(),
+                parent_id,
+                str(child_id),
+                int(parent["row_version"]),
+            ),
+        )
+        if cursor.rowcount != 1:
+            conn.rollback()
+            return {"released": False, "reason": "compare_and_set_failed"}
+        updated = dict(
+            conn.execute(
+                "SELECT * FROM offer_intents WHERE intent_id=?", (parent_id,)
+            ).fetchone()
+        )
+        conn.commit()
+        return {
+            "released": True,
+            "reason": "released",
+            "parent": updated,
+            "child_intent_id": str(child_id),
+        }
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
 def refresh_parent_cancel_eligibility(
     parent_intent_id: str, *, require_visible: bool = True
 ) -> Dict[str, Any]:

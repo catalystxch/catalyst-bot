@@ -1693,3 +1693,91 @@ def test_completed_refresh_advances_the_requote_baseline_once():
     assert loop._ladder_grid_mid["buy"] == D("0.00007172")
     assert loop._last_quoted_plain_mid["buy"] == D("0.00012")
     assert loop._staged_requote_baseline == {}
+
+
+# ---- Dead replacement child (live 2026-11-22 09:07) ------------------------
+
+
+def _live_parent_with_terminal_child():
+    database.init_database()
+    slot = f"ladder:{_sha('asset-a')}:buy:5"
+    for name in ("dead-parent", "dead-child"):
+        _coin(name)
+    _prepare("dead-parent", reserve_selected_coins=True, slot_key=slot)
+    _confirm("dead-parent", finalize_selected_coin_reservations=True)
+    _prepare(
+        "dead-child",
+        parent_intent_id="dead-parent",
+        generation=1,
+        reserve_selected_coins=True,
+        slot_key=slot,
+    )
+    _confirm("dead-child", finalize_selected_coin_reservations=True)
+    database.bind_refresh_lineage("dead-parent", "dead-child")
+    database.record_offer_intent_visibility(
+        "dead-child", publication_identity="registry:dead-child"
+    )
+    _prove_terminal("dead-child")
+
+
+def test_terminal_child_is_released_from_its_live_parent(isolated_database):
+    """Live 2026-11-22: a replacement buy closed while its parent stayed open.
+    The parent waited forever for the dead child to prove visibility and froze
+    every buy requote for nine hours."""
+    _live_parent_with_terminal_child()
+
+    released = database.release_terminal_refresh_child("dead-parent")
+
+    assert released["released"] is True
+    assert database.get_offer_intent("dead-parent")["child_intent_id"] is None
+    assert database.get_pending_refresh_lineage_parent_ids(
+        asset_id=_sha("asset-a"), side="buy", limit=8
+    ) == []
+    again = database.release_terminal_refresh_child("dead-parent")
+    assert again["released"] is False
+    assert again["reason"] == "child_not_bound"
+
+
+def test_live_child_is_never_released(isolated_database):
+    _bound_lineage()
+
+    released = database.release_terminal_refresh_child("swept-parent")
+
+    assert released == {"released": False, "reason": "child_not_terminal"}
+    assert database.get_offer_intent("swept-parent")["child_intent_id"] == (
+        "swept-child"
+    )
+
+
+def test_terminal_parent_keeps_its_lineage(isolated_database):
+    _bound_lineage()
+    _prove_terminal("swept-parent")
+    _prove_terminal("swept-child")
+
+    released = database.release_terminal_refresh_child("swept-parent")
+
+    assert released == {"released": False, "reason": "parent_terminal"}
+
+
+def test_requote_reuses_a_live_parent_whose_child_died(
+    isolated_database, monkeypatch
+):
+    _live_parent_with_terminal_child()
+
+    from offer_manager import OfferManager
+
+    monkeypatch.setattr("offer_manager.cfg.CAT_ASSET_ID", _sha("asset-a"))
+    manager = OfferManager.__new__(OfferManager)
+    trips = []
+    manager._trip_refresh_lineage_latch = lambda **kw: trips.append(kw)
+    cancelled = []
+    manager.cancel_offers = lambda ids, **_kw: cancelled.extend(ids) or {}
+
+    parents, pause = manager._collect_staged_refresh_parents(
+        [{"trade_id": _sha("trade:dead-parent")}], "buy"
+    )
+
+    assert trips == []
+    assert cancelled == []
+    assert pause is None
+    assert list(parents) == ["dead-parent"]
