@@ -15632,6 +15632,23 @@ class BotLoop:
         else:
             print("   [11b] Splash OFF", flush=True)
 
+    @staticmethod
+    def _publication_pending(manager, publisher: str) -> bool:
+        """True when a publisher has offers waiting to be posted.
+
+        A durable-outbox publisher keeps its work in the database, not in
+        ``_queue`` (live 2026-11-23 08:16: two new buys waited two minutes
+        for a cancel to confirm because this check saw an empty list).
+        """
+
+        if getattr(manager, "_queue", None):
+            return True
+        if getattr(manager, "_durable_outbox_owner", None) is None:
+            return False
+        from database import count_ready_publication_outbox
+
+        return count_ready_publication_outbox(publisher) > 0
+
     def _post_queued_offers_while_cancel_pending(self) -> None:
         """Publish already-created offers while a cancel awaits confirmation.
 
@@ -15644,12 +15661,12 @@ class BotLoop:
         path so nothing unsafe becomes public.
         """
         try:
-            dexie_pending = bool(cfg.DEXIE_AUTO_POST) and bool(
-                getattr(self.dexie_manager, "_queue", None)
+            dexie_pending = bool(cfg.DEXIE_AUTO_POST) and self._publication_pending(
+                self.dexie_manager, "dexie"
             )
-            splash_pending = bool(getattr(cfg, "SPLASH_ENABLED", False)) and bool(
-                getattr(self.splash_manager, "_queue", None)
-            )
+            splash_pending = bool(
+                getattr(cfg, "SPLASH_ENABLED", False)
+            ) and self._publication_pending(self.splash_manager, "splash")
             if not (dexie_pending or splash_pending):
                 return
             if getattr(cfg, "TIER_ENABLED", False):

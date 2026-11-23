@@ -34048,6 +34048,28 @@ def get_publication_outbox(publication_id: str) -> Optional[Dict[str, Any]]:
     return dict(row) if row is not None else None
 
 
+def count_ready_publication_outbox(publisher: str) -> int:
+    """Count rows a publisher could claim now (queued or due for retry)."""
+
+    safe_publisher = _required_stability_text(publisher, "publisher")
+    if safe_publisher not in {"dexie", "splash"}:
+        raise ValueError("publisher is not canonical")
+    now = datetime.now(timezone.utc).isoformat(timespec="microseconds").replace(
+        "+00:00", "Z"
+    )
+    row = (
+        get_connection()
+        .execute(
+            "SELECT COUNT(*) FROM publication_outbox WHERE publisher=? AND ("
+            "state='queued' OR (state='retryable' AND "
+            "(next_attempt_at IS NULL OR next_attempt_at<=?)))",
+            (safe_publisher, now),
+        )
+        .fetchone()
+    )
+    return int(row[0])
+
+
 def list_publication_outbox(
     *, intent_id: Optional[str] = None, publisher: Optional[str] = None
 ) -> List[Dict[str, Any]]:
