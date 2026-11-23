@@ -98,3 +98,104 @@ def test_unproved_abort_keeps_the_fence(monkeypatch):
     assert not coin_manager._prove_aborted_topup_no_effect({"operation_id": "coin-prep:x"})
     assert not coin_manager._prove_aborted_topup_no_effect(None)
     assert released == []
+
+
+def _never_dispatched_case(monkeypatch, *, pending):
+    import hashlib
+    import json
+    from datetime import datetime, timedelta, timezone
+
+    source = hashlib.sha256(b"aborted-source").hexdigest()
+    now = datetime.now(timezone.utc)
+    identity = {
+        "backend": "sage",
+        "name": "Abort Wallet",
+        "fingerprint": 123,
+        "network_id": "mainnet",
+        "kind": "bls",
+        "has_secrets": True,
+        "bound_at_utc": (now - timedelta(seconds=1))
+        .isoformat(timespec="microseconds")
+        .replace("+00:00", "Z"),
+        "maximum_age_seconds": 300,
+    }
+    operation = {
+        "operation_id": "coin-prep:" + "d" * 64,
+        "outcome": "PREPARED",
+        "source_coin_ids_json": json.dumps([source]),
+        "target_contract_json": json.dumps(
+            {
+                "wallet_type": "xch",
+                "outputs": [
+                    {"output_index": 0, "amount_mojos": 50, "purpose": "top_up"}
+                ],
+            }
+        ),
+        "prepared_evidence_json": json.dumps({"pre_view_coin_ids": [source]}),
+        "wallet_identity_json": json.dumps(identity),
+    }
+    monkeypatch.setattr(
+        coin_prep_worker,
+        "get_wallet_identity",
+        lambda: {
+            "success": True,
+            "backend": "sage",
+            "name": "Abort Wallet",
+            "fingerprint": 123,
+            "network_id": "mainnet",
+            "kind": "bls",
+            "has_secrets": True,
+            "observed_at_utc": now.isoformat(timespec="microseconds").replace(
+                "+00:00", "Z"
+            ),
+        },
+    )
+    monkeypatch.setattr(coin_prep_worker, "get_pending_transactions", lambda: pending)
+    worker = coin_prep_worker.CoinPrepWorker.__new__(coin_prep_worker.CoinPrepWorker)
+    worker.log = lambda *_a, **_k: None
+    worker.xch_wallet_id = 1
+    worker.cat_wallet_id = 2
+    worker._get_confirmed_owned_coins_via_rpc = lambda *_a: [
+        {"coin_id": source, "amount_mojos": 50}
+    ]
+    worker._get_sage_selectable_coin_ids_for_recovery = lambda _wid: {source}
+    return worker, operation
+
+
+def test_never_dispatched_abort_proves_no_effect_despite_unrelated_pending(
+    monkeypatch,
+):
+    # Live 2026-11-23 07:15: a cancel was pending when the pool rebuild was
+    # refused, so the generic proof declined and the bot stopped.
+    worker, operation = _never_dispatched_case(
+        monkeypatch, pending=[{"transaction_id": "unrelated-cancel"}]
+    )
+
+    observation = worker._observe_recoverable_coin_prep_operation(
+        operation, never_dispatched=True
+    )
+
+    assert type(observation) is dict
+    assert observation["no_effect_view"]["never_dispatched"] is True
+
+
+def test_generic_recovery_still_needs_an_empty_pending_set(monkeypatch):
+    worker, operation = _never_dispatched_case(
+        monkeypatch, pending=[{"transaction_id": "unrelated-cancel"}]
+    )
+    operation["outcome"] = "SUBMITTED_UNKNOWN"
+
+    observation = worker._observe_recoverable_coin_prep_operation(operation)
+
+    assert observation is None or "no_effect_view" not in observation
+
+
+def test_never_dispatched_abort_needs_its_inputs_selectable(monkeypatch):
+    worker, operation = _never_dispatched_case(monkeypatch, pending=[])
+    worker._get_sage_selectable_coin_ids_for_recovery = lambda _wid: set()
+
+    observation = worker._observe_recoverable_coin_prep_operation(
+        operation, never_dispatched=True
+    )
+
+    assert observation is None or "no_effect_view" not in observation

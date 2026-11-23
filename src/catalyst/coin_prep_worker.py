@@ -9782,8 +9782,17 @@ class CoinPrepWorker:
         except Exception:
             return None
 
-    def _observe_recoverable_coin_prep_operation(self, operation: dict):
-        """Build exact outputs from a complete pre/post owned-coin difference."""
+    def _observe_recoverable_coin_prep_operation(
+        self, operation: dict, *, never_dispatched: bool = False
+    ):
+        """Build exact outputs from a complete pre/post owned-coin difference.
+
+        ``never_dispatched`` is set only by the caller that prepared the
+        operation and saw its authority recheck fail before dispatch. Its
+        exact inputs being selectable then proves no effect, whatever other
+        transactions are pending; the database still requires the claim to
+        have no dispatch row before it accepts the proof.
+        """
 
         try:
             target = json.loads(operation["target_contract_json"])
@@ -9846,10 +9855,16 @@ class CoinPrepWorker:
                 if target["wallet_type"] == "xch"
                 else self._get_sage_selectable_coin_ids_for_recovery(self.xch_wallet_id)
             )
-            if (
+            no_effect_eligible = (
+                never_dispatched
+                and operation.get("outcome") in {"PREPARED", "SUBMITTED_UNKNOWN"}
+            ) or (
                 operation.get("outcome") == "SUBMITTED_UNKNOWN"
                 and type(pending) is list
                 and not pending
+            )
+            if (
+                no_effect_eligible
                 and target_selectable is not None
                 and fee_selectable is not None
                 and source_ids.issubset(target_selectable)
@@ -9871,6 +9886,7 @@ class CoinPrepWorker:
                         ).replace("+00:00", "Z"),
                         "selectable_coin_ids": sorted(source_ids | fee_ids),
                         "pending_transaction_ids": [],
+                        "never_dispatched": bool(never_dispatched),
                     }
                 }
             if target.get("contract_version") == 2:
@@ -11699,7 +11715,9 @@ def recover_never_dispatched_coin_prep_operation(operation_id: str) -> bool:
     try:
         worker = _read_only_recovery_worker()
         return worker._recover_coin_prep_operations_read_only(
-            worker._observe_recoverable_coin_prep_operation,
+            lambda operation: worker._observe_recoverable_coin_prep_operation(
+                operation, never_dispatched=True
+            ),
             only_operation_id=str(operation_id),
         )
     except Exception as exc:
