@@ -1523,6 +1523,33 @@ class BotLoop:
             )
         return accepted
 
+    @staticmethod
+    def _publication_not_yet_due(trade_ids: list[str], now: datetime) -> set[str]:
+        """Trade ids Dexie has not had 90 seconds to list since they were sent."""
+
+        if not trade_ids:
+            return set()
+        try:
+            from database import get_publication_dispatch_started
+
+            started = get_publication_dispatch_started("dexie", list(trade_ids))
+        except Exception:
+            return set()
+        held: set[str] = set()
+        for trade_id, dispatched_at in started.items():
+            if dispatched_at is None:
+                held.add(trade_id)
+                continue
+            try:
+                sent = datetime.fromisoformat(str(dispatched_at).replace("Z", "+00:00"))
+                if sent.tzinfo is None:
+                    sent = sent.replace(tzinfo=timezone.utc)
+                if (now - sent).total_seconds() < 90:
+                    held.add(trade_id)
+            except (TypeError, ValueError):
+                continue
+        return held
+
     def _reconcile_offer_publication_discovery(
         self,
         *,
@@ -1637,7 +1664,16 @@ class BotLoop:
             else:
                 result["pending"] += 1
 
-        if cancel_trade_ids and bool(getattr(cfg, "THIN_MARKET_MODE", False)):
+        thin_market = bool(getattr(cfg, "THIN_MARKET_MODE", False))
+        if thin_market:
+            held = self._publication_not_yet_due(cancel_trade_ids, now)
+            if held:
+                # Live 2026-11-23 11:14: offers held in the outbox while a
+                # cancel confirmed were reported unseen before they were sent.
+                result["pending"] += len(held)
+                cancel_trade_ids = [t for t in cancel_trade_ids if t not in held]
+
+        if cancel_trade_ids and thin_market:
             # Thin-market mode keeps an offer that Dexie has not listed yet:
             # slow indexing or an outage must not tear the ladder down. Warn
             # once per offer and leave it live for the repost path.

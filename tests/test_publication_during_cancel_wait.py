@@ -111,3 +111,79 @@ def test_ready_count_sees_queued_and_due_retry_rows(tmp_path, monkeypatch):
 
     assert database.count_ready_publication_outbox("dexie") == 2
     assert database.count_ready_publication_outbox("splash") == 1
+
+
+def _outbox(tmp_path, monkeypatch, rows):
+    import sqlite3
+
+    conn = sqlite3.connect(tmp_path / "held.db")
+    conn.execute(
+        "CREATE TABLE publication_outbox (publication_id TEXT, publisher TEXT, "
+        "payload_json TEXT, state TEXT, dispatch_started_at TEXT, queued_at TEXT)"
+    )
+    conn.executemany(
+        "INSERT INTO publication_outbox VALUES (?,?,?,?,?,?)",
+        [
+            (str(i), publisher, '{"offer_ref":"%s"}' % ref, state, sent, f"q{i}")
+            for i, (publisher, ref, state, sent) in enumerate(rows)
+        ],
+    )
+    conn.commit()
+    monkeypatch.setattr(database, "get_connection", lambda: conn)
+
+
+def test_dispatch_started_marks_held_sent_and_suppressed_offers(tmp_path, monkeypatch):
+    _outbox(
+        tmp_path,
+        monkeypatch,
+        [
+            ("dexie", "held", "queued", None),
+            ("dexie", "sent", "succeeded", "2026-11-23T11:15:17.880611Z"),
+            ("dexie", "suppressed", "suppressed", None),
+            ("splash", "held", "succeeded", "2026-11-23T11:00:00Z"),
+        ],
+    )
+
+    started = database.get_publication_dispatch_started(
+        "dexie", ["held", "sent", "suppressed", "absent"]
+    )
+
+    assert started == {"held": None, "sent": "2026-11-23T11:15:17.880611Z"}
+    assert database.count_undispatched_publication_outbox("dexie") == 1
+
+
+def test_offers_not_yet_sent_or_just_sent_are_not_due(monkeypatch):
+    from datetime import datetime, timezone
+
+    now = datetime(2026, 11, 23, 11, 16, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(
+        database,
+        "get_publication_dispatch_started",
+        lambda _publisher, _refs: {
+            "held": None,
+            "fresh": "2026-11-23T11:15:00Z",
+            "stale": "2026-11-23T11:10:00Z",
+        },
+    )
+
+    held = bot_loop.BotLoop._publication_not_yet_due(
+        ["held", "fresh", "stale", "legacy"], now
+    )
+
+    assert held == {"held", "fresh"}
+
+
+def test_health_monitor_counts_durable_outbox_as_unsent(monkeypatch):
+    import runtime_monitor
+
+    monitor = runtime_monitor.RuntimeMonitor.__new__(runtime_monitor.RuntimeMonitor)
+    manager = SimpleNamespace(
+        get_stats=lambda: {"queue_size": 1},
+        _durable_outbox_owner="publication-worker:test",
+    )
+    monitor._bot = SimpleNamespace(dexie_manager=manager)
+    monkeypatch.setattr(
+        database, "count_undispatched_publication_outbox", lambda _p: 2
+    )
+
+    assert monitor._dexie_unsent_count() == 3

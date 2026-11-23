@@ -34070,6 +34070,65 @@ def count_ready_publication_outbox(publisher: str) -> int:
     return int(row[0])
 
 
+def count_undispatched_publication_outbox(publisher: str) -> int:
+    """Count rows still waiting to be sent (not yet dispatched to the provider)."""
+
+    safe_publisher = _required_stability_text(publisher, "publisher")
+    if safe_publisher not in {"dexie", "splash"}:
+        raise ValueError("publisher is not canonical")
+    row = (
+        get_connection()
+        .execute(
+            "SELECT COUNT(*) FROM publication_outbox WHERE publisher=? AND "
+            "state IN ('queued','retryable','claimed') AND "
+            "dispatch_started_at IS NULL",
+            (safe_publisher,),
+        )
+        .fetchone()
+    )
+    return int(row[0])
+
+
+def get_publication_dispatch_started(
+    publisher: str, offer_refs: List[str]
+) -> Dict[str, Optional[str]]:
+    """Map each offer with an outbox row to when it was last sent (None = not yet).
+
+    Offers without any outbox row are absent from the result.
+    """
+
+    safe_publisher = _required_stability_text(publisher, "publisher")
+    if safe_publisher not in {"dexie", "splash"}:
+        raise ValueError("publisher is not canonical")
+    wanted = {str(ref) for ref in offer_refs or [] if ref}
+    if not wanted:
+        return {}
+    result: Dict[str, Optional[str]] = {}
+    rows = (
+        get_connection()
+        .execute(
+            "SELECT payload_json,state,dispatch_started_at FROM publication_outbox "
+            "WHERE publisher=? ORDER BY queued_at,publication_id",
+            (safe_publisher,),
+        )
+        .fetchall()
+    )
+    for payload_json, state, dispatch_started_at in rows:
+        try:
+            offer_ref = json.loads(payload_json or "{}").get("offer_ref")
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if offer_ref not in wanted:
+            continue
+        if state in {"queued", "retryable", "claimed"} and dispatch_started_at is None:
+            result[offer_ref] = None
+        elif dispatch_started_at is not None and (
+            offer_ref not in result or result[offer_ref] is not None
+        ):
+            result[offer_ref] = dispatch_started_at
+    return result
+
+
 def list_publication_outbox(
     *, intent_id: Optional[str] = None, publisher: Optional[str] = None
 ) -> List[Dict[str, Any]]:

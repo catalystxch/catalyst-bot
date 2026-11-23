@@ -661,9 +661,7 @@ class RuntimeMonitor:
                     wallet_meta.get("consecutive_failures", 0) or 0
                 ),
                 "wallet_sync_error": str(wallet_meta.get("last_error") or ""),
-                "dexie_queue_size": int(
-                    self._bot.dexie_manager.get_stats().get("queue_size", 0) or 0
-                ),
+                "dexie_queue_size": self._dexie_unsent_count(),
                 "db_buy_tiers": dict(db_tier_counts["buy"]),
                 "db_sell_tiers": dict(db_tier_counts["sell"]),
                 "offer_churn_active": offer_churn_active,
@@ -1233,6 +1231,22 @@ class RuntimeMonitor:
             )
 
         return active_conditions
+
+    def _dexie_unsent_count(self) -> int:
+        """Offers waiting to post: the in-memory queue plus the durable outbox."""
+
+        manager = self._bot.dexie_manager
+        unsent = int(manager.get_stats().get("queue_size", 0) or 0)
+        if getattr(manager, "_durable_outbox_owner", None):
+            # Live 2026-11-23 11:33: outbox rows held while a cancel confirmed
+            # were counted as missing from Dexie.
+            try:
+                from database import count_undispatched_publication_outbox
+
+                unsent += count_undispatched_publication_outbox("dexie")
+            except Exception:
+                pass
+        return unsent
 
     def _update_streak(self, key: str, active: bool):
         if key not in self._streaks:
