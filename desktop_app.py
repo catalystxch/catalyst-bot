@@ -2137,8 +2137,10 @@ def _initialize_startup_ownership(*, initialize_storage: bool = True) -> dict:
             latch_now = _startup_database.get_runtime_safety_latch() or {}
             import json as _json
 
+            latched_cancel = False
             for _op in _json.loads(latch_now.get("blocking_operation_ids_json") or "[]"):
                 if type(_op) is str and _op.startswith("cancel:"):
+                    latched_cancel = True
                     try:
                         if _startup_database.resolve_cancel_superseded_by_terminal(
                             _op
@@ -2146,9 +2148,18 @@ def _initialize_startup_ownership(*, initialize_storage: bool = True) -> dict:
                             recovered["recovered"] = recovered.get("recovered", 0) + 1
                     except Exception:
                         pass
-            if recovered.get("recovered", 0) > 0:
-                _resolve_cleared_startup_latch(_startup_database)
-                authorization = api_server.initialize_mutation_runtime()
+            # A cancel settled by an earlier start (live 2026-11-23 07:27,
+            # then a restart) is no longer recoverable here, yet the latch
+            # still names it. The database re-proves every named blocker
+            # from the journal, so try the release whenever one is a cancel.
+            if recovered.get("recovered", 0) > 0 or latched_cancel:
+                if _resolve_cleared_startup_latch(_startup_database):
+                    authorization = api_server.initialize_mutation_runtime()
+                    authorization = _recover_startup_publication_claims(
+                        api_server, authorization
+                    )
+                elif recovered.get("recovered", 0) > 0:
+                    authorization = api_server.initialize_mutation_runtime()
         except Exception:
             pass
     legacy_recovery_reasons = {

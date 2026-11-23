@@ -379,3 +379,19 @@ def test_startup_closes_cancels_overtaken_by_a_fill():
     )
     start = text.index("recover_unsent_claimed_cancels_at_startup()")
     assert "resolve_cancel_superseded_by_terminal(" in text[start : start + 1500]
+
+
+def test_startup_releases_a_latch_whose_cancel_an_earlier_start_settled():
+    """Live 2026-11-23: a start settled the cancel, was restarted, and the
+    next start found nothing new to settle, so it never released the latch
+    that still named that cancel."""
+    from pathlib import Path
+
+    text = (Path(__file__).resolve().parents[1] / "desktop_app.py").read_text(
+        encoding="utf-8"
+    )
+    start = text.index("recover_unsent_claimed_cancels_at_startup()")
+    body = text[start : start + 2500]
+    assert "latched_cancel = True" in body
+    assert 'if recovered.get("recovered", 0) > 0 or latched_cancel:' in body
+    assert "_recover_startup_publication_claims(" in body
