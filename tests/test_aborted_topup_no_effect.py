@@ -4,6 +4,8 @@ Live 2026-11-22 20:53: the retained claim tripped the latch and the bot
 stopped until a restart proved, read-only, that the coins were never spent.
 """
 
+import json
+
 import coin_manager
 import coin_prep_worker
 
@@ -176,7 +178,16 @@ def test_never_dispatched_abort_proves_no_effect_despite_unrelated_pending(
     )
 
     assert type(observation) is dict
-    assert observation["no_effect_view"]["never_dispatched"] is True
+    from replacement_capacity import verify_coin_prep_no_effect_view
+
+    view = observation["no_effect_view"]
+    decision = verify_coin_prep_no_effect_view(
+        source_coin_ids=json.loads(operation["source_coin_ids_json"]),
+        fee_coin_ids=[],
+        authoritative_view=view,
+        expected_wallet_identity=json.loads(operation["wallet_identity_json"]),
+    )
+    assert decision.confirmed is True, decision.reason
 
 
 def test_generic_recovery_still_needs_an_empty_pending_set(monkeypatch):

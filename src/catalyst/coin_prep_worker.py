@@ -9886,7 +9886,6 @@ class CoinPrepWorker:
                         ).replace("+00:00", "Z"),
                         "selectable_coin_ids": sorted(source_ids | fee_ids),
                         "pending_transaction_ids": [],
-                        "never_dispatched": bool(never_dispatched),
                     }
                 }
             if target.get("contract_version") == 2:
