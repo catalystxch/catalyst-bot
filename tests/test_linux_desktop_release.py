@@ -6,6 +6,24 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def _desktop_app(monkeypatch):
+    """Return desktop_app without letting its Windows import detach capture.
+
+    On win32, importing desktop_app rewraps sys.stdout/sys.stderr, which
+    detaches pytest's capture streams and breaks every later test on the
+    worker. Reuse an already-imported module; otherwise import it as Linux.
+    """
+
+    module = sys.modules.get("desktop_app")
+    if module is not None:
+        return module
+    original_platform = sys.platform
+    monkeypatch.setattr(sys, "platform", "linux")
+    module = importlib.import_module("desktop_app")
+    monkeypatch.setattr(sys, "platform", original_platform)
+    return module
+
+
 def test_linux_release_build_installs_qt_webview_backend():
     workflow = (ROOT / ".github" / "workflows" / "build-release.yml").read_text(
         encoding="utf-8"
@@ -175,7 +193,8 @@ def test_linux_initial_desktop_url_uses_loopback(monkeypatch):
 
 def test_windows_splash_url_carries_local_bootstrap(monkeypatch):
     import api_server
-    import desktop_app
+
+    desktop_app = _desktop_app(monkeypatch)
 
     monkeypatch.setattr(desktop_app.sys, "platform", "win32")
     monkeypatch.setattr(desktop_app, "FLASK_PORT", 5000)
@@ -188,8 +207,8 @@ def test_windows_splash_url_carries_local_bootstrap(monkeypatch):
     )
 
 
-def test_desktop_startup_log_omits_private_bootstrap_credential():
-    import desktop_app
+def test_desktop_startup_log_omits_private_bootstrap_credential(monkeypatch):
+    desktop_app = _desktop_app(monkeypatch)
 
     assert (
         desktop_app._redacted_desktop_url(
