@@ -2213,6 +2213,31 @@ def _normalized_transaction_flow(entry: Any) -> dict[str, Any] | None:
     return normalized
 
 
+def _ephemeral_flow_key(entry: Any) -> tuple[str, str] | None:
+    if type(entry) is not dict:
+        return None
+    coin_id = _hex_id(_first_present(entry, "coin_id", "name", "id"))
+    if not coin_id:
+        return None
+    return coin_id, str(entry.get("amount"))
+
+
+def _drop_ephemeral_flows(
+    raw_spent: list[Any], raw_created: list[Any]
+) -> tuple[list[Any], list[Any]]:
+    """Remove coins listed identically as both spent and created in one row."""
+
+    spent_keys = {_ephemeral_flow_key(entry) for entry in raw_spent}
+    created_keys = {_ephemeral_flow_key(entry) for entry in raw_created}
+    ephemeral = (spent_keys & created_keys) - {None}
+    if not ephemeral:
+        return raw_spent, raw_created
+    return (
+        [e for e in raw_spent if _ephemeral_flow_key(e) not in ephemeral],
+        [e for e in raw_created if _ephemeral_flow_key(e) not in ephemeral],
+    )
+
+
 def _normalized_transaction_row(row: dict[str, Any]) -> dict[str, Any]:
     if type(row) is not dict:
         raise ValueError("transaction row must be an exact object")
@@ -2260,6 +2285,12 @@ def _normalized_transaction_row(row: dict[str, Any]) -> dict[str, Any]:
             timestamp = None
     else:
         timestamp = None
+    if type(raw_spent) is list and type(raw_created) is list:
+        # Live 2026-11-23 23:33 (block 9616719): Sage listed coins created
+        # and spent inside the same block (0-3 mojo) in both flows. They
+        # change nothing, but a 0-mojo entry broke the flow parse and every
+        # cancel proof for that block stayed UNKNOWN.
+        raw_spent, raw_created = _drop_ephemeral_flows(raw_spent, raw_created)
     spent = (
         [_normalized_transaction_flow(entry) for entry in raw_spent]
         if type(raw_spent) is list

@@ -334,7 +334,7 @@ def test_unsent_cancel_recovery_runs_whatever_the_latch_label_says():
     start = text.index("recover_unsent_claimed_cancels_at_startup()")
     guard = text.rindex("if authorization.get(", 0, start)
     assert 'reason_code") == "UNRESOLVED_OPERATIONS"' not in text[guard:start]
-    assert "_resolve_cleared_startup_latch(_startup_database)" in text[start : start + 1500]
+    assert "_resolve_cleared_startup_latch(_startup_database)" in text[start : start + 3000]
 
 
 def test_wallet_selection_while_settling_reports_startup_confirming(monkeypatch):
@@ -395,3 +395,19 @@ def test_startup_releases_a_latch_whose_cancel_an_earlier_start_settled():
     assert "latched_cancel = True" in body
     assert 'if recovered.get("recovered", 0) > 0 or latched_cancel:' in body
     assert "_recover_startup_publication_claims(" in body
+
+
+def test_startup_settles_a_cancel_confirmed_while_the_bot_was_stopped():
+    """Live 2026-11-24 00:55: a cancel sent at 23:32 confirmed on chain, but
+    only the bot loop could record that, and the loop could not start while
+    the cancel held the latch."""
+    from pathlib import Path
+
+    text = (Path(__file__).resolve().parents[1] / "desktop_app.py").read_text(
+        encoding="utf-8"
+    )
+    start = text.index("recover_unsent_claimed_cancels_at_startup()")
+    body = text[start : start + 3500]
+    settle = body.index("_OM._settle_submitted_cancel(")
+    assert "wait=False" in body[settle : settle + 200]
+    assert settle < body.index("_resolve_cleared_startup_latch(_startup_database)")

@@ -11428,3 +11428,46 @@ def test_unrelated_input_linked_to_this_offer_is_refused():
     )
     result = _classify(evidence, cancel_context=_cancel_context())
     assert result["classification"] != CANCELLED_PROVEN
+
+
+def test_same_block_ephemeral_coins_do_not_break_the_flow_parse():
+    # Live 2026-11-23 23:33 (block 9616719): Sage listed 0-3 mojo coins as
+    # both spent and created; the 0-mojo entry left None in the flows and the
+    # cancel proof stayed UNKNOWN for every poll.
+    import offer_reconciliation
+
+    ephemeral = [
+        {"coin_id": "a" * 64, "asset_id": None, "amount": 0, "address_kind": "own"},
+        {"coin_id": "b" * 64, "asset_id": None, "amount": 1, "address_kind": "own"},
+    ]
+    row = {
+        "transaction_id": TX,
+        "confirmed_height": 42,
+        "spent": [
+            {"coin_id": COIN, "asset_id": None, "amount": 1000, "address_kind": "own"},
+            *ephemeral,
+        ],
+        "created": [
+            {"coin_id": RETURN, "asset_id": None, "amount": 990, "address_kind": "own"},
+            *ephemeral,
+        ],
+    }
+
+    normalized = offer_reconciliation._normalized_transaction_row(row)
+
+    assert [flow["coin_id"] for flow in normalized["spent"]] == [COIN]
+    assert [flow["coin_id"] for flow in normalized["created"]] == [RETURN]
+
+
+def test_a_coin_only_spent_is_not_treated_as_ephemeral():
+    import offer_reconciliation
+
+    spent = [{"coin_id": COIN, "amount": 1000}]
+    created = [{"coin_id": COIN, "amount": 999}, {"coin_id": RETURN, "amount": 1}]
+
+    kept_spent, kept_created = offer_reconciliation._drop_ephemeral_flows(
+        spent, created
+    )
+
+    assert kept_spent == spent
+    assert kept_created == created

@@ -2148,6 +2148,19 @@ def _initialize_startup_ownership(*, initialize_storage: bool = True) -> dict:
                             recovered["recovered"] = recovered.get("recovered", 0) + 1
                     except Exception:
                         pass
+                    # A cancel sent and then confirmed on chain while the bot
+                    # was stopped (live 2026-11-24 00:55) has no other startup
+                    # path. Same proof-only settlement the bot loop runs: it
+                    # records the terminal proof and never sends anything.
+                    try:
+                        from offer_manager import OfferManager as _OM
+
+                        _OM._settle_submitted_cancel(
+                            _OM._canonical_cancel_intent(_op.removeprefix("cancel:")),
+                            wait=False,
+                        )
+                    except Exception:
+                        pass
             # A cancel settled by an earlier start (live 2026-11-23 07:27,
             # then a restart) is no longer recoverable here, yet the latch
             # still names it. The database re-proves every named blocker
