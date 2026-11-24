@@ -56,7 +56,7 @@ def test_market_excludes_a_locally_cancelled_offer_still_on_dexie(monkeypatch):
         bot_loop, "get_active_offer_market_identities", lambda _a: frozenset()
     )
     monkeypatch.setattr(
-        bot_loop,
+        database,
         "get_all_offer_market_identities",
         lambda _a: frozenset({"V6jAmVg6"}),
     )
@@ -76,7 +76,7 @@ def test_history_failure_keeps_the_open_offer_identities(monkeypatch):
     def boom(_asset):
         raise RuntimeError("db locked")
 
-    monkeypatch.setattr(bot_loop, "get_all_offer_market_identities", boom)
+    monkeypatch.setattr(database, "get_all_offer_market_identities", boom)
     monkeypatch.setattr(bot_loop, "log_event", lambda *_a, **_k: None)
     loop = bot_loop.BotLoop.__new__(bot_loop.BotLoop)
 
