@@ -1276,3 +1276,68 @@ def test_an_inner_drift_requote_still_runs_when_the_inner_tier_is_off_target(
 
     assert len(loop.offer_manager.requotes) == 1
     assert loop.offer_manager.requotes[0][2]["allowed_tiers"] == {"inner"}
+
+
+# ---- Watchdog: Close the Gap inner sells are not misfit coins --------------
+# Live 2026-11-24 22:18: inner sells repriced ~15% below the sell edge carried
+# ~2.61 XCH instead of the 3.07 XCH tier size, the watchdog called them
+# misfit coins and its auto-heal began cancelling them.
+
+
+def _sizing_loop(edge):
+    loop = bot_loop.BotLoop.__new__(bot_loop.BotLoop)
+    loop.offer_manager = SimpleNamespace(
+        _thin_market_edges={} if edge is None else {"sell": edge, "buy": D("0.00005")}
+    )
+    return loop
+
+
+def _sell(tier, price, size_cat):
+    price = D(price)
+    size_cat = D(size_cat)
+    return {"tier": tier, "price": price, "size_cat": str(size_cat),
+            "size_xch": size_cat * price, "trade_id": f"{tier}-{price}"}
+
+
+def test_close_gap_inner_sells_are_valued_at_the_sell_edge():
+    from ladder_watchdog import audit_ladder_shape
+
+    edge = D("0.00014337")
+    loop = _sizing_loop(edge)
+    tier_cat = D("3.0717") / edge
+    offers = [_sell("inner", "0.000121", tier_cat), _sell("inner", "0.0001216", tier_cat)]
+
+    adjusted = loop._close_gap_sell_sizes_at_edge(offers)
+    result = audit_ladder_shape(
+        side="sell",
+        offers=adjusted,
+        tier_sizes_xch={"inner": D("3.0717")},
+        tier_counts={"inner": 2, "mid": 0, "outer": 0, "extreme": 0},
+    )
+
+    assert all(o["size_xch"] == tier_cat * edge for o in adjusted)
+    assert not [i for i in result.issues if i.code == "ladder_size_taper_violated"]
+
+
+def test_a_really_wrong_sized_inner_sell_coin_is_still_flagged():
+    from ladder_watchdog import audit_ladder_shape
+
+    edge = D("0.00014337")
+    loop = _sizing_loop(edge)
+    misfit_cat = D("2.0") / edge  # a coin a third too small
+
+    result = audit_ladder_shape(
+        side="sell",
+        offers=loop._close_gap_sell_sizes_at_edge([_sell("inner", "0.000121", misfit_cat)]),
+        tier_sizes_xch={"inner": D("3.0717")},
+        tier_counts={"inner": 1, "mid": 0, "outer": 0, "extreme": 0},
+    )
+
+    assert [i for i in result.issues if i.code == "ladder_size_taper_violated"]
+
+
+def test_without_a_sell_edge_offers_are_left_unchanged():
+    loop = _sizing_loop(None)
+    offers = [_sell("inner", "0.000121", "21596"), _sell("mid", "0.0002", "12800")]
+
+    assert loop._close_gap_sell_sizes_at_edge(offers) == offers

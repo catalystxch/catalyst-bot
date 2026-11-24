@@ -3932,6 +3932,39 @@ class BotLoop:
                 return True
         return False
 
+    def _close_gap_sell_sizes_at_edge(self, offers: list) -> list:
+        """Value Close the Gap inner sells at the price their coins were sized for.
+
+        A sell offer carries its whole CAT coin. Inner CAT coins are split
+        for the tier's XCH size at the normal sell edge, so when Close the
+        Gap reprices them lower their XCH value drops by the same fraction.
+        The watchdog compared that XCH value against the tier size, flagged
+        every inner sell as a misfit coin, and its auto-heal then cancelled
+        them (live 2026-11-24 22:18, with no inner CAT coins to replace
+        them). Valuing the CAT amount at the edge still flags a coin that
+        really is the wrong size.
+        """
+        edge = (getattr(self.offer_manager, "_thin_market_edges", None) or {}).get(
+            "sell"
+        )
+        try:
+            edge = Decimal(str(edge)) if edge is not None else None
+        except (ArithmeticError, TypeError, ValueError):
+            edge = None
+        if edge is None or not edge.is_finite() or edge <= 0:
+            return offers
+        out = []
+        for offer in offers or []:
+            if str(offer.get("tier") or "").lower() == "inner":
+                try:
+                    size_cat = Decimal(str(offer.get("size_cat")))
+                except (ArithmeticError, TypeError, ValueError):
+                    size_cat = None
+                if size_cat is not None and size_cat.is_finite() and size_cat > 0:
+                    offer = {**offer, "size_xch": size_cat * edge}
+            out.append(offer)
+        return out
+
     def _close_gap_engaged(self) -> bool:
         """Close the Gap is running, or still owes the inner tier a return."""
         try:
@@ -6216,6 +6249,7 @@ class BotLoop:
                         {
                             "price": p,
                             "size_xch": Decimal(str(s)),
+                            "size_cat": r.get("size_cat"),
                             "trade_id": r.get("trade_id") or "",
                             "tier": tier,
                         }
@@ -6309,6 +6343,7 @@ class BotLoop:
                 sell_counts["inner"] = int(sell_counts.get("inner", 0) or 0) + max(
                     0, int(self._close_gap_overlapping_inner("sell") or 0)
                 )
+                offers_sell = self._close_gap_sell_sizes_at_edge(offers_sell)
         except Exception:
             pass
 
