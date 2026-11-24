@@ -165,7 +165,9 @@ def _requote_inner(monkeypatch, m, side, rows, slots):
         m,
         "plan_staged_refresh",
         lambda targets, **kw: SimpleNamespace(
-            mode="stage", stage_parent_ids=list(by_parent), reason=""
+            mode="stage",
+            stage_parent_ids=[t["intent_id"] for t in targets],
+            reason="",
         ),
     )
     monkeypatch.setattr(
@@ -274,14 +276,63 @@ def test_paused_drift_requote_keeps_the_refilled_slot_at_the_edge(monkeypatch):
     _refill(monkeypatch, m, "sell", _open_rows("sell", rows), [0])  # pause refill
     planned.clear()
 
-    # An ordinary drift requote of the inner tier while still paused.
+    # An ordinary drift requote of the inner tier while still paused: the
+    # refilled slot is re-planned at the edge; slots already at their Close
+    # the Gap price are left alone rather than recreated at the same price.
     _requote_inner(monkeypatch, m, "sell", _open_rows("sell", rows), range(7))
 
-    assert planned[0] == SELL_EDGE
-    assert planned[1:] == _grid("sell", target, range(1, 7))
+    assert planned == [SELL_EDGE]
 
     # Resuming clears it: the slot rejoins the campaign price.
     m.set_close_gap_inner_edges(D("0.00008"), target, refill_at_edge=False)
     planned.clear()
     _requote_inner(monkeypatch, m, "sell", _open_rows("sell", rows), [0])
     assert planned == _grid("sell", target, [0])
+
+
+# ---- A Close the Gap requote spends its coins on off-target slots ----------
+# Live 2026-11-24: buy slots 0-2 sat at their Close the Gap prices while slots
+# 3-5 held old offers far below. With 2-3 inner coins, every requote recreated
+# slots 0-2 at identical prices (the children come in slot order) and the
+# stragglers never moved, so the tier never reached target and the churn
+# repeated every ~5 minutes at a fee each time.
+
+
+def test_close_gap_requote_leaves_inner_slots_already_at_target(monkeypatch):
+    m, planned = _real_manager(monkeypatch)
+    m.set_thin_market_edges(BUY_EDGE, SELL_EDGE)
+    target = D("0.00014")
+    m.set_close_gap_inner_edges(D("0.00008"), target, refill_at_edge=False)
+    rows = dict(enumerate(_grid("sell", target, range(7))))
+    for slot in (3, 4, 5):
+        rows[slot] = target * D("1.12")  # old stragglers well above target
+
+    result = _requote_inner(monkeypatch, m, "sell", _open_rows("sell", rows), range(7))
+
+    assert planned == _grid("sell", target, [3, 4, 5])
+    assert result["original_target_count"] == 3
+
+
+def test_close_gap_requote_with_every_inner_slot_at_target_does_nothing(monkeypatch):
+    m, planned = _real_manager(monkeypatch)
+    m.set_thin_market_edges(BUY_EDGE, SELL_EDGE)
+    target = D("0.00014")
+    m.set_close_gap_inner_edges(D("0.00008"), target, refill_at_edge=False)
+    rows = dict(enumerate(_grid("sell", target, range(7))))
+
+    result = _requote_inner(monkeypatch, m, "sell", _open_rows("sell", rows), range(7))
+
+    assert planned == []
+    assert result["offers"] == []
+    assert result["tier_filter_drained"] is True
+    assert result["fully_replaced"] is True
+
+
+def test_requote_without_close_gap_replans_every_inner_slot(monkeypatch):
+    m, planned = _real_manager(monkeypatch)
+    m.set_thin_market_edges(BUY_EDGE, SELL_EDGE)
+    rows = dict(enumerate(_grid("sell", SELL_EDGE, range(7))))
+
+    _requote_inner(monkeypatch, m, "sell", _open_rows("sell", rows), range(7))
+
+    assert planned == _grid("sell", SELL_EDGE, range(7))

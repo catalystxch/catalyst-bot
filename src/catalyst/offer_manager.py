@@ -5706,6 +5706,77 @@ class OfferManager:
             return False
         return self._classify_tier(slot, total_slots, side) == "inner"
 
+    def _close_gap_requote_slot_price(
+        self, slot: int, side: str, total_slots: int
+    ) -> Optional[Decimal]:
+        """The Close the Gap price a requote child for ``slot`` would get.
+
+        None when Close the Gap does not price this slot (not an inner slot,
+        no campaign, or a slot refilled at the edge during a pause).
+        """
+        if not self._close_gap_owns_slot(slot, side, total_slots):
+            return None
+        if getattr(self, "_close_gap_refill_at_edge", False) and (
+            slot in self._close_gap_edge_slot_set(side)
+        ):
+            return None
+        edge = (getattr(self, "_close_gap_inner_edges", None) or {}).get(side)
+        return thin_market_slot_price(
+            slot,
+            side,
+            edge,
+            getattr(cfg, "THIN_MARKET_LADDER_DEPTH_BPS", Decimal("1000")),
+            total_slots,
+        )
+
+    def _drop_close_gap_slots_at_target(
+        self, refresh_by_parent: Dict, open_offers: List[Dict], side: str
+    ) -> tuple:
+        """Remove refresh parents already at their slot's Close the Gap price.
+
+        Returns (remaining parents, number removed). Parents Close the Gap
+        does not price are always kept.
+        """
+        total_slots = int(
+            getattr(
+                cfg,
+                "MAX_ACTIVE_BUY_OFFERS" if side == "buy" else "MAX_ACTIVE_SELL_OFFERS",
+                0,
+            )
+            or 0
+        )
+        if total_slots <= 0 or not refresh_by_parent:
+            return refresh_by_parent, 0
+        price_by_trade = {
+            str(o.get("trade_id")): o.get("price_xch")
+            for o in open_offers or []
+            if isinstance(o, dict)
+        }
+        kept = {}
+        dropped = 0
+        tolerance_bps = Decimal("5")
+        for parent_id, entry in refresh_by_parent.items():
+            offer, _parent, slot = entry
+            target = self._close_gap_requote_slot_price(slot, side, total_slots)
+            raw = (offer or {}).get("price_xch")
+            if raw is None:
+                raw = price_by_trade.get(str((offer or {}).get("trade_id")))
+            try:
+                price = Decimal(str(raw)) if raw is not None else None
+            except (ArithmeticError, TypeError, ValueError):
+                price = None
+            if (
+                target is not None
+                and target > 0
+                and price is not None
+                and price.is_finite()
+                and abs(price - target) / target * Decimal("10000") < tolerance_bps
+            ):
+                dropped += 1
+                continue
+            kept[parent_id] = entry
+        return kept, dropped
+
     def _close_gap_edge_slot_set(self, side: str) -> set:
         """Inner slots refilled at the normal edge during the current pause."""
         slots = getattr(self, "_close_gap_edge_slots", None)
@@ -6265,6 +6336,40 @@ class OfferManager:
                     "tier_filter_drained": False,
                     "refresh_paused": True,
                 }
+
+            # ── Close the Gap: leave inner slots already at their price ──
+            # Children are created in slot order, so with fewer coins than
+            # slots a requote kept recreating the at-target slots 0-2 at
+            # identical prices while off-target stragglers never got a coin
+            # (live 2026-11-24: slot 0 refreshed 40+ times, a fee each).
+            refresh_by_parent, at_target = self._drop_close_gap_slots_at_target(
+                refresh_by_parent, open_offers, side
+            )
+            if at_target:
+                target_count = len(refresh_by_parent)
+                original_target_count = max(
+                    target_count, original_target_count - at_target
+                )
+                log_event(
+                    "info",
+                    "requote_skip_close_gap_at_target",
+                    f"Requote {side}: {at_target} inner offer(s) already at "
+                    f"their Close the Gap price left alone; "
+                    f"{target_count} to replace",
+                    data={"side": side, "at_target": at_target,
+                          "to_replace": target_count},
+                )
+                if not refresh_by_parent:
+                    return {
+                        "offers": [],
+                        "fully_replaced": True,
+                        "replaced_count": 0,
+                        "target_count": 0,
+                        "original_target_count": 0,
+                        "pending_cancel_count": 0,
+                        "failed_cancel_count": 0,
+                        "tier_filter_drained": True,
+                    }
 
             # ── Count spare coins ──
             # Use DB coin tracking (which knows tier designations) rather than the
