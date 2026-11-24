@@ -2149,6 +2149,18 @@ class MutationGate:
             self._set_local_block("DURABLE_STATE_UNAVAILABLE")
         return self.status()
 
+    def _local_fence_covered_by(self, resolved_generation: int) -> bool:
+        """Does resolving ``resolved_generation`` also resolve the local fence?
+
+        Latch generations only increase, so a fence installed at an older
+        generation that this process never saw resolved is covered too.
+        Without this, a re-trip that was resolved before this gate observed
+        it left the fence up forever (live 2026-11-24: every offer refused).
+        Caller holds ``self._lock``.
+        """
+        local = self._local_latch_generation
+        return local is not None and int(local) <= int(resolved_generation)
+
     @_stop_callback_boundary
     def release_resolved(
         self, expected_generation: int, resolved_operation_ids: list[str]
@@ -2168,7 +2180,7 @@ class MutationGate:
                     externally_resolved = (
                         str(latch.get("state") or "") == "resolved"
                         and int(latch.get("generation") or 0) == expected_generation
-                        and self._local_latch_generation == expected_generation
+                        and self._local_fence_covered_by(expected_generation)
                         and bool(local_reason)
                         and not authorization["unresolved"]
                         and type(resolved_operation_ids) in (list, tuple)
@@ -2237,7 +2249,7 @@ class MutationGate:
                         "reason": result.get("reason") or "not_resolved",
                         "status": self.status().to_dict(),
                     }
-                if self._local_latch_generation == expected_generation:
+                if self._local_fence_covered_by(expected_generation):
                     self._local_reason_code = ""
                     self._local_latch_generation = None
                     self._notified_stop_handler = None

@@ -9849,3 +9849,41 @@ def test_standalone_port_reservation_uses_atomic_bidirectional_selector(monkeypa
     assert api_server._configured_flask_port() == 5123
     assert api_server._reserve_standalone_server_port(65535) is reservation
     assert calls == [(65535, {"include_preferred": True})]
+
+
+def test_release_clears_a_fence_installed_at_an_older_unobserved_generation(
+    isolated_gate_database,
+):
+    """Live 2026-11-24 12:32: the durable latch was resolved but the process
+    fence stayed, tagged with an older generation, and refused every offer.
+
+    The fence was installed at generation 1. Generation 1 was resolved
+    elsewhere and a later cancel re-tripped the latch before this gate looked
+    again. Releasing the newer generation must also clear the older fence.
+    """
+    _path, clock = isolated_gate_database
+    gate = _gate(clock)
+    assert gate.acquire()["acquired"] is True
+    first, second = "cancel:" + "1" * 64, "cancel:" + "2" * 64
+    _append_event(first, blocks=True, suffix="unknown")
+    gate.trip("CANCEL_SUBMITTED_UNCONFIRMED", [first])
+    _append_event(first, blocks=False, suffix="reconciled")
+    assert database.resolve_runtime_safety_latch(
+        expected_generation=1, resolved_operation_ids=[first], resolved_at=clock()
+    )["resolved"]
+    _append_event(second, blocks=True, suffix="unknown")
+    database.trip_runtime_safety_latch(
+        reason_code="CANCEL_SUBMITTED_UNCONFIRMED",
+        blocking_operation_ids=[second],
+        wallet_fingerprint_hash=WALLET_HASH,
+        network="mainnet",
+        tripped_at=clock(),
+    )
+    generation = int(database.get_runtime_safety_latch()["generation"])
+    assert generation > 1
+    _append_event(second, blocks=False, suffix="reconciled")
+
+    released = gate.release_resolved(generation, [second])
+
+    assert released["released"] is True
+    assert gate.status().allowed is True
