@@ -372,6 +372,37 @@ def inner_targets(
     return buy, sell, {"buy": railed_buy, "sell": railed_sell}
 
 
+def limit_risky_step(
+    buy: Decimal,
+    sell: Decimal,
+    *,
+    last_buy: Optional[Decimal],
+    last_sell: Optional[Decimal],
+    max_step_bps: Decimal,
+) -> Tuple[Decimal, Decimal, list]:
+    """Cap how far one update moves a target toward giving value away.
+
+    Live 2026-11-23 23:13: a bad market reading moved the sell target 30%
+    down in one update. A sell may fall, and a buy may rise, at most
+    ``max_step_bps`` from where that side was last quoted; moves the other
+    way (safer prices) are never limited. Limiting only widens the spread,
+    so it cannot make buy cross sell.
+    """
+    step = Decimal(str(max_step_bps)) / Decimal(10000)
+    limited = []
+    if last_sell is not None and Decimal(str(last_sell)) > 0:
+        floor = Decimal(str(last_sell)) * (1 - step)
+        if sell < floor:
+            sell = floor
+            limited.append("sell")
+    if last_buy is not None and Decimal(str(last_buy)) > 0:
+        ceiling = Decimal(str(last_buy)) * (1 + step)
+        if buy > ceiling:
+            buy = ceiling
+            limited.append("buy")
+    return buy, sell, limited
+
+
 def with_rails(state: CloseGapState, rails: dict) -> CloseGapState:
     return replace(
         state, rails={"buy": bool(rails.get("buy")), "sell": bool(rails.get("sell"))}

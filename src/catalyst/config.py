@@ -400,6 +400,12 @@ class Config:
         self.CLOSE_GAP_REQUOTE_STEP_BPS = _clamped_decimal(
             "CLOSE_GAP_REQUOTE_STEP_BPS", "50", "10", "1000"
         )
+        # Largest single move of a Close the Gap target toward giving value
+        # away (sell down, buy up) per requote; bigger moves are followed in
+        # steps so a bad market reading cannot reprice the book in one go.
+        self.CLOSE_GAP_MAX_STEP_BPS = _clamped_decimal(
+            "CLOSE_GAP_MAX_STEP_BPS", "500", "50", "5000"
+        )
         # Operator's starting price (XCH per CAT) for a token with no usable
         # outside book and no price history. 0 = not set.
         _manual_reference_price = _decimal("MANUAL_REFERENCE_PRICE", "0")
@@ -1120,6 +1126,7 @@ class Config:
         "THIN_MARKET_LADDER_DEPTH_BPS",
         "CLOSE_GAP_MIN_SPREAD_BPS",
         "CLOSE_GAP_REQUOTE_STEP_BPS",
+        "CLOSE_GAP_MAX_STEP_BPS",
         "MANUAL_REFERENCE_PRICE",
         "MINIMUM_PROFIT_XCH",
         "EXPECTED_CANCEL_REQUOTES",

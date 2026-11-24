@@ -384,9 +384,9 @@ def test_inner_fill_pauses_but_other_tiers_do_not(monkeypatch):
 def test_inner_fill_switches_refill_to_the_edge_at_once(monkeypatch):
     _store(monkeypatch)
     _cfg(monkeypatch)
-    _save(priced={"buy": "0.00001", "sell": "0.001"})
-    loop = _loop(monkeypatch)
     buy, sell = _targets("0.5")
+    _save(priced={"buy": str(buy * D("0.98")), "sell": str(sell * D("1.02"))})
+    loop = _loop(monkeypatch)
     loop._close_gap_cycle(_confidence(), now=NOW)
     assert loop._close_gap_requote_sides
 
@@ -1061,3 +1061,36 @@ def test_ladder_short_for_refill_ignores_close_gap_overlap(monkeypatch):
     assert loop._ladder_short_for_refill({"a"}, full) is True
     loop._close_gap_engaged = lambda: True
     assert loop._ladder_short_for_refill(full, full) is True
+
+
+def test_a_bad_reading_moves_the_sell_target_only_one_step(monkeypatch):
+    # Live 2026-11-23 23:13: one of our own cancelled sells was read as the
+    # outside ask and the sell target fell 30% in one update.
+    _store(monkeypatch)
+    _cfg(monkeypatch)
+    monkeypatch.setattr(bot_loop.cfg, "CLOSE_GAP_MAX_STEP_BPS", D("500"), raising=False)
+    buy, sell = _targets("0.5")
+    last_sell = sell * D("1.5")
+    _save(priced={"buy": "0.00001", "sell": "0.001"})  # stale: must be ignored
+    monkeypatch.setattr(
+        bot_loop,
+        "get_open_offers",
+        lambda **_k: [
+            {"side": "sell", "tier": "inner", "price_xch": str(last_sell)},
+            {"side": "sell", "tier": "mid", "price_xch": str(sell)},
+            {"side": "buy", "tier": "inner", "price_xch": str(buy)},
+        ],
+    )
+    warnings = []
+    monkeypatch.setattr(
+        bot_loop,
+        "log_event",
+        lambda level, event, *_a, **_k: warnings.append((level, event)),
+    )
+    loop = _loop(monkeypatch)
+
+    result = loop._close_gap_cycle(_confidence(), now=NOW)
+
+    assert result["targets"]["sell"] == last_sell * D("0.95")
+    assert result["targets"]["buy"] == buy
+    assert ("warning", "close_gap_step_limited") in warnings

@@ -3709,6 +3709,35 @@ class BotLoop:
             )
 
     @staticmethod
+    def _close_gap_live_inner() -> dict:
+        """Best open inner-tier price per side: highest buy, lowest sell."""
+        best = {"buy": None, "sell": None}
+        try:
+            rows = get_open_offers(cat_asset_id=cfg.CAT_ASSET_ID) or []
+        except Exception:
+            return best
+        for row in rows:
+            if str(row.get("tier") or "").lower() != "inner":
+                continue
+            side = str(row.get("side") or "").lower()
+            if side not in best:
+                continue
+            try:
+                price = Decimal(str(row.get("price_xch")))
+            except (ArithmeticError, TypeError, ValueError):
+                continue
+            if not price.is_finite() or price <= 0:
+                continue
+            current = best[side]
+            if (
+                current is None
+                or (side == "buy" and price > current)
+                or (side == "sell" and price < current)
+            ):
+                best[side] = price
+        return best
+
+    @staticmethod
     def _close_gap_moved_enough(state, side: str, target, edge) -> bool:
         """Has this side's target moved at least the requote step?"""
         try:
@@ -4087,6 +4116,41 @@ class BotLoop:
             hold_buy=_held("buy"),
             hold_sell=_held("sell"),
         )
+        # Measured from the live inner offers: last_priced can be stale
+        # (live 2026-11-24 it still held the campaign's first prices).
+        last = self._close_gap_live_inner()
+        unlimited = {"buy": buy, "sell": sell}
+        limited = []
+        # Only while steering: paused or off, nothing is requoted here.
+        if new.state in ("running", "holding"):
+            try:
+                buy, sell, limited = close_gap.limit_risky_step(
+                    buy,
+                    sell,
+                    last_buy=last.get("buy"),
+                    last_sell=last.get("sell"),
+                    max_step_bps=Decimal(
+                        str(getattr(cfg, "CLOSE_GAP_MAX_STEP_BPS", "500") or "500")
+                    ),
+                )
+            except (ArithmeticError, TypeError, ValueError):
+                buy, sell, limited = unlimited["buy"], unlimited["sell"], []
+        if limited:
+            log_event(
+                "warning",
+                "close_gap_step_limited",
+                "Close the Gap limited a large price move to one step: "
+                + ", ".join(
+                    f"{side} target {unlimited[side]:.10f} held at "
+                    f"{(buy if side == 'buy' else sell):.10f}"
+                    for side in limited
+                ),
+                data={
+                    "sides": limited,
+                    "unlimited": {k: str(v) for k, v in unlimited.items()},
+                    "live_inner": {k: str(v) for k, v in last.items()},
+                },
+            )
         new = close_gap.with_rails(new, rails)
         if new.state == "running" and rails.get("buy") and rails.get("sell"):
             new = _dataclass_replace(new, state="holding")
