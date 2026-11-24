@@ -38,6 +38,7 @@ from typing import Dict, Optional
 from config import cfg
 from database import (
     get_active_offer_market_identities,
+    get_all_offer_market_identities,
     get_runtime_mutation_lease,
     log_event,
     get_stats,
@@ -1728,6 +1729,16 @@ class BotLoop:
                 if value:
                     identities.add(value)
         identities.update(get_active_offer_market_identities(asset_id))
+        try:
+            # Live 2026-11-23 23:13: a sell cancelled locally but still listed
+            # on Dexie was read as an outside ask and dragged the mid 30% down.
+            identities.update(get_all_offer_market_identities(asset_id))
+        except Exception as exc:
+            log_event(
+                "warning",
+                "own_offer_history_unavailable",
+                f"Could not load past offer identities: {exc}",
+            )
         return frozenset(identities)
 
     @staticmethod

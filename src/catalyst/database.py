@@ -30458,6 +30458,36 @@ def get_active_offer_market_identities(asset_id: str) -> frozenset[str]:
     return frozenset(identities)
 
 
+def get_all_offer_market_identities(asset_id: str) -> frozenset[str]:
+    """Return every public identity of any offer this bot ever created.
+
+    A locally cancelled offer can stay listed on Dexie until its cancel
+    confirms; it is still ours and must never be read as outside liquidity.
+    """
+
+    safe_asset_id = _required_stability_text(asset_id, "asset_id").lower()
+    conn = get_connection()
+    identities: set[str] = set()
+    for row in conn.execute(
+        "SELECT trade_id, dexie_id FROM offers WHERE lower(cat_asset_id)=?",
+        (safe_asset_id,),
+    ).fetchall():
+        for value in row:
+            text = str(value or "").strip()
+            if text:
+                identities.add(text)
+    for row in conn.execute(
+        "SELECT sage_trade_id, offer_text_sha256, publication_identity "
+        "FROM offer_intents WHERE asset_id=?",
+        (safe_asset_id,),
+    ).fetchall():
+        for value in row:
+            text = str(value or "").strip()
+            if text:
+                identities.add(text)
+    return frozenset(identities)
+
+
 def get_active_offer_slot_keys(*, asset_id: str, side: str) -> List[str]:
     """Return exact durable slot keys that still block new offer creation."""
 
