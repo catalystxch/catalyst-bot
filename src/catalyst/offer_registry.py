@@ -793,6 +793,11 @@ def _lineage_decision(
     # producing an offer (no offer text, no Sage trade id) had no wallet
     # effect. A later retry legitimately re-claims the same parent, so such
     # abandoned attempts must not make the parent's child claim ambiguous.
+    # Likewise a terminal child the parent no longer names was released
+    # (database.release_terminal_refresh_child, only after terminal proof):
+    # it has no further wallet effect, and the parent may be refreshed again
+    # (live 2026-11-24: a 2026-11-22 dead child plus today's new child tripped
+    # INVALID_LINEAGE every cycle and froze the bot for six hours).
     claimed_children = [
         candidate
         for candidate in snapshot.records
@@ -801,6 +806,10 @@ def _lineage_decision(
             candidate.state is RegistryState.TERMINAL
             and candidate.sage_trade_id is None
             and candidate.offer_text_sha256 is None
+        )
+        and not (
+            candidate.state is RegistryState.TERMINAL
+            and candidate.intent_id != record.child_intent_id
         )
     ]
     active_claimed_children = [
