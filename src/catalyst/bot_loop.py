@@ -3709,33 +3709,50 @@ class BotLoop:
             )
 
     @staticmethod
-    def _close_gap_live_inner() -> dict:
-        """Best open inner-tier price per side: highest buy, lowest sell."""
-        best = {"buy": None, "sell": None}
+    def _close_gap_live_inner_prices() -> dict:
+        """Every open inner-tier price per side."""
+        prices = {"buy": [], "sell": []}
         try:
             rows = get_open_offers(cat_asset_id=cfg.CAT_ASSET_ID) or []
         except Exception:
-            return best
+            return prices
         for row in rows:
             if str(row.get("tier") or "").lower() != "inner":
                 continue
             side = str(row.get("side") or "").lower()
-            if side not in best:
+            if side not in prices:
                 continue
             try:
                 price = Decimal(str(row.get("price_xch")))
             except (ArithmeticError, TypeError, ValueError):
                 continue
-            if not price.is_finite() or price <= 0:
-                continue
-            current = best[side]
-            if (
-                current is None
-                or (side == "buy" and price > current)
-                or (side == "sell" and price < current)
-            ):
-                best[side] = price
-        return best
+            if price.is_finite() and price > 0:
+                prices[side].append(price)
+        return prices
+
+    @classmethod
+    def _close_gap_live_inner(cls) -> dict:
+        """Best open inner-tier price per side: highest buy, lowest sell."""
+        prices = cls._close_gap_live_inner_prices()
+        return {
+            "buy": max(prices["buy"]) if prices["buy"] else None,
+            "sell": min(prices["sell"]) if prices["sell"] else None,
+        }
+
+    @staticmethod
+    def _close_gap_live_at_target(prices, target) -> bool:
+        """Is every live inner offer on this side within one requote step?"""
+        try:
+            goal = Decimal(str(target))
+            step_bps = Decimal(str(getattr(cfg, "CLOSE_GAP_REQUOTE_STEP_BPS", 50)))
+            if not prices or not goal.is_finite() or goal <= 0:
+                return False
+            return all(
+                abs(Decimal(str(price)) - goal) / goal * Decimal("10000") < step_bps
+                for price in prices
+            )
+        except (ArithmeticError, TypeError, ValueError):
+            return False
 
     @staticmethod
     def _close_gap_moved_enough(state, side: str, target, edge) -> bool:
@@ -4161,14 +4178,23 @@ class BotLoop:
             )
         sides = []
         if new.state in ("running", "holding"):
-            sides = [
-                side
-                for side, target, edge in (
-                    ("buy", buy, buy_edge),
-                    ("sell", sell, sell_edge),
-                )
-                if self._close_gap_side_due(new, side, target, edge, now)
-            ]
+            # Live 2026-11-24 03:00-03:45: a side whose inner tier could not
+            # be filled completely never recorded its price, so it was due
+            # every cooldown and requoted offers already at the target. A
+            # side whose live inner offers all sit at the target is not due;
+            # filling a missing slot is the refill and top-up's job.
+            live = self._close_gap_live_inner_prices()
+            healed = dict(new.last_priced or {})
+            for side, target, edge in (
+                ("buy", buy, buy_edge),
+                ("sell", sell, sell_edge),
+            ):
+                if self._close_gap_live_at_target(live.get(side), target):
+                    healed[side] = str(target)
+                elif self._close_gap_side_due(new, side, target, edge, now):
+                    sides.append(side)
+            if healed != (new.last_priced or {}):
+                new = _dataclass_replace(new, last_priced=healed)
         if not self._close_gap_store(new, loaded=state):
             # The operator changed Close the Gap meanwhile; act next refresh.
             return {"state": state.state, "targets": previous, "requote_sides": []}

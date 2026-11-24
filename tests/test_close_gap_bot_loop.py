@@ -1094,3 +1094,46 @@ def test_a_bad_reading_moves_the_sell_target_only_one_step(monkeypatch):
     assert result["targets"]["sell"] == last_sell * D("0.95")
     assert result["targets"]["buy"] == buy
     assert ("warning", "close_gap_step_limited") in warnings
+
+
+def _live_inner(monkeypatch, buys, sells):
+    monkeypatch.setattr(
+        bot_loop,
+        "get_open_offers",
+        lambda **_k: [
+            *({"side": "buy", "tier": "inner", "price_xch": str(p)} for p in buys),
+            *({"side": "sell", "tier": "inner", "price_xch": str(p)} for p in sells),
+            {"side": "sell", "tier": "outer", "price_xch": "0.5"},
+        ],
+    )
+
+
+def test_a_side_already_at_target_is_not_requoted_again(monkeypatch):
+    # Live 2026-11-24 03:00-03:45: with too few inner coins the requote never
+    # filled the whole tier, last_priced stayed stale (buy 0.0000707, sell
+    # 0.0001667) and both sides were requoted every five minutes.
+    _store(monkeypatch)
+    _cfg(monkeypatch)
+    buy, sell = _targets("0.5")
+    _save(priced={"buy": "0.0000707", "sell": "0.0001667"})
+    _live_inner(monkeypatch, [buy, buy], [sell])
+    loop = _loop(monkeypatch)
+
+    result = loop._close_gap_cycle(_confidence(), now=NOW)
+
+    assert result["requote_sides"] == []
+    saved = close_gap.load_state(ASSET)
+    assert saved.last_priced == {"buy": str(buy), "sell": str(sell)}
+
+
+def test_a_straggler_at_the_old_price_keeps_the_side_due(monkeypatch):
+    _store(monkeypatch)
+    _cfg(monkeypatch)
+    buy, sell = _targets("0.5")
+    _save(priced={"buy": str(buy), "sell": str(sell * D("1.02"))})
+    _live_inner(monkeypatch, [buy], [sell, sell * D("1.02")])
+    loop = _loop(monkeypatch)
+
+    result = loop._close_gap_cycle(_confidence(), now=NOW)
+
+    assert result["requote_sides"] == ["sell"]
