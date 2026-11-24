@@ -83,6 +83,7 @@ from ladder_sizing import (
     normalize_tier_counts,
     thin_market_edges,
     thin_market_side_mid,
+    thin_market_slot_price,
 )
 from market_runtime import OfferBookMarketRuntime
 from degraded_market import DegradedMarketController, DegradedMarketDecision
@@ -3739,20 +3740,64 @@ class BotLoop:
             "sell": min(prices["sell"]) if prices["sell"] else None,
         }
 
-    @staticmethod
-    def _close_gap_live_at_target(prices, target) -> bool:
-        """Is every live inner offer on this side within one requote step?"""
+    @classmethod
+    def _close_gap_inner_rungs(cls, side: str, target) -> list:
+        """The inner-tier prices a ladder anchored at ``target`` would quote."""
+        prefix = "BUY" if side == "buy" else "SELL"
+        try:
+            max_offers = int(getattr(cfg, f"MAX_ACTIVE_{prefix}_OFFERS", 0) or 0)
+        except (TypeError, ValueError):
+            max_offers = 0
+        count = max(1, cls._close_gap_inner_count(side))
+        if max_offers <= 0:
+            max_offers = count
+        depth = getattr(cfg, "THIN_MARKET_LADDER_DEPTH_BPS", Decimal("1000"))
+        rungs = []
+        for slot in range(min(count, max_offers)):
+            price = thin_market_slot_price(slot, side, target, depth, max_offers)
+            if price is not None:
+                rungs.append(price)
+        return rungs
+
+    @classmethod
+    def _close_gap_live_at_target(cls, prices, target, side: str = "buy") -> bool:
+        """Does every live inner offer on this side sit on a target rung?
+
+        The inner tier is a ladder, not one price: slot 0 sits at the target
+        and each further slot steps away from it (about 43 bps apart live on
+        2026-11-24). The best live offer must be within one requote step of
+        the target; the ladder it anchors must hold every other live offer
+        within a few bps of a rung, so a straggler from an older ladder that
+        merely falls near a rung still counts as off target.
+        """
         try:
             goal = Decimal(str(target))
             step_bps = Decimal(str(getattr(cfg, "CLOSE_GAP_REQUOTE_STEP_BPS", 50)))
             if not prices or not goal.is_finite() or goal <= 0:
                 return False
+            live = [Decimal(str(price)) for price in prices]
+            best = max(live) if side == "buy" else min(live)
+            if best <= 0 or abs(best - goal) / goal * Decimal("10000") >= step_bps:
+                return False
+            rungs = cls._close_gap_inner_rungs(side, best) or [best]
+            tolerance = Decimal("5")
             return all(
-                abs(Decimal(str(price)) - goal) / goal * Decimal("10000") < step_bps
-                for price in prices
+                any(
+                    abs(price - rung) / rung * Decimal("10000") < tolerance
+                    for rung in rungs
+                )
+                for price in live
             )
         except (ArithmeticError, TypeError, ValueError):
             return False
+
+    def _close_gap_inner_at_target(self, side: str) -> bool:
+        """Is this side's live inner tier already at this cycle's target?"""
+        target = (getattr(self, "_close_gap_targets", None) or {}).get(side)
+        if target is None:
+            return False
+        live = self._close_gap_live_inner_prices().get(side)
+        return self._close_gap_live_at_target(live, target, side)
 
     @staticmethod
     def _close_gap_moved_enough(state, side: str, target, edge) -> bool:
@@ -4189,7 +4234,7 @@ class BotLoop:
                 ("buy", buy, buy_edge),
                 ("sell", sell, sell_edge),
             ):
-                if self._close_gap_live_at_target(live.get(side), target):
+                if self._close_gap_live_at_target(live.get(side), target, side):
                     healed[side] = str(target)
                 elif self._close_gap_side_due(new, side, target, edge, now):
                     sides.append(side)
@@ -14022,6 +14067,29 @@ class BotLoop:
                     )
                     continue
 
+                # Close the Gap prices the inner tier. A drift requote of an
+                # inner tier already at its target recreates the same prices
+                # and only churns cancels (live 2026-11-24 07:44: 7 inner buys
+                # replaced at identical prices after a 0.6% edge move).
+                _inner_owned = (
+                    severity not in (RequoteSeverity.FULL, RequoteSeverity.EMERGENCY)
+                    and "inner" in tiers_for_severity(severity)
+                    and self._close_gap_engaged()
+                    and self._close_gap_inner_at_target(side)
+                )
+                if _inner_owned and tiers_for_severity(severity) == {"inner"}:
+                    self._last_quoted_price[side] = compare_mid
+                    self._last_quoted_plain_mid[side] = mid_price
+                    self._force_requote[side] = False
+                    log_event(
+                        "info",
+                        "requote_inner_left_to_close_gap",
+                        f"Requote {side} skipped - the inner tier is already "
+                        "at its Close the Gap price",
+                        data={"side": side, "severity": severity.value},
+                    )
+                    continue
+
                 reason = (
                     f"convergence tightening [{severity.value}]"
                     if forced
@@ -14063,6 +14131,8 @@ class BotLoop:
 
                 # ── Incremental reaction: tier filter + budget cap ──
                 _allowed_tiers = tiers_for_severity(severity)
+                if _inner_owned:
+                    _allowed_tiers = set(_allowed_tiers) - {"inner"}
                 _max_offers = getattr(cfg, "CYCLE_MAX_CANCELS", 6)
                 # For EMERGENCY, no budget cap — cancel everything arbable
                 if severity == RequoteSeverity.EMERGENCY:

@@ -1137,3 +1137,142 @@ def test_a_straggler_at_the_old_price_keeps_the_side_due(monkeypatch):
     result = loop._close_gap_cycle(_confidence(), now=NOW)
 
     assert result["requote_sides"] == ["sell"]
+
+
+def _ladder_cfg(monkeypatch):
+    monkeypatch.setattr(bot_loop.cfg, "MAX_ACTIVE_BUY_OFFERS", 24, raising=False)
+    monkeypatch.setattr(bot_loop.cfg, "MAX_ACTIVE_SELL_OFFERS", 24, raising=False)
+    monkeypatch.setattr(
+        bot_loop.cfg, "THIN_MARKET_LADDER_DEPTH_BPS", D("1000"), raising=False
+    )
+
+
+def test_a_full_inner_ladder_on_its_rungs_is_at_target(monkeypatch):
+    # Live 2026-11-24 07:44: seven inner rungs sit about 43 bps apart, so a
+    # check against the single target price never passed for a full tier.
+    _store(monkeypatch)
+    _cfg(monkeypatch)
+    _ladder_cfg(monkeypatch)
+    buy, sell = _targets("0.5")
+    buys = bot_loop.BotLoop._close_gap_inner_rungs("buy", buy)
+    sells = bot_loop.BotLoop._close_gap_inner_rungs("sell", sell)
+    assert len(buys) == 7 and len(sells) == 7
+    _save(priced={"buy": "0.0000707", "sell": "0.0001667"})
+    _live_inner(monkeypatch, buys + buys[:3], sells[:5])
+    loop = _loop(monkeypatch)
+
+    result = loop._close_gap_cycle(_confidence(), now=NOW)
+
+    assert result["requote_sides"] == []
+    saved = close_gap.load_state(ASSET)
+    assert saved.last_priced == {"buy": str(buy), "sell": str(sell)}
+
+
+def test_an_old_inner_straggler_below_the_rungs_keeps_the_side_due(monkeypatch):
+    _store(monkeypatch)
+    _cfg(monkeypatch)
+    _ladder_cfg(monkeypatch)
+    buy, sell = _targets("0.5")
+    buys = bot_loop.BotLoop._close_gap_inner_rungs("buy", buy)
+    sells = bot_loop.BotLoop._close_gap_inner_rungs("sell", sell)
+    _save(priced={"buy": "0.0000707", "sell": str(sell)})
+    _live_inner(monkeypatch, buys + [buy * D("0.74")], sells)
+    loop = _loop(monkeypatch)
+
+    result = loop._close_gap_cycle(_confidence(), now=NOW)
+
+    assert result["requote_sides"] == ["buy"]
+
+
+def test_a_price_between_rungs_is_not_at_target(monkeypatch):
+    _cfg(monkeypatch)
+    _ladder_cfg(monkeypatch)
+    buy, _sell = _targets("0.5")
+    rungs = bot_loop.BotLoop._close_gap_inner_rungs("buy", buy)
+    between = (rungs[1] + rungs[2]) / 2
+    assert bot_loop.BotLoop._close_gap_live_at_target(rungs, buy, "buy")
+    assert not bot_loop.BotLoop._close_gap_live_at_target([between], buy, "buy")
+
+
+def _drift_loop(monkeypatch, severity_name):
+    from reaction_strategy import RequoteSeverity
+
+    loop = _loop(monkeypatch)
+    loop._last_quoted_price = {"buy": D("0.00007130"), "sell": D("0.00014000")}
+    loop._last_quoted_plain_mid = {"buy": D("0"), "sell": D("0")}
+    loop._ladder_grid_mid = {}
+    loop._ladder_anchor_plain_mid = {}
+    loop._probe_state = {}
+    loop._recent_same_price_shock_requote_guard = lambda side, mid: None
+    severity = getattr(RequoteSeverity, severity_name)
+    loop.offer_manager.should_requote_graduated = (
+        lambda side, mid, last: severity if side == "buy" else RequoteSeverity.NONE
+    )
+    loop._close_gap_engaged = lambda: True
+    loop._handle_close_gap_requotes = lambda *a, **k: None
+    loop.amm_monitor = SimpleNamespace(notify_quoted_price=lambda *a: None)
+    return loop
+
+
+def test_an_inner_drift_requote_leaves_an_at_target_inner_tier_alone(monkeypatch):
+    # Live 2026-11-24 07:44: a 0.6% move of the outside bid edge requoted the
+    # inner buys, which Close the Gap had already priced, at the same prices.
+    _store(monkeypatch)
+    _cfg(monkeypatch)
+    _ladder_cfg(monkeypatch)
+    buy, sell = _targets("0.5")
+    _live_inner(
+        monkeypatch,
+        bot_loop.BotLoop._close_gap_inner_rungs("buy", buy),
+        bot_loop.BotLoop._close_gap_inner_rungs("sell", sell),
+    )
+    events = []
+    monkeypatch.setattr(
+        bot_loop, "log_event", lambda level, event, *_a, **_k: events.append(event)
+    )
+    loop = _drift_loop(monkeypatch, "INNER")
+    loop._close_gap_targets = {"buy": buy, "sell": sell}
+
+    loop._handle_requoting(D("0.00007172"), {"b1"}, {"s1"})
+
+    assert loop.offer_manager.requotes == []
+    assert "requote_inner_left_to_close_gap" in events
+    assert loop._last_quoted_price["buy"] == D("0.00007172")
+
+
+def test_an_inner_mid_drift_requote_still_moves_the_mid_tier(monkeypatch):
+    _store(monkeypatch)
+    _cfg(monkeypatch)
+    _ladder_cfg(monkeypatch)
+    buy, sell = _targets("0.5")
+    _live_inner(
+        monkeypatch,
+        bot_loop.BotLoop._close_gap_inner_rungs("buy", buy),
+        bot_loop.BotLoop._close_gap_inner_rungs("sell", sell),
+    )
+    loop = _drift_loop(monkeypatch, "INNER_MID")
+    loop._close_gap_targets = {"buy": buy, "sell": sell}
+
+    loop._handle_requoting(D("0.00007172"), {"b1"}, {"s1"})
+
+    assert len(loop.offer_manager.requotes) == 1
+    side, _price, kwargs = loop.offer_manager.requotes[0]
+    assert side == "buy"
+    assert kwargs["allowed_tiers"] == {"mid"}
+
+
+def test_an_inner_drift_requote_still_runs_when_the_inner_tier_is_off_target(
+    monkeypatch,
+):
+    _store(monkeypatch)
+    _cfg(monkeypatch)
+    _ladder_cfg(monkeypatch)
+    buy, sell = _targets("0.5")
+    _live_inner(monkeypatch, [buy * D("0.74")], [sell])
+    loop = _drift_loop(monkeypatch, "INNER")
+    loop._close_gap_targets = {"buy": buy, "sell": sell}
+
+    loop._handle_requoting(D("0.00007172"), {"b1"}, {"s1"})
+
+    assert len(loop.offer_manager.requotes) == 1
+    assert loop.offer_manager.requotes[0][2]["allowed_tiers"] == {"inner"}
