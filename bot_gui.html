@@ -31542,7 +31542,11 @@
                 _setSageRestartUi(false);
             }
 
-            const message = String((result && (result.message || result.error)) || 'Sage restart did not finish.');
+            // Plain words only: a bare code (e.g. rate_limited) is not shown as the message.
+            const message = String((result && result.message)
+                || (result && result.error === 'rate_limited'
+                    ? 'Too many requests. Wait a moment, then try Restart Sage again.'
+                    : 'Sage restart did not finish. Check the logs.'));
             if (result && result.success) {
                 _updateSageNotRespondingHint(true);
                 showToast(message, 'success', 6000);

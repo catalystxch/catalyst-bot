@@ -119,11 +119,24 @@ def wallet_effect_in_flight() -> Optional[str]:
         return "SAFETY_STATE_UNAVAILABLE"
     if snapshot.get("unresolved"):
         return "UNRESOLVED_OPERATIONS"
+    # Subprocess workers (Coin Prep) act under a delegation, not an
+    # in-process permit, so the exclusive fence cannot see them.
+    try:
+        runtime_getter = getattr(mutation_gate, "current_runtime", None)
+        runtime = runtime_getter() if callable(runtime_getter) else None
+        run_id = getattr(runtime, "run_id", None) if runtime is not None else None
+        if database.count_live_worker_delegations(parent_run_id=run_id) > 0:
+            return "WORKER_DELEGATION_ACTIVE"
+    except Exception:
+        return "SAFETY_STATE_UNAVAILABLE"
     return None
 
 
 def check_restart_allowed(
-    bot: Any, *, settlement_active: Optional[Callable[[], bool]] = None
+    bot: Any,
+    *,
+    settlement_active: Optional[Callable[[], bool]] = None,
+    worker_active: Optional[Callable[[], bool]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Return a refusal payload, or None when a restart may proceed."""
     wallet_type = os.getenv("WALLET_TYPE", "sage").lower().strip()
@@ -147,6 +160,17 @@ def check_restart_allowed(
             "CATalyst is still confirming wallet actions from the last session. "
             "Wait for that to finish, then restart Sage.",
             reason="STARTUP_CONFIRMING",
+        )
+    try:
+        worker_running = bool(worker_active()) if worker_active else False
+    except Exception:
+        worker_running = True
+    if worker_running:
+        return _refusal(
+            "wallet_action_in_flight",
+            "Coin Prep is still working on your wallet. Wait for it to finish "
+            "(or cancel it), then restart Sage.",
+            reason="COIN_PREP_RUNNING",
         )
     reason = wallet_effect_in_flight()
     if reason:
@@ -211,6 +235,31 @@ def _pid_alive(pid: int) -> bool:
         return False
 
 
+def windows_sage_running(run: Optional[Callable[..., Any]] = None) -> Optional[bool]:
+    """True/False when tasklist answers clearly, None when it cannot be read.
+
+    ``sage_node._is_sage_process_running`` folds every error into False, which
+    is fine for a startup hint but would let a restart mistake a slow or
+    failing tasklist for "Sage has closed" and launch on top of a hung Sage.
+    """
+    if run is None:
+        run = subprocess.run
+    try:
+        result = run(
+            ["tasklist", "/FI", f"IMAGENAME eq {SAGE_IMAGE_NAME}", "/NH"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            **hidden_subprocess_kwargs(),
+        )
+    except Exception:
+        return None
+    if getattr(result, "returncode", 1) != 0:
+        return None
+    output = str(getattr(result, "stdout", "") or "").lower()
+    return SAGE_IMAGE_NAME in output
+
+
 def stop_sage_process(
     *,
     timeout_s: float = DEFAULT_STOP_TIMEOUT_S,
@@ -229,7 +278,9 @@ def stop_sage_process(
     if sys.platform == "win32":
 
         def gone() -> bool:
-            return not sage_node._is_sage_process_running()
+            # Only a definite "not running" counts; an unreadable process list
+            # must never be taken as proof that Sage has closed.
+            return windows_sage_running(run) is False
 
         if gone():
             return True
@@ -323,14 +374,51 @@ def wait_for_rpc_ready(
     return None
 
 
+# Startup phase seen before this restart touched it (None = untouched).
+_phase_before_restart: Optional[str] = None
+
+
 def _set_startup_phase(phase: str) -> None:
+    global _phase_before_restart
     import sage_node
 
     try:
         with sage_node._phase_lock:
+            if _phase_before_restart is None:
+                _phase_before_restart = str(sage_node._sage_startup_phase or "")
             sage_node._sage_startup_phase = phase
     except Exception:
         pass
+
+
+def _restore_startup_phase() -> None:
+    """Put back the phase from before the restart after a failed attempt.
+
+    A sticky "error" would outlive the problem: if the operator then reopens
+    Sage by hand, ``get_startup_status`` would keep reporting an error and
+    mid-session recovery (which keys off "ready") would stop working. The
+    prior "ready" is safe because ``get_startup_status`` checks reachability
+    live and reports an unreachable wallet as connecting.
+    """
+    global _phase_before_restart
+    import sage_node
+
+    prior = _phase_before_restart
+    _phase_before_restart = None
+    if prior is None:
+        return
+    try:
+        with sage_node._phase_lock:
+            sage_node._sage_startup_phase = prior
+    except Exception:
+        pass
+
+
+def _finish_startup_phase(phase: str) -> None:
+    """Set the final phase of a restart that changed the wallet session."""
+    global _phase_before_restart
+    _set_startup_phase(phase)
+    _phase_before_restart = None
 
 
 # ---------------------------------------------------------------------------
@@ -343,6 +431,7 @@ def restart_sage(
     bot: Any = None,
     ensure_runtime: Optional[Callable[[], None]] = None,
     settlement_active: Optional[Callable[[], bool]] = None,
+    worker_active: Optional[Callable[[], bool]] = None,
     on_success: Optional[Callable[[], None]] = None,
     stop_timeout_s: float = DEFAULT_STOP_TIMEOUT_S,
     graceful_stop_s: float = DEFAULT_GRACEFUL_STOP_S,
@@ -366,6 +455,7 @@ def restart_sage(
             bot=bot,
             ensure_runtime=ensure_runtime,
             settlement_active=settlement_active,
+            worker_active=worker_active,
             on_success=on_success,
             stop_timeout_s=stop_timeout_s,
             graceful_stop_s=graceful_stop_s,
@@ -390,6 +480,7 @@ def restart_sage(
         return result
     except Exception:
         slog("SAGE", "Sage restart raised unexpectedly", level="error")
+        _restore_startup_phase()
         _set_status(
             "failed",
             "Sage restart hit an unexpected error. Check the logs.",
@@ -409,6 +500,7 @@ def _restart_locked(
     bot,
     ensure_runtime,
     settlement_active,
+    worker_active,
     on_success,
     stop_timeout_s,
     graceful_stop_s,
@@ -423,7 +515,9 @@ def _restart_locked(
         log_event("info", "sage_restart_refused", message)
         return _refusal(error, message, refused=True, **extra)
 
-    blocked = check_restart_allowed(bot, settlement_active=settlement_active)
+    blocked = check_restart_allowed(
+        bot, settlement_active=settlement_active, worker_active=worker_active
+    )
     if blocked:
         log_event("info", "sage_restart_refused", blocked["message"])
         blocked["refused"] = True
@@ -492,7 +586,9 @@ def _restart_locked(
             )
 
         # Re-check under the fence: nothing may have started meanwhile.
-        blocked = check_restart_allowed(bot, settlement_active=settlement_active)
+        blocked = check_restart_allowed(
+            bot, settlement_active=settlement_active, worker_active=worker_active
+        )
         if blocked:
             log_event("info", "sage_restart_refused", blocked["message"])
             blocked["refused"] = True
@@ -512,7 +608,7 @@ def _restart_locked(
             sleep=sleep,
             monotonic=monotonic,
         ):
-            _set_startup_phase("error")
+            _restore_startup_phase()
             log_event("warning", "sage_restart", "Sage did not close in time")
             return _refusal(
                 "sage_stop_timeout",
@@ -522,7 +618,7 @@ def _restart_locked(
 
         _set_status("starting")
         if not sage_node._launch_sage_exe(exe_path):
-            _set_startup_phase("error")
+            _restore_startup_phase()
             return _refusal(
                 "sage_launch_failed",
                 "Sage closed, but CATalyst could not reopen it. Open Sage by hand.",
@@ -537,7 +633,7 @@ def _restart_locked(
             monotonic=monotonic,
         )
         if identity is None:
-            _set_startup_phase("error")
+            _restore_startup_phase()
             log_event(
                 "warning",
                 "sage_restart",
@@ -558,7 +654,9 @@ def _restart_locked(
         _set_status("logging_in")
         _set_startup_phase("starting")
         if not sage_node._log_in_fingerprint(fingerprint):
-            _set_startup_phase("error")
+            # Sage is up but on the wrong key: ask for the wallet again rather
+            # than claim "ready" (mid-session recovery would adopt that key).
+            _finish_startup_phase("waiting_fingerprint")
             return _refusal(
                 "sage_login_failed",
                 "Sage is answering again, but CATalyst could not sign back in to "
@@ -571,14 +669,14 @@ def _restart_locked(
             monotonic=monotonic,
         )
         if identity is None or str(identity.get("fingerprint") or "") != fingerprint:
-            _set_startup_phase("error")
+            _finish_startup_phase("waiting_fingerprint")
             return _refusal(
                 "sage_login_failed",
                 "Sage is answering again, but it is not on your wallet. "
                 "Pick your wallet again.",
             )
 
-    _set_startup_phase("ready")
+    _finish_startup_phase("ready")
     if on_success is not None:
         try:
             on_success()

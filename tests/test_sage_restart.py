@@ -16,147 +16,25 @@ import sage_node
 import sage_restart
 import wallet
 
+from sage_restart_fakes import FINGERPRINT, _FakeClock, install_harness, run_restart
+
 ROOT = Path(__file__).resolve().parents[1]
-FINGERPRINT = "1234567890"
-
-
-class _FakeClock:
-    """Deterministic monotonic clock advanced only by sleep()."""
-
-    def __init__(self):
-        self.now = 0.0
-        self.sleeps = []
-
-    def monotonic(self):
-        return self.now
-
-    def sleep(self, seconds):
-        self.sleeps.append(seconds)
-        self.now += seconds
-
-
-class _FakeGate:
-    MutationBlocked = mutation_gate.MutationBlocked
-
-    def __init__(self, *, enter_reason=None, exclusive_reason=None):
-        self.calls = []
-        self.enter_reason = enter_reason
-        self.exclusive_reason = exclusive_reason
-        self.active = set()
-
-    def enter_mutation(self, operation):
-        self.calls.append(("enter", operation))
-        if self.enter_reason:
-            raise mutation_gate.MutationBlocked(self.enter_reason, operation)
-        self.active.add("permit-1")
-        return "permit-1"
-
-    def acquire_exclusive_mutation(self, permit, operation, *, timeout_seconds):
-        self.calls.append(("exclusive", permit, operation))
-        if self.exclusive_reason:
-            raise mutation_gate.MutationBlocked(self.exclusive_reason, operation)
-        return True
-
-    def exit_mutation(self, permit):
-        self.calls.append(("exit", permit))
-        self.active.discard(permit)
-        return True
-
-
-class _FakeSage:
-    """Fake Sage process + RPC. Records every lifecycle call in order."""
-
-    def __init__(self, clock, *, exits_on_graceful=True, rpc_ready_after_s=3.0):
-        self.clock = clock
-        self.events = []
-        self.running = True
-        self.exits_on_graceful = exits_on_graceful
-        self.rpc_ready_after_s = rpc_ready_after_s
-        self.launched_at = None
-        self.identity_fingerprint = int(FINGERPRINT)
-
-    # subprocess.run replacement for taskkill
-    def run(self, cmd, **_kwargs):
-        self.events.append(("taskkill", tuple(cmd)))
-        if "/F" in cmd or self.exits_on_graceful:
-            self.running = False
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
-
-    def is_running(self):
-        return self.running
-
-    def launch(self, exe_path):
-        self.events.append(("launch", exe_path))
-        self.running = True
-        self.launched_at = self.clock.now
-        return True
-
-    def identity(self):
-        if (
-            self.launched_at is None
-            or self.clock.now - self.launched_at < self.rpc_ready_after_s
-        ):
-            return {"success": False, "error": "identity_lookup_failed"}
-        return {"success": True, "fingerprint": self.identity_fingerprint}
 
 
 @pytest.fixture
 def harness(monkeypatch, tmp_path):
-    clock = _FakeClock()
-    sage = _FakeSage(clock)
-    gate = _FakeGate()
-    exe = tmp_path / "sage-tauri.exe"
-    exe.write_text("")
-
-    snapshot = {
-        "latch": {"state": "resolved", "blocking_operation_ids_json": "[]"},
-        "unresolved": [],
-        "lease": {"active": 1},
-        "delegation": None,
-    }
-    harness = SimpleNamespace(
-        clock=clock, sage=sage, gate=gate, exe=str(exe), snapshot=snapshot, logins=[]
+    return install_harness(
+        monkeypatch,
+        tmp_path,
+        sage_restart=sage_restart,
+        sage_node=sage_node,
+        wallet=wallet,
+        mutation_gate=mutation_gate,
     )
-
-    monkeypatch.setenv("WALLET_TYPE", "sage")
-    monkeypatch.setenv("SAGE_EXE_PATH", str(exe))
-    monkeypatch.setattr(sage_restart.sys, "platform", "win32")
-    monkeypatch.setattr(sage_restart, "mutation_gate", gate)
-    monkeypatch.setattr(
-        sage_restart.database,
-        "get_mutation_authorization_snapshot",
-        lambda read_only=False: harness.snapshot,
-    )
-    monkeypatch.setattr(sage_restart.subprocess, "run", sage.run)
-    monkeypatch.setattr(sage_restart, "log_event", lambda *a, **k: None)
-    monkeypatch.setattr(sage_node, "_selected_fingerprint", FINGERPRINT)
-    monkeypatch.setattr(sage_node, "_is_sage_process_running", sage.is_running)
-    monkeypatch.setattr(sage_node, "_launch_sage_exe", sage.launch)
-
-    def fake_login(fp):
-        harness.logins.append(fp)
-        sage.identity_fingerprint = int(fp)
-        return True
-
-    monkeypatch.setattr(sage_node, "_log_in_fingerprint", fake_login)
-    monkeypatch.setattr(wallet, "get_wallet_identity", sage.identity)
-    monkeypatch.setattr(
-        wallet,
-        "validate_runtime_target_fingerprint",
-        lambda fp: {"success": True, "fingerprint": fp},
-    )
-    return harness
 
 
 def _restart(harness, **kwargs):
-    params = dict(
-        bot=SimpleNamespace(is_running=lambda: False),
-        sleep=harness.clock.sleep,
-        monotonic=harness.clock.monotonic,
-        poll_interval_s=1.0,
-    )
-    params.update(kwargs)
-    return sage_restart.restart_sage(**params)
+    return run_restart(sage_restart, harness, **kwargs)
 
 
 def _touched_sage(harness):
@@ -372,7 +250,10 @@ def test_rpc_ready_wait_times_out_cleanly(harness):
     assert harness.clock.now <= 6.0 + 12.0 + 1.0
     assert harness.gate.calls[-1] == ("exit", "permit-1")
     assert harness.gate.active == set()
-    assert sage_node._sage_startup_phase == "error"
+    # No sticky "error": the pre-restart phase is back, so reopening Sage by
+    # hand recovers on its own (status reports an unreachable "ready" live).
+    assert sage_node._sage_startup_phase == "ready"
+    assert sage_restart._phase_before_restart is None
     status = sage_restart.get_status()
     assert status["phase"] == "failed"
     assert status["in_progress"] is False
@@ -383,9 +264,12 @@ def test_rpc_ready_wait_times_out_cleanly(harness):
 
 def test_stop_timeout_leaves_sage_alone_and_reports(harness, monkeypatch):
     # Sage ignores both the polite and the forced close.
-    monkeypatch.setattr(
-        sage_restart.subprocess, "run", lambda cmd, **_k: SimpleNamespace(returncode=1)
-    )
+    def stubborn(cmd, **_k):
+        if cmd[0] == "tasklist":
+            return SimpleNamespace(returncode=0, stdout="sage-tauri.exe 1", stderr="")
+        return SimpleNamespace(returncode=1, stdout="", stderr="")
+
+    monkeypatch.setattr(sage_restart.subprocess, "run", stubborn)
 
     result = _restart(harness, stop_timeout_s=8.0, graceful_stop_s=3.0)
 

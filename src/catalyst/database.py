@@ -34215,6 +34215,33 @@ def get_valid_worker_delegation(
     return dict(row) if row is not None else None
 
 
+def count_live_worker_delegations(
+    *, parent_run_id: Optional[str] = None, now: Any = None
+) -> int:
+    """Count active, unexpired worker delegations (read-only).
+
+    A live delegation means a subprocess worker (e.g. Coin Prep) may be
+    running wallet effects outside this process's mutation permits. With
+    ``parent_run_id`` only that run's delegations count: a dead run's worker
+    cannot act without its parent's lease.
+    """
+    at = _stability_timestamp_or_now(now, "now timestamp")
+    sql = (
+        "SELECT COUNT(*) FROM runtime_worker_delegations "
+        "WHERE state='active' AND expires_at>?"
+    )
+    params: tuple = (at,)
+    if parent_run_id is not None:
+        sql += " AND parent_run_id=?"
+        params = (at, str(parent_run_id))
+    conn = _stability_read_only_connection()
+    try:
+        row = conn.execute(sql, params).fetchone()
+        return int(row[0] or 0) if row is not None else 0
+    finally:
+        conn.close()
+
+
 def expire_worker_delegations(*, now: Any = None) -> int:
     at = _stability_timestamp_or_now(now, "now timestamp")
     conn = _stability_connection()

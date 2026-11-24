@@ -349,6 +349,11 @@ def api_sage_daemon_start():
         return api_server._api_exception(request.path)
 
 
+def _coin_prep_worker_alive() -> bool:
+    proc = getattr(api_server, "_coin_prep_proc", None)
+    return proc is not None and proc.poll() is None
+
+
 @bp.route("/api/sage/restart", methods=["POST"])
 def api_sage_restart():
     """Close Sage, reopen it with the same wallet, and wait until it answers.
@@ -366,6 +371,7 @@ def api_sage_restart():
             bot=api_server.bot,
             ensure_runtime=api_server._ensure_mutation_runtime,
             settlement_active=api_server.startup_settlement_active,
+            worker_active=_coin_prep_worker_alive,
             on_success=api_server.clear_balance_snapshot,
         )
         payload = {
