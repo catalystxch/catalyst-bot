@@ -2224,6 +2224,31 @@ def _format_amount_cat(mojos: int, decimals: int) -> str:
 
 
 
+def _only_cancels_block_wallet_changes() -> bool:
+    """True when every unresolved wallet operation is one of our cancels.
+
+    While the bot retires old offers one after another the safety gate is
+    closed almost continuously, each cancel prepared as the last confirms
+    (live 2026-11-25 20:13, 20:22, 20:31: each refused combine landed within
+    0.2s of a cancel being prepared).
+    """
+
+    try:
+        from database import get_unresolved_offer_operation_blockers
+
+        blockers = get_unresolved_offer_operation_blockers()
+    except Exception:
+        return False
+    if type(blockers) is not list or not blockers:
+        return False
+    return all(
+        type(row) is dict
+        and str(row.get("operation_id") or "").startswith("cancel:")
+        and row.get("outcome") in {"PREPARED", "CANCEL_SUBMITTED_UNCONFIRMED"}
+        for row in blockers
+    )
+
+
 def _combine_failure_log(name: str, result) -> tuple:
     """Return (level, event, message) for a combine the wallet refused.
 
@@ -2236,12 +2261,7 @@ def _combine_failure_log(name: str, result) -> tuple:
     error = str(result.get("error") or "Unknown")
     reason = str(result.get("reason") or "")
     if error == "Wallet mutation blocked by identity safety check":
-        try:
-            from bot_loop import BotLoop
-
-            waiting = bool(BotLoop._only_submitted_cancels_await_proof())
-        except Exception:
-            waiting = False
+        waiting = _only_cancels_block_wallet_changes()
         if waiting:
             return (
                 "info",
@@ -11297,6 +11317,7 @@ class CoinManager:
                         "remaining": len(durable_filtered_ids),
                     },
                 )
+            fenced_any = len(durable_filtered_ids) < len(filtered_ids)
             filtered_ids = durable_filtered_ids
             if len(filtered_ids) < 2:
                 log_event(
@@ -11305,6 +11326,11 @@ class CoinManager:
                     f"Consolidation skipped: only {len(filtered_ids)} "
                     f"coin(s) remain after protected-pool filter",
                 )
+                if fenced_any:
+                    # The fenced coins free up once their earlier wallet
+                    # effect settles; this is a wait, retried next top-up
+                    # (live 2026-11-25 20:31 logged it as two WARNINGs).
+                    self._last_consolidate_not_submitted = True
                 return False
 
             if get_wallet_type() != "sage":
