@@ -147,3 +147,66 @@ def test_watchdog_expects_close_gap_inner_overlap(monkeypatch):
         "extreme": 4,
     }
     assert captured["buy_tier_counts"]["inner"] == 7
+
+
+def test_auto_heal_cancels_only_offers_flagged_on_every_pass(monkeypatch):
+    """The streak counts passes per side and code, so a run of short-lived
+    states flagging different offers each pass reached the auto-heal threshold
+    and ShapeFix cancelled whatever that last pass named, healthy or not."""
+
+    passes = iter([["stuck", "a"], ["stuck", "b"], ["stuck", "c"]])
+
+    def run_periodic_audit(**_kwargs):
+        tids = next(passes)
+        return [
+            ladder_watchdog.Issue(
+                severity=ladder_watchdog.Severity.WARN,
+                code="ladder_size_taper_violated",
+                message="sell ladder has offers whose size does not match",
+                suggested_action="cancel",
+                details={"side": "sell", "violations": [], "trade_ids": tids},
+            )
+        ]
+
+    monkeypatch.setattr(database, "get_open_offers", lambda **_k: [])
+    monkeypatch.setattr(database, "get_locked_coins", lambda *_a, **_k: [])
+    monkeypatch.setattr(
+        bot_loop, "_get_wallet_confirmed_locked_coin_ids", lambda: set()
+    )
+    monkeypatch.setattr(ladder_watchdog, "run_periodic_audit", run_periodic_audit)
+    monkeypatch.setattr(config, "get_buy_tier_size_xch", lambda _tier: "1")
+    monkeypatch.setattr(config, "get_sell_tier_size_xch", lambda _tier: "1")
+
+    flows = []
+    loop = bot_loop.BotLoop.__new__(bot_loop.BotLoop)
+    loop.coin_manager = SimpleNamespace(
+        _lock=threading.Lock(),
+        _xch_total_coins=0,
+        _cat_total_coins=0,
+        _xch_coins=0,
+        _cat_coins=0,
+        _xch_locked_coins=0,
+        _cat_locked_coins=0,
+        _get_live_offer_targets=lambda: {"buy": 24, "sell": 24},
+    )
+    loop.fill_tracker = SimpleNamespace(_last_fill_time={})
+    loop._watchdog_post_fill_cooldown_secs = 60
+    loop._watchdog_violation_streaks = {}
+    loop._watchdog_persistence_threshold = 1
+    loop._watchdog_auto_heal_threshold = 3
+    loop._watchdog_auto_healed = set()
+    loop._watchdog_repeat_warning_interval = 12
+    loop.shape_fix_orchestrator = SimpleNamespace(
+        start_flow=lambda **kw: flows.append(kw) or {"accepted": True}
+    )
+    loop._event_bus = SimpleNamespace(
+        alert=lambda *a, **k: None, clear_alert=lambda *a, **k: None
+    )
+    loop._watchdog_active_alert_ids = set()
+    loop._loop_count = 10
+    loop._close_gap_engaged = lambda: False
+
+    for _ in range(3):
+        loop._run_ladder_watchdog()
+
+    assert [sorted(f["trade_ids"]) for f in flows] == [["stuck"]]

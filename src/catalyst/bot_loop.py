@@ -6513,8 +6513,14 @@ class BotLoop:
             seen_now.add((_side, issue.code))
         # Reset streaks for codes that did NOT recur
         stale_keys = [k for k in self._watchdog_violation_streaks if k not in seen_now]
+        # Offers flagged on every pass of each streak; auto-heal acts only on
+        # these, never on whatever the latest pass happened to name.
+        persistent_offenders = self.__dict__.setdefault(
+            "_watchdog_persistent_offenders", {}
+        )
         for k in stale_keys:
             self._watchdog_violation_streaks.pop(k, None)
+            persistent_offenders.pop(k, None)
 
         # Log each issue at the appropriate severity. The overnight
         # monitors grep for these codes and follow up.
@@ -6539,6 +6545,15 @@ class BotLoop:
             prev_streak = int(self._watchdog_violation_streaks.get(_streak_key, 0) or 0)
             new_streak = prev_streak + 1
             self._watchdog_violation_streaks[_streak_key] = new_streak
+            _flagged_now = {
+                str(t) for t in ((issue.details or {}).get("trade_ids") or []) if t
+            }
+            _flagged_before = persistent_offenders.get(_streak_key)
+            persistent_offenders[_streak_key] = (
+                _flagged_now
+                if prev_streak == 0 or _flagged_before is None
+                else _flagged_before & _flagged_now
+            )
 
             if new_streak < self._watchdog_persistence_threshold:
                 # First observation — likely a transient refill artefact.
@@ -6615,8 +6630,11 @@ class BotLoop:
                 #   * the issue has trade_ids we can act on
                 #   * the ShapeFixOrchestrator exists and isn't already busy
                 #   * we haven't already auto-healed this alert this session
+                heal_tids = [
+                    t for t in tids if t in persistent_offenders.get(_streak_key, set())
+                ]
                 if (
-                    has_targets
+                    heal_tids
                     and new_streak >= self._watchdog_auto_heal_threshold
                     and alert_id not in self._watchdog_auto_healed
                 ):
@@ -6625,7 +6643,7 @@ class BotLoop:
                         try:
                             outcome = orchestrator.start_flow(
                                 side=side,
-                                trade_ids=tids,
+                                trade_ids=heal_tids,
                                 alert_id=alert_id,
                             )
                             if outcome.get("accepted"):
@@ -6636,12 +6654,12 @@ class BotLoop:
                                     f"Auto-heal: {issue.code} on {side} "
                                     f"persisted {new_streak} passes — "
                                     f"ShapeFix flow started for "
-                                    f"{len(tids)} offer(s)",
+                                    f"{len(heal_tids)} offer(s)",
                                     data={
                                         "alert_id": alert_id,
                                         "flow_id": outcome.get("flow_id"),
                                         "side": side,
-                                        "trade_id_count": len(tids),
+                                        "trade_id_count": len(heal_tids),
                                         "streak": new_streak,
                                     },
                                 )
