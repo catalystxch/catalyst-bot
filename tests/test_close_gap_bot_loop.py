@@ -1424,3 +1424,25 @@ def test_an_inner_sell_that_spends_only_part_of_its_coin_is_not_flagged(monkeypa
     )
 
     assert not [i for i in result.issues if i.code == "ladder_size_taper_violated"]
+
+
+def test_a_requote_paused_on_its_staged_children_is_not_a_failure(monkeypatch):
+    # A forced requote whose staged children are still waiting to be seen
+    # returns refresh_paused with no offers. Treating that as a failed
+    # requote set the failure backoff, which cleared the force flag and
+    # blocked ladder refill on that side for 90s+.
+    loop = _zero_progress_loop(monkeypatch)
+    loop._force_requote = {"buy": True, "sell": False}
+    loop._requote_failure_backoff_until = {}
+    loop.offer_manager.result = {
+        "offers": [], "fully_replaced": False, "replaced_count": 0,
+        "target_count": 3, "original_target_count": 3,
+        "pending_cancel_count": 0, "failed_cancel_count": 0,
+        "tier_filter_drained": False, "refresh_paused": True,
+    }
+
+    loop._handle_requoting(D("0.00007200"), {"b1"}, {"s1"})
+
+    assert len(loop.offer_manager.requotes) == 1
+    assert not loop._requote_failure_backoff_until.get("buy")
+    assert loop._force_requote["buy"] is True

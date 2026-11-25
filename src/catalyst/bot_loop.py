@@ -14370,6 +14370,17 @@ class BotLoop:
                         self.__dict__.setdefault("_staged_requote_baseline", {})[
                             side
                         ] = (requote_mid, mid_price)
+                    elif requote_result.get("refresh_paused"):
+                        # Staged children are still becoming visible or their
+                        # parents' cancels are confirming. That is work in
+                        # progress, not a failed requote: a failure backoff
+                        # here cleared the force flag and blocked ladder
+                        # refill on this side for 90s+.
+                        log_event(
+                            "debug",
+                            "requote_waiting_on_staged_refresh",
+                            f"{side} requote waiting on its staged refresh",
+                        )
                     elif tier_filter_drained:
                         log_event(
                             "info",
