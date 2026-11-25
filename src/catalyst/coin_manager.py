@@ -2223,6 +2223,35 @@ def _format_amount_cat(mojos: int, decimals: int) -> str:
     return f"{Decimal(mojos) / scale:.2f}"
 
 
+
+def _combine_failure_log(name: str, result) -> tuple:
+    """Return (level, event, message) for a combine the wallet refused.
+
+    The safety gate refuses every wallet change while a submitted cancel is
+    confirming. A combine refused for that alone retries on a later top-up,
+    so it is a deferral, not a warning (live 2026-11-25 20:13).
+    """
+
+    result = result if isinstance(result, dict) else {}
+    error = str(result.get("error") or "Unknown")
+    reason = str(result.get("reason") or "")
+    if error == "Wallet mutation blocked by identity safety check":
+        try:
+            from bot_loop import BotLoop
+
+            waiting = bool(BotLoop._only_submitted_cancels_await_proof())
+        except Exception:
+            waiting = False
+        if waiting:
+            return (
+                "info",
+                f"consolidate_{name.lower()}_deferred",
+                "/combine deferred: wallet changes are paused while a submitted "
+                "cancel confirms; top-up retries later",
+            )
+    suffix = f" ({reason})" if reason else ""
+    return ("warning", f"consolidate_{name.lower()}_fail", f"/combine failed: {error}{suffix}")
+
 class CoinManager:
     """Manages coin health and preparation for offer creation.
 
@@ -11472,12 +11501,11 @@ class CoinManager:
                     return _TOPUP_PENDING
                 return True
             else:
-                error = (result or {}).get("error", "Unknown")
-                log_event(
-                    "warning",
-                    f"consolidate_{name.lower()}_fail",
-                    f"/combine failed: {error}",
-                )
+                level, event, message = _combine_failure_log(name, result)
+                log_event(level, event, message)
+                if event.endswith("_deferred"):
+                    # Nothing reached the wallet; callers retry next top-up.
+                    self._last_consolidate_not_submitted = True
                 return False
 
         except Exception as e:
