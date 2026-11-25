@@ -3982,7 +3982,19 @@ class BotLoop:
                 except (ArithmeticError, TypeError, ValueError):
                     size_cat = None
                 if size_cat is not None and size_cat.is_finite() and size_cat > 0:
-                    offer = {**offer, "size_xch": inner_xch * size_cat / target_cat}
+                    # A sell that spends its whole coin is judged by the coin;
+                    # one that spends only part of it (Sage returns change)
+                    # carries exactly the tier size. Keep whichever reading
+                    # fits, so only a coin wrong by both is flagged.
+                    by_coin = inner_xch * size_cat / target_cat
+                    try:
+                        raw = Decimal(str(offer.get("size_xch")))
+                    except (ArithmeticError, TypeError, ValueError):
+                        raw = None
+                    if raw is None or not raw.is_finite() or abs(
+                        by_coin - inner_xch
+                    ) < abs(raw - inner_xch):
+                        offer = {**offer, "size_xch": by_coin}
             out.append(offer)
         return out
 

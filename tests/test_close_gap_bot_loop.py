@@ -1399,3 +1399,28 @@ def test_a_requote_that_creates_offers_still_starts_the_settle_wait(monkeypatch)
     loop._handle_requoting(D("0.00007172"), {"b1"}, {"s1"})
 
     assert loop._last_bulk_create_time > 0
+
+
+def test_an_inner_sell_that_spends_only_part_of_its_coin_is_not_flagged(monkeypatch):
+    # An inner sell near the edge spends exactly tier/price CAT and Sage
+    # returns the rest of the coin as change, so its CAT amount sits well
+    # below the prep coin size while its XCH value is exactly the tier size.
+    from ladder_watchdog import audit_ladder_shape
+
+    monkeypatch.setattr(
+        bot_loop, "_cat_prep_tier_sizes_mojos",
+        lambda: {"inner": 21596396}, raising=False,
+    )
+    monkeypatch.setattr(bot_loop.cfg, "CAT_DECIMALS", 3, raising=False)
+    loop = _sizing_loop(None)
+    edge_price = D("0.0001947")
+    offers = [_sell("inner", str(edge_price), str(D("3.0717") / edge_price))]
+
+    result = audit_ladder_shape(
+        side="sell",
+        offers=loop._close_gap_sell_sizes_by_prep_coin(offers, {"inner": D("3.0717")}),
+        tier_sizes_xch={"inner": D("3.0717")},
+        tier_counts={"inner": 1, "mid": 0, "outer": 0, "extreme": 0},
+    )
+
+    assert not [i for i in result.issues if i.code == "ladder_size_taper_violated"]
