@@ -1299,15 +1299,32 @@ def _sell(tier, price, size_cat):
             "size_xch": size_cat * price, "trade_id": f"{tier}-{price}"}
 
 
-def test_close_gap_inner_sells_are_valued_at_the_sell_edge():
+def test_without_a_prep_coin_size_offers_are_left_unchanged(monkeypatch):
+    monkeypatch.setattr(bot_loop, "_cat_prep_tier_sizes_mojos", lambda: {}, raising=False)
+    loop = _sizing_loop(None)
+    offers = [_sell("inner", "0.000121", "21596"), _sell("mid", "0.0002", "12800")]
+
+    assert loop._close_gap_sell_sizes_by_prep_coin(offers, {"inner": D("3.0717")}) == offers
+
+
+# Live 2026-11-25 18:05: the Dexie sell edge sat at ~0.000195 while inner CAT
+# coins are split for the normal ladder price (~0.000142), so valuing them at
+# the edge made every tier-correct inner sell look ~37% too big.
+
+
+def test_inner_sells_are_judged_against_the_coin_size_prep_makes(monkeypatch):
     from ladder_watchdog import audit_ladder_shape
 
-    edge = D("0.00014337")
-    loop = _sizing_loop(edge)
-    tier_cat = D("3.0717") / edge
-    offers = [_sell("inner", "0.000121", tier_cat), _sell("inner", "0.0001216", tier_cat)]
+    prep_cat_mojos = 21596396  # what coin prep splits for an inner sell coin
+    monkeypatch.setattr(
+        bot_loop, "_cat_prep_tier_sizes_mojos",
+        lambda: {"inner": prep_cat_mojos}, raising=False,
+    )
+    monkeypatch.setattr(bot_loop.cfg, "CAT_DECIMALS", 3, raising=False)
+    loop = _sizing_loop(D("0.0001947"))
+    offers = [_sell("inner", "0.0001210", "21596.396"), _sell("inner", "0.0001242", "21596.396")]
 
-    adjusted = loop._close_gap_sell_sizes_at_edge(offers)
+    adjusted = loop._close_gap_sell_sizes_by_prep_coin(offers, {"inner": D("3.0717")})
     result = audit_ladder_shape(
         side="sell",
         offers=adjusted,
@@ -1315,29 +1332,26 @@ def test_close_gap_inner_sells_are_valued_at_the_sell_edge():
         tier_counts={"inner": 2, "mid": 0, "outer": 0, "extreme": 0},
     )
 
-    assert all(o["size_xch"] == tier_cat * edge for o in adjusted)
     assert not [i for i in result.issues if i.code == "ladder_size_taper_violated"]
 
 
-def test_a_really_wrong_sized_inner_sell_coin_is_still_flagged():
+def test_an_inner_sell_coin_far_from_the_prep_size_is_still_flagged(monkeypatch):
     from ladder_watchdog import audit_ladder_shape
 
-    edge = D("0.00014337")
-    loop = _sizing_loop(edge)
-    misfit_cat = D("2.0") / edge  # a coin a third too small
+    monkeypatch.setattr(
+        bot_loop, "_cat_prep_tier_sizes_mojos",
+        lambda: {"inner": 21596396}, raising=False,
+    )
+    monkeypatch.setattr(bot_loop.cfg, "CAT_DECIMALS", 3, raising=False)
+    loop = _sizing_loop(D("0.0001947"))
 
     result = audit_ladder_shape(
         side="sell",
-        offers=loop._close_gap_sell_sizes_at_edge([_sell("inner", "0.000121", misfit_cat)]),
+        offers=loop._close_gap_sell_sizes_by_prep_coin(
+            [_sell("inner", "0.0001210", "14000")], {"inner": D("3.0717")}
+        ),
         tier_sizes_xch={"inner": D("3.0717")},
         tier_counts={"inner": 1, "mid": 0, "outer": 0, "extreme": 0},
     )
 
     assert [i for i in result.issues if i.code == "ladder_size_taper_violated"]
-
-
-def test_without_a_sell_edge_offers_are_left_unchanged():
-    loop = _sizing_loop(None)
-    offers = [_sell("inner", "0.000121", "21596"), _sell("mid", "0.0002", "12800")]
-
-    assert loop._close_gap_sell_sizes_at_edge(offers) == offers

@@ -498,6 +498,17 @@ def _extract_wallet_balance_or_defer(raw):
     return bal
 
 
+
+def _cat_prep_tier_sizes_mojos() -> dict:
+    """CAT coin sizes coin prep splits per tier, from cached prices only."""
+    try:
+        from coin_manager import get_tier_sizes_mojos_from_cfg
+
+        return get_tier_sizes_mojos_from_cfg(is_cat=True, allow_fresh_price=False)
+    except Exception:
+        return {}
+
+
 class BotLoop:
     """Main bot orchestrator — runs one trading cycle per LOOP_SECONDS.
 
@@ -3932,26 +3943,39 @@ class BotLoop:
                 return True
         return False
 
-    def _close_gap_sell_sizes_at_edge(self, offers: list) -> list:
-        """Value Close the Gap inner sells at the price their coins were sized for.
+    def _close_gap_sell_sizes_by_prep_coin(
+        self, offers: list, tier_sizes_xch: Optional[dict] = None
+    ) -> list:
+        """Value Close the Gap inner sells by the coin size prep made for them.
 
-        A sell offer carries its whole CAT coin. Inner CAT coins are split
-        for the tier's XCH size at the normal sell edge, so when Close the
-        Gap reprices them lower their XCH value drops by the same fraction.
-        The watchdog compared that XCH value against the tier size, flagged
-        every inner sell as a misfit coin, and its auto-heal then cancelled
-        them (live 2026-11-24 22:18, with no inner CAT coins to replace
-        them). Valuing the CAT amount at the edge still flags a coin that
-        really is the wrong size.
+        A sell offer carries its whole CAT coin, so when Close the Gap
+        reprices an inner sell its XCH value moves with the price while the
+        coin stays the size coin prep split it to. The watchdog compared
+        that XCH value with the tier size and called tier-correct coins
+        misfits (live 2026-11-24 22:18, and again 2026-11-25 18:05 when the
+        Dexie sell edge sat far above the price coins are split for). Scale
+        the tier size by how the coin's CAT amount compares with the prep
+        target instead, so only a coin that really is the wrong size drifts.
         """
-        edge = (getattr(self.offer_manager, "_thin_market_edges", None) or {}).get(
-            "sell"
-        )
+        inner_xch = (tier_sizes_xch or {}).get("inner")
         try:
-            edge = Decimal(str(edge)) if edge is not None else None
+            inner_xch = Decimal(str(inner_xch)) if inner_xch is not None else None
+            target_mojos = (_cat_prep_tier_sizes_mojos() or {}).get("inner")
+            target_cat = (
+                Decimal(int(target_mojos))
+                / (Decimal(10) ** int(getattr(cfg, "CAT_DECIMALS", 3)))
+                if target_mojos
+                else None
+            )
         except (ArithmeticError, TypeError, ValueError):
-            edge = None
-        if edge is None or not edge.is_finite() or edge <= 0:
+            return offers
+        if (
+            inner_xch is None
+            or target_cat is None
+            or not inner_xch.is_finite()
+            or inner_xch <= 0
+            or target_cat <= 0
+        ):
             return offers
         out = []
         for offer in offers or []:
@@ -3961,7 +3985,7 @@ class BotLoop:
                 except (ArithmeticError, TypeError, ValueError):
                     size_cat = None
                 if size_cat is not None and size_cat.is_finite() and size_cat > 0:
-                    offer = {**offer, "size_xch": size_cat * edge}
+                    offer = {**offer, "size_xch": inner_xch * size_cat / target_cat}
             out.append(offer)
         return out
 
@@ -6343,7 +6367,9 @@ class BotLoop:
                 sell_counts["inner"] = int(sell_counts.get("inner", 0) or 0) + max(
                     0, int(self._close_gap_overlapping_inner("sell") or 0)
                 )
-                offers_sell = self._close_gap_sell_sizes_at_edge(offers_sell)
+                offers_sell = self._close_gap_sell_sizes_by_prep_coin(
+                    offers_sell, sell_sizes
+                )
         except Exception:
             pass
 
