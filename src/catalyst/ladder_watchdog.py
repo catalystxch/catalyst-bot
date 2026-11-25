@@ -175,13 +175,13 @@ def audit_ladder_shape(
         tier = _normalise_tier(offer.get("tier"))
         if tier:
             tier_label_counts[tier] += 1
-    expected_label_counts = {t: int(tier_counts.get(t, 0) or 0) for t in tier_order}
     labelled_offer_count = sum(tier_label_counts.values())
     all_offers_have_valid_tiers = labelled_offer_count == len(sorted_offers)
-    labels_within_config = all(
-        tier_label_counts[t] <= expected_label_counts[t] for t in tier_order
-    )
-    use_offer_tiers = all_offers_have_valid_tiers and labels_within_config
+    # A tier holding more labelled offers than tier_counts is a count
+    # question (a staged refresh child beside its parent, or a reduced live
+    # target), which Check 1 reports. It is no reason to drop the persisted
+    # labels and judge every offer against a tier guessed from price order.
+    use_offer_tiers = all_offers_have_valid_tiers
     result.summary["tier_source"] = "offer" if use_offer_tiers else "slot"
     result.summary["tier_label_counts"] = dict(tier_label_counts)
 
