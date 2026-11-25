@@ -2875,22 +2875,19 @@ class BotLoop:
         coins or wallet confirmation catch up.
         """
         targets = self._get_expected_offer_targets(mid_price)
-        try:
-            targets["buy"] = max(
-                0,
-                int(targets["buy"])
-                - int(self.offer_manager.get_suspended_slot_count("buy") or 0),
-            )
-        except Exception:
-            targets["buy"] = max(0, int(targets.get("buy", 0) or 0))
-        try:
-            targets["sell"] = max(
-                0,
-                int(targets["sell"])
-                - int(self.offer_manager.get_suspended_slot_count("sell") or 0),
-            )
-        except Exception:
-            targets["sell"] = max(0, int(targets.get("sell", 0) or 0))
+        current_counts = {"buy": current_buy_count, "sell": current_sell_count}
+        for side in ("buy", "sell"):
+            base = max(0, int(targets.get(side, 0) or 0))
+            try:
+                suspended = int(self.offer_manager.get_suspended_slot_count(side) or 0)
+            except Exception:
+                suspended = 0
+            # A suspended slot only lowers the target while it is empty. A
+            # staged refresh child that cannot find a coin suspends its slot
+            # while the offer it replaces stays live, so never cap the target
+            # below the offers already on the book.
+            live = min(base, max(0, int(current_counts[side] or 0)))
+            targets[side] = max(live, base - max(0, suspended))
 
         if not bool(getattr(cfg, "ADAPTIVE_LADDER_TARGETS", True)):
             self._last_adaptive_offer_targets = dict(targets)
