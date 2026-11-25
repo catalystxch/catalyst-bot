@@ -383,13 +383,51 @@ def test_release_clears_matching_local_fence_after_external_durable_resolution(
         resolved_at=clock(),
     )
     assert durable["resolved"] is True
+    # Diagnostics never change process state, so the fence still shows there.
+    assert gate.read_only_status().allowed is False
+
+    # The owner's own check sees the latch resolved with no blocker left and
+    # drops the mirrored fence (offer reconciliation resolves latches without
+    # calling release_resolved; live 2026-11-25 the fence otherwise stuck).
+    assert gate.status().allowed is True
+
+
+def test_a_mirrored_fence_clears_once_reconciliation_resolves_the_latch(
+    isolated_gate_database,
+):
+    """Live 2026-11-25 15:12: reconciliation resolved the durable latch and
+    the journal was clear, but the process fence refused every cycle."""
+    _path, clock = isolated_gate_database
+    gate = _gate(clock)
+    assert gate.acquire()["acquired"] is True
+    operation_id = "cancel:" + "5" * 64
+    _append_event(operation_id, blocks=True, suffix="unknown")
+    gate.trip("CANCEL_SUBMITTED_UNCONFIRMED", [operation_id])
     assert gate.status().allowed is False
 
-    released = gate.release_resolved(1, [operation_id])
+    # Still blocked while the latch and journal hold the unresolved cancel.
+    assert gate.status().allowed is False
 
-    assert released["released"] is True
-    assert released["reason"] == "released"
+    _append_event(operation_id, blocks=False, suffix="reconciled")
+    assert database.resolve_runtime_safety_latch(
+        expected_generation=1, resolved_operation_ids=[operation_id], resolved_at=clock()
+    )["resolved"]
+
     assert gate.status().allowed is True
+
+
+def test_a_terminal_process_fence_is_not_cleared_by_a_resolved_latch(
+    isolated_gate_database, monkeypatch
+):
+    _path, clock = isolated_gate_database
+    gate = _gate(clock)
+    assert gate.acquire()["acquired"] is True
+    gate._set_local_block("HEARTBEAT_FAILED", latch_generation=1)
+
+    status = gate.status()
+
+    assert status.allowed is False
+    assert status.reason_code == "HEARTBEAT_FAILED"
 
 
 def test_read_only_status_does_not_install_a_transient_durable_latch_fence(

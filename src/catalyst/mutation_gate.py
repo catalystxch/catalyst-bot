@@ -1778,6 +1778,20 @@ class MutationGate:
         if unresolved:
             return result("UNRESOLVED_OPERATIONS", "operation_journal")
         with self._lock:
+            if (
+                mirror_process_fence
+                and self._local_reason_code
+                and self._local_reason_code not in _TERMINAL_PROCESS_FENCES
+                and self._local_fence_covered_by(generation)
+            ):
+                # The fence mirrors a latch that is now durably resolved with
+                # no journal blocker left. Offer reconciliation resolves the
+                # latch in the database without calling release_resolved, so
+                # the fence otherwise stayed up and refused every mutation
+                # (live 2026-11-24 12:32 and 2026-11-25 15:12).
+                self._local_reason_code = ""
+                self._local_latch_generation = None
+                self._notified_stop_handler = None
             local_reason = self._local_reason_code
             expected_version = self._lease_version
         if local_reason:
