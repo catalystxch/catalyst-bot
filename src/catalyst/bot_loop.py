@@ -12920,7 +12920,8 @@ class BotLoop:
                     self.amm_monitor.notify_quoted_price(buy_q, sell_q)
                     self.coin_manager.snapshot_coins("emergency_requote")
                     self._emit_coin_update("emergency_requote")
-                    self._last_bulk_create_time = time.time()
+                    if new_offers:
+                        self._last_bulk_create_time = time.time()
 
                     # Only mark the cycle-requoted flag + clear the force
                     # flag when we actually made progress. If the emergency
@@ -14468,7 +14469,12 @@ class BotLoop:
                 # Coin snapshot after requote (old cancelled + new created)
                 self.coin_manager.snapshot_coins("offer_requoted")
                 self._emit_coin_update("offer_requoted")
-                self._last_bulk_create_time = time.time()
+                # Only new offers need the wallet-settle wait. A requote that
+                # created nothing (no spare coin for its tier) restarted the
+                # wait every cycle, so coin top-up never ran to make the coin
+                # it was waiting for (live 2026-11-25 18:27-19:18).
+                if new_offers:
+                    self._last_bulk_create_time = time.time()
 
         self._handle_close_gap_requotes(
             mid_price,

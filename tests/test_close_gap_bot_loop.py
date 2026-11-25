@@ -1355,3 +1355,47 @@ def test_an_inner_sell_coin_far_from_the_prep_size_is_still_flagged(monkeypatch)
     )
 
     assert [i for i in result.issues if i.code == "ladder_size_taper_violated"]
+
+
+# ---- A requote that creates nothing must not hold off coin top-up ----------
+# Live 2026-11-25 18:27-19:18: a mid sell drift requote found no spare mid CAT
+# coin and created nothing every cycle, but each attempt restarted the 90s
+# wallet-settle wait, so coin top-up never ran to make the coins it needed.
+
+
+def _zero_progress_loop(monkeypatch):
+    _store(monkeypatch)
+    _cfg(monkeypatch)
+    _ladder_cfg(monkeypatch)
+    buy, sell = _targets("0.5")
+    _live_inner(
+        monkeypatch,
+        bot_loop.BotLoop._close_gap_inner_rungs("buy", buy),
+        bot_loop.BotLoop._close_gap_inner_rungs("sell", sell),
+    )
+    loop = _drift_loop(monkeypatch, "INNER_MID")
+    loop._close_gap_targets = {"buy": buy, "sell": sell}
+    loop._emit_coin_update = lambda *a, **k: None
+    loop._last_bulk_create_time = 0
+    return loop
+
+
+def test_a_requote_that_creates_no_offers_leaves_the_settle_wait_alone(monkeypatch):
+    loop = _zero_progress_loop(monkeypatch)
+    loop.offer_manager.result = {
+        "offers": [], "replaced_count": 0, "target_count": 6,
+        "original_target_count": 7,
+    }
+
+    loop._handle_requoting(D("0.00007172"), {"b1"}, {"s1"})
+
+    assert len(loop.offer_manager.requotes) == 1
+    assert loop._last_bulk_create_time == 0
+
+
+def test_a_requote_that_creates_offers_still_starts_the_settle_wait(monkeypatch):
+    loop = _zero_progress_loop(monkeypatch)
+
+    loop._handle_requoting(D("0.00007172"), {"b1"}, {"s1"})
+
+    assert loop._last_bulk_create_time > 0
