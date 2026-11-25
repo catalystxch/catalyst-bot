@@ -1459,6 +1459,59 @@ def test_lineage_with_only_the_child_terminal_stays_pending(isolated_database):
     ) == ["swept-parent"]
 
 
+@pytest.mark.parametrize("outcome", ["EXPIRED_PROVEN"])
+def test_lineage_whose_parent_closed_on_its_own_is_no_longer_pending(
+    isolated_database, outcome
+):
+    """A parent that expires or fills before its cancel is sent can never get
+    a confirmed cancel, so the lineage could never commit and every requote on
+    that side waited on it forever, even across restarts."""
+    _bound_lineage()
+    _prove_terminal("swept-parent", outcome)
+
+    assert database.get_pending_refresh_lineage_parent_ids(
+        asset_id=_sha("asset-a"), side="buy", limit=8
+    ) == []
+
+
+def test_a_live_child_does_not_wait_for_a_parent_that_closed_on_its_own(
+    isolated_database, monkeypatch
+):
+    from offer_manager import OfferManager
+
+    database.init_database()
+    slot_key = f"ladder:{_sha('asset-a')}:buy:0"
+    for name in ("swept-parent", "swept-child"):
+        assert database.upsert_coin(
+            _sha(f"coin:{name}"), "xch", 100, tier="inner",
+            designation="tier_active", assigned_tier="inner", purpose="lifecycle",
+        )
+    _prepare("swept-parent", slot_key=slot_key, reserve_selected_coins=True)
+    _confirm("swept-parent", finalize_selected_coin_reservations=True)
+    _prepare(
+        "swept-child", slot_key=slot_key, parent_intent_id="swept-parent",
+        generation=1, reserve_selected_coins=True,
+    )
+    _confirm("swept-child", finalize_selected_coin_reservations=True)
+    database.bind_refresh_lineage("swept-parent", "swept-child")
+    database.record_offer_intent_visibility(
+        "swept-child", publication_identity="registry:swept-child"
+    )
+    _prove_terminal("swept-parent", "EXPIRED_PROVEN")
+    monkeypatch.setattr("offer_manager.cfg.CAT_ASSET_ID", _sha("asset-a"))
+    manager = OfferManager.__new__(OfferManager)
+    trips = []
+    manager._trip_refresh_lineage_latch = lambda **kw: trips.append(kw)
+    manager.cancel_offers = lambda ids, **_kw: {}
+
+    _parents, pause = manager._collect_staged_refresh_parents(
+        [{"trade_id": _sha("trade:swept-child")}], "buy"
+    )
+
+    assert pause is None
+    assert trips == []
+
+
 # ---- Stale-snapshot lineage latch (live 2026-11-20 03:41) ------------------
 
 

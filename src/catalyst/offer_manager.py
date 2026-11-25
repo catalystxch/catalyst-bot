@@ -744,6 +744,9 @@ class OfferManager:
                 if (
                     database.get_refresh_lineage_commit_for_child(intent["intent_id"])
                     is None
+                    and not database.refresh_parent_closed_without_cancel(
+                        intent["parent_intent_id"]
+                    )
                 ):
                     resume_actions.append(
                         ("wait", intent, "awaiting_parent_completion")

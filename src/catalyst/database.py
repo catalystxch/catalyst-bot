@@ -29924,6 +29924,46 @@ def commit_refresh_lineage_completion(parent_intent_id: str) -> Dict[str, Any]:
         conn.close()
 
 
+def refresh_parent_closed_without_cancel(parent_intent_id: str) -> bool:
+    """Whether a refresh parent expired or filled with no cancel of ours open.
+
+    Such a parent can never get a confirmed cancel, so its lineage can never
+    commit; its live child must not wait on it.
+    """
+
+    parent_id = _required_stability_text(parent_intent_id, "parent_intent_id")
+    conn = get_connection()
+    parent = conn.execute(
+        "SELECT lifecycle_state, sage_trade_id FROM offer_intents WHERE intent_id=?",
+        (parent_id,),
+    ).fetchone()
+    if parent is None or parent["lifecycle_state"] != "terminal":
+        return False
+    proven = conn.execute(
+        """
+        SELECT 1 FROM offer_operation_journal
+        WHERE intent_id=? AND operation_type='RECONCILE' AND phase='FINALIZED'
+          AND outcome IN ('FILLED_PROVEN','EXPIRED_PROVEN')
+        LIMIT 1
+        """,
+        (parent_id,),
+    ).fetchone()
+    if proven is None:
+        return False
+    trade_id = parent["sage_trade_id"]
+    if trade_id:
+        latest_cancel = conn.execute(
+            """
+            SELECT blocks_mutation FROM offer_operation_journal
+            WHERE operation_id=? ORDER BY sequence DESC LIMIT 1
+            """,
+            (f"cancel:{trade_id}",),
+        ).fetchone()
+        if latest_cancel is not None and int(latest_cancel["blocks_mutation"]) == 1:
+            return False
+    return True
+
+
 def get_pending_refresh_lineage_parent_ids(
     *, asset_id: str, side: str, limit: int = 64
 ) -> List[str]:
@@ -29972,6 +30012,28 @@ def get_pending_refresh_lineage_parent_ids(
               WHERE cj.intent_id=child.intent_id
                 AND cj.operation_type='RECONCILE' AND cj.phase='FINALIZED'
                 AND cj.outcome IN ('FILLED_PROVEN','CANCELLED_PROVEN','EXPIRED_PROVEN')
+            )
+          )
+          -- A parent that expired or filled on its own can never get a
+          -- confirmed cancel, so the lineage can never commit. Once nothing
+          -- of ours is still in flight against it there is nothing left to
+          -- protect, and holding it froze every requote on that side.
+          AND NOT (
+            parent.lifecycle_state='terminal'
+            AND EXISTS (
+              SELECT 1 FROM offer_operation_journal AS pj2
+              WHERE pj2.intent_id=parent.intent_id
+                AND pj2.operation_type='RECONCILE' AND pj2.phase='FINALIZED'
+                AND pj2.outcome IN ('FILLED_PROVEN','EXPIRED_PROVEN')
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM offer_operation_journal AS cj2
+              WHERE cj2.operation_id='cancel:' || parent.sage_trade_id
+                AND cj2.blocks_mutation=1
+                AND cj2.sequence=(
+                  SELECT MAX(cj3.sequence) FROM offer_operation_journal AS cj3
+                  WHERE cj3.operation_id=cj2.operation_id
+                )
             )
           )
         ORDER BY parent.updated_at, parent.intent_id
