@@ -2317,7 +2317,23 @@ def _startup_settlement_worker() -> None:
         time.sleep(_STARTUP_SETTLEMENT_RETRY_SECONDS)
         try:
             authorization = _initialize_startup_ownership(initialize_storage=False)
-        except Exception:
+        except Exception as exc:
+            import traceback
+
+            try:
+                from super_log import slog
+
+                slog(
+                    "SAFETY",
+                    "Startup settlement attempt raised; retrying",
+                    {
+                        "error": f"{type(exc).__name__}: {exc}",
+                        "traceback": traceback.format_exc()[-4000:],
+                    },
+                    level="warn",
+                )
+            except Exception:
+                pass
             authorization = {
                 "allowed": False,
                 "reason_code": "DURABLE_STATE_UNAVAILABLE",

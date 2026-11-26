@@ -31668,7 +31668,13 @@ def get_stability_startup_recovery_snapshot() -> Dict[str, Any]:
             "offer_fingerprint,publication_epoch,publisher,payload_json,state,"
             "attempt_count,claim_owner_run_id,claim_expires_at,next_attempt_at,"
             "last_error_json,queued_at,succeeded_at,terminal_at,updated_at "
-            "FROM publication_outbox ORDER BY queued_at,publication_id LIMIT ?",
+            "FROM publication_outbox "
+            # Terminal rows (succeeded/suppressed/failed) carry no recovery
+            # work.  Scanning them made the outbox's normal growth brick
+            # startup once it passed the row cap (live 2026-11-26: 4214 rows,
+            # 36 non-terminal -> "startup publication claim limit exceeded").
+            "WHERE state IN ('queued','claimed','retryable','unresolved') "
+            "ORDER BY queued_at,publication_id LIMIT ?",
             (_MAX_STARTUP_RECOVERY_ROWS + 1,),
         ).fetchall()
         if len(publication_rows) > _MAX_STARTUP_RECOVERY_ROWS:

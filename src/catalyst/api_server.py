@@ -2943,7 +2943,19 @@ def initialize_mutation_runtime(
                     acquire_lease=True,
                 )
                 _mutation_runtime.register_stop_handler(_mutation_stop_handler)
-            except Exception:
+            except Exception as exc:
+                import traceback
+
+                slog(
+                    "SAFETY",
+                    "Startup recovery check raised; startup stays blocked",
+                    {
+                        "check": checks[-1]["name"] if checks else None,
+                        "error": f"{type(exc).__name__}: {exc}",
+                        "traceback": traceback.format_exc()[-4000:],
+                    },
+                    level="warn",
+                )
                 result = _blocked_startup_recovery_status(
                     "DURABLE_STATE_UNAVAILABLE",
                     checks[-1]["name"] if checks else "startup_recovery",
