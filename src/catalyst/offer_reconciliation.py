@@ -56,6 +56,14 @@ _FILLED_STATUSES = frozenset(
 _CANCELLED_STATUSES = frozenset({3, "cancelled", "canceled"})
 _EXPIRED_STATUSES = frozenset({5, "expired"})
 _TERMINAL_STATUSES = _FILLED_STATUSES | _CANCELLED_STATUSES | _EXPIRED_STATUSES
+# Peer statuses consistent with one exact grouped cancel bundle.  Sage keeps
+# the terminal label ``expired`` when a cancel is submitted after the offer's
+# time bound, even though the bundle spends and returns its coin (the
+# post-expiry proof below accepts exactly that for the target member).  An
+# expired peer therefore does not contradict the bundle; its own coin must
+# still be spent by this exact transaction, which ``_cancel_proof`` requires
+# for every member.  Active or filled peers still contradict it.
+_BUNDLE_CANCELLED_STATUSES = _CANCELLED_STATUSES | _EXPIRED_STATUSES
 _MAX_EVIDENCE_AGE_SECONDS = 300
 _MAX_SOURCE_SKEW_SECONDS = 60
 _MAX_HISTORY_RECORDS = 4096
@@ -1219,7 +1227,7 @@ def _cancel_proof(
             return None
         if (
             trade_id != intent["sage_trade_id"]
-            and _status(matching[0].get("status")) not in _CANCELLED_STATUSES
+            and _status(matching[0].get("status")) not in _BUNDLE_CANCELLED_STATUSES
         ):
             return {"_conflict_reason": "CANCEL_COHORT_MEMBER_CONTRADICTION"}
         member_intent = {
@@ -1318,7 +1326,7 @@ def _cancel_proof(
         cancelled_trade_ids = {
             _hex_id(_first_present(row, "trade_id", "offer_id"))
             for row in offers
-            if _status(row.get("status")) in _CANCELLED_STATUSES
+            if _status(row.get("status")) in _BUNDLE_CANCELLED_STATUSES
         }
         for member in members:
             selected = [_hex_id(value) for value in member["selected_coin_ids"]]

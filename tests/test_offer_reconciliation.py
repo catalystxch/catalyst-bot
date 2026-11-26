@@ -1075,7 +1075,7 @@ def _grouped_cancel_contradiction_case(
     return context, evidence
 
 
-@pytest.mark.parametrize("sibling_status", [1, 4, 5])
+@pytest.mark.parametrize("sibling_status", [1, 4])
 def test_grouped_cancel_conflicts_with_non_cancelled_sibling_status(sibling_status):
     context, evidence = _grouped_cancel_contradiction_case(
         sibling_status=sibling_status
@@ -1085,6 +1085,42 @@ def test_grouped_cancel_conflicts_with_non_cancelled_sibling_status(sibling_stat
 
     assert result["classification"] == CONFLICT
     assert result["reason_code"] == "CANCEL_COHORT_MEMBER_CONTRADICTION"
+
+
+@pytest.mark.parametrize("sibling_status", [5, "expired"])
+def test_grouped_cancel_accepts_expired_sibling_spent_by_the_same_bundle(
+    sibling_status,
+):
+    """Sage labels an offer ``expired`` when its cancel lands after expiry.
+
+    The sibling's coin is spent and returned by this exact bundle, which is
+    the same proof the post-expiry rule accepts for the target member, so it
+    is not a contradiction (live 2026-11-26: two members stayed blocked).
+    """
+
+    context, evidence = _grouped_cancel_contradiction_case(
+        sibling_status=sibling_status
+    )
+
+    result = _classify(evidence, cancel_context=context)
+
+    assert result["classification"] == CANCELLED_PROVEN
+    assert result["reason_code"] == "EXACT_CANCEL_RETURN_PROOF"
+
+
+def test_grouped_cancel_expired_sibling_still_requires_its_coin_spent():
+    context, evidence = _grouped_cancel_contradiction_case(sibling_status=5)
+    transaction = evidence["transaction_history"]["records"][0]
+    transaction["spent"] = [
+        row for row in transaction["spent"] if row["coin_id"] != OTHER_COIN
+    ]
+    transaction["created"] = [
+        row for row in transaction["created"] if row["coin_id"] != OTHER_RETURN
+    ]
+
+    result = _classify(evidence, cancel_context=context)
+
+    assert result["classification"] != CANCELLED_PROVEN
 
 
 def test_grouped_cancel_conflicts_with_sibling_summary_not_bound_to_task4_facts():

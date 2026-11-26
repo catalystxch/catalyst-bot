@@ -6376,7 +6376,7 @@ def _submit_v2_sage_bulk_cohort(
         *,
         source_coin_ids,
         fee_coin_id,
-        fee_coin_ids,
+        fee_coin_ids=None,
         _identity_recheck=None,
     ):
         _identity_recheck("cancel_offers")
@@ -6657,3 +6657,231 @@ def test_v2_all_peer_rejection_checks_every_fee_coin_and_resolves(
     assert cohort.manager.reconcile_submitted_cancels_only() == 0
     assert requested and requested[0] == [*cohort.source_coin_ids, *fee_coin_ids]
     assert database.get_unresolved_offer_operation_blockers() == []
+
+
+def _submit_three_member_cohort_with_contract(monkeypatch, protocol, seed):
+    """Submit one 3-member native Sage cohort under the requested contract."""
+
+    if protocol == "v2":
+        # Three 0.0005 XCH coins: no single coin funds 3 members, all three do.
+        cohort = _submit_v2_sage_bulk_cohort(
+            monkeypatch,
+            member_count=3,
+            pool_coin_count=3,
+            pool_coin_amount=500_000_000,
+            submitted_transaction_id="1" * 64,
+            seed=seed,
+        )
+        fee_coin_ids = cohort.batch_effects[0]["fee_coin_ids"]
+        assert len(fee_coin_ids) == 3
+        return cohort, fee_coin_ids
+    cohort = _submit_v2_sage_bulk_cohort(
+        monkeypatch,
+        member_count=3,
+        pool_coin_count=1,
+        pool_coin_amount=1_000_000_000,
+        submitted_transaction_id="1" * 64,
+        seed=seed,
+    )
+    fee_coin_id = cohort.batch_effects[0]["fee_coin_id"]
+    assert fee_coin_id is not None
+    assert cohort.batch_effects[0]["fee_coin_ids"] is None
+    return cohort, [fee_coin_id]
+
+
+@pytest.mark.parametrize("protocol", ["v1", "v2"])
+@pytest.mark.parametrize(
+    "expired_index,presettled",
+    [(0, False), (1, False), (0, True)],
+    ids=["expired-first", "expired-second", "live-state-expired-already-settled"],
+)
+def test_post_expiry_member_does_not_strand_the_rest_of_its_bulk_cancel(
+    isolated_database,
+    monkeypatch,
+    protocol,
+    expired_index,
+    presettled,
+):
+    """Live 2026-11-26 07:10: one member of a 3-offer Sage bulk cancel had
+    expired before the cancel was submitted.  Sage keeps that offer labelled
+    ``expired`` even though the cancel bundle spent its coin, so it settled
+    through the post-expiry path while the other two members, spent in the
+    same block, stayed CANCEL_SUBMITTED_UNCONFIRMED and kept the latch set."""
+
+    cohort, fee_coin_ids = _submit_three_member_cohort_with_contract(
+        monkeypatch, protocol, f"post-expiry-{protocol}-{expired_index}"
+    )
+    trade_ids = cohort.trade_ids
+    evidence = _confirmed_sage_bulk_cancel_evidence(
+        trade_ids=trade_ids,
+        source_coin_ids=cohort.source_coin_ids,
+        fee_coin_id=fee_coin_ids[0],
+        fee_coin_ids=fee_coin_ids if protocol == "v2" else None,
+        fee_coin_amount=500_000_000,
+        transaction_id="",
+        spend_identity="sha256:" + "2" * 64,
+    )
+    offers = evidence["offer_history"]["records"]
+    offers[expired_index]["status"] = "expired"
+
+    def scoped_evidence(intent):
+        scoped = copy.deepcopy(evidence)
+        scoped["transaction_history"]["scope_selected_coin_ids"] = json.loads(
+            intent["selected_coin_ids_json"]
+        )
+        return scoped
+
+    monkeypatch.setattr(
+        offer_reconciliation, "load_authoritative_evidence", scoped_evidence
+    )
+    monkeypatch.setattr(
+        offer_reconciliation, "_clock_utc", lambda: evidence["observed_at"]
+    )
+    monkeypatch.setattr(offer_manager.cfg, "CANCEL_MAX_WAIT_SECS", 0)
+    monkeypatch.setattr(
+        mutation_gate,
+        "current_runtime",
+        lambda: SimpleNamespace(
+            release_resolved=lambda *_args, **_kwargs: {"released": True},
+            status=lambda: {"allowed": True},
+        ),
+    )
+
+    if presettled:
+        # Reproduce the stuck live journal: the expired member alone reached
+        # RECONCILED through EXACT_POST_EXPIRY_CANCEL_RETURN_PROOF while its
+        # two peers stayed CANCEL_SUBMITTED_UNCONFIRMED and blocking.
+        blockers = database.get_unresolved_offer_operation_blockers()
+        manifest = OfferManager._sage_bulk_cancel_manifest_for_blockers(blockers)
+        expired_member = manifest["members"][expired_index]
+        expired_evidence = scoped_evidence(
+            database.get_offer_intent(expired_member["intent_id"])
+        )
+        context = offer_reconciliation._derive_sage_bulk_cancel_context(
+            manifest,
+            [row["operation_id"] for row in blockers],
+            expired_evidence,
+            database_module=database,
+            observed_at=evidence["observed_at"],
+        )
+        assert context is not None
+        settled = offer_reconciliation.reconcile_offer(
+            expired_member["intent_id"],
+            evidence=expired_evidence,
+            cancel_context=context,
+            now=evidence["observed_at"],
+        )
+        assert settled["applied"] is True
+        assert [
+            row["operation_id"]
+            for row in database.get_unresolved_offer_operation_blockers()
+        ] == [member["operation_id"] for member in manifest["members"][1:]]
+
+    # Before the fix an expired first member settled alone (the live state)
+    # and an expired later member stranded the whole cohort.
+    assert OfferManager().reconcile_submitted_cancels_only(wait=False) == 0
+
+    assert database.get_unresolved_offer_operation_blockers() == []
+    assert database.get_runtime_safety_latch()["state"] == "resolved"
+    reasons = []
+    for trade_id in trade_ids:
+        assert database.get_offer(trade_id)["status"] == "cancelled"
+        record = database.get_authoritative_terminal_record(trade_id)
+        assert record["outcome"] == "CANCELLED_PROVEN"
+        events = database.get_offer_operation_events(f"cancel:{trade_id}")
+        assert events[-1]["phase"] == "RECONCILED"
+        assert events[-1]["outcome"] == "CANCEL_CONFIRMED"
+        intent = database.get_offer_intent_by_trade_id(trade_id)
+        reconcile = database.get_offer_operation_events(
+            f"reconcile:{intent['intent_id']}"
+        )[-1]
+        reasons.append(reconcile["reason_code"])
+    assert reasons == [
+        "EXACT_POST_EXPIRY_CANCEL_RETURN_PROOF"
+        if index == expired_index
+        else "EXACT_CANCEL_RETURN_PROOF"
+        for index in range(3)
+    ]
+
+
+@pytest.mark.parametrize("protocol", ["v1", "v2"])
+def test_expired_peer_still_needs_its_own_coin_spent_in_the_bundle(
+    isolated_database,
+    monkeypatch,
+    protocol,
+):
+    """Accepting an expired peer never relaxes the exact bundle spend set."""
+
+    cohort, fee_coin_ids = _submit_three_member_cohort_with_contract(
+        monkeypatch, protocol, f"post-expiry-unspent-{protocol}"
+    )
+    evidence = _confirmed_sage_bulk_cancel_evidence(
+        trade_ids=cohort.trade_ids,
+        source_coin_ids=cohort.source_coin_ids,
+        fee_coin_id=fee_coin_ids[0],
+        fee_coin_ids=fee_coin_ids if protocol == "v2" else None,
+        fee_coin_amount=500_000_000,
+        transaction_id="",
+        spend_identity="sha256:" + "2" * 64,
+    )
+    evidence["offer_history"]["records"][0]["status"] = "expired"
+    transaction = evidence["transaction_history"]["records"][0]
+    unspent_coin = cohort.source_coin_ids[0]
+    transaction["spent"] = [
+        row for row in transaction["spent"] if row["coin_id"] != unspent_coin
+    ]
+    blockers = database.get_unresolved_offer_operation_blockers()
+    manifest = OfferManager._sage_bulk_cancel_manifest_for_blockers(blockers)
+
+    assert (
+        offer_reconciliation._derive_sage_bulk_cancel_context(
+            manifest,
+            [row["operation_id"] for row in blockers],
+            evidence,
+            database_module=database,
+            observed_at=evidence["observed_at"],
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize("status", ["pending", "filled"])
+def test_active_or_filled_peer_still_contradicts_a_bulk_cancel(
+    isolated_database,
+    monkeypatch,
+    status,
+):
+    cohort, fee_coin_ids = _submit_three_member_cohort_with_contract(
+        monkeypatch, "v1", f"post-expiry-contradiction-{status}"
+    )
+    evidence = _confirmed_sage_bulk_cancel_evidence(
+        trade_ids=cohort.trade_ids,
+        source_coin_ids=cohort.source_coin_ids,
+        fee_coin_id=fee_coin_ids[0],
+        transaction_id="",
+        spend_identity="sha256:" + "2" * 64,
+    )
+    evidence["offer_history"]["records"][0]["status"] = status
+    blockers = database.get_unresolved_offer_operation_blockers()
+    manifest = OfferManager._sage_bulk_cancel_manifest_for_blockers(blockers)
+    assert manifest is not None
+    context_ids = [row["operation_id"] for row in blockers]
+    # Classify for member 2, whose own offer is cancelled; member 1 is the
+    # contradicting peer.
+    member = manifest["members"][1]
+    scoped = copy.deepcopy(evidence)
+    scoped["transaction_history"]["scope_selected_coin_ids"] = [
+        cohort.source_coin_ids[1]
+    ]
+
+    assert (
+        offer_reconciliation._derive_sage_bulk_cancel_context(
+            manifest,
+            context_ids,
+            scoped,
+            database_module=database,
+            observed_at=evidence["observed_at"],
+        )
+        is None
+    )
+    assert member["trade_id"] == cohort.trade_ids[1]
