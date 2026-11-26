@@ -6834,6 +6834,19 @@ class CoinManager:
                 # DON'T set _no_coins_backoff — this is temporary, not "no coins"
                 return
 
+            # ---- Late confirmation of an earlier submitted top-up ----
+            # The in-line wait after a submit is bounded (~2 min).  A block
+            # that lands later leaves the effect SUBMITTED_UNKNOWN and the
+            # safety latch tripped until restart recovery, refusing every new
+            # wallet effect (live 2026-11-26 13:57: a 14-input XCH absorb
+            # confirmed ~3 min after submit and stayed unresolved).  Re-check
+            # it here with the same exact post-view; defer this cycle while
+            # anything remains unproven rather than attempting effects the
+            # latch will refuse.
+            if wallet_backend == "sage" and not self._resolve_late_runtime_topups():
+                self._last_topup_time = time.time()
+                return
+
             # ---- Fresh coin inventory ----
             # Sage's selectable view can transiently include coins that are
             # already locked by offers.  The detailed owned view carries the
@@ -9572,6 +9585,109 @@ class CoinManager:
                 "catches up with chain state; checking the next refill path.",
             )
         return kept
+
+    def _resolve_late_runtime_topups(self) -> bool:
+        """Retry exact confirmation of submitted runtime top-ups.
+
+        Returns True when no runtime top-up remains unresolved.  Uses the
+        same ``_confirm_runtime_topup_prep`` proof as the in-line wait; the
+        owned view is narrowed to the operation's pre-view coins plus new
+        coins whose amounts equal a target output, so unrelated coins that
+        arrived since (fill change, deposits) cannot block an otherwise
+        exact match.  Ambiguous duplicates still fail closed.
+        """
+
+        try:
+            from types import SimpleNamespace
+
+            import database
+
+            pending = database.get_submitted_coin_prep_awaiting_confirmation()
+        except Exception as exc:
+            log_event(
+                "debug",
+                "topup_late_confirmation_read_failed",
+                f"Could not read submitted top-ups: {exc}",
+            )
+            return True
+        if not pending:
+            self._late_topup_deferral_logged = set()
+            return True
+        logged = getattr(self, "_late_topup_deferral_logged", None)
+        if not isinstance(logged, set):
+            logged = set()
+            self._late_topup_deferral_logged = logged
+        all_resolved = True
+        for item in pending:
+            operation_id = str(item.get("operation_id") or "")
+            try:
+                operation = database.get_coin_prep_operation_for_observation(
+                    operation_id
+                )
+                if operation.get("purpose") != "top_up":
+                    # Not a runtime top-up: leave it to its own recovery
+                    # owner, but still do not stack new effects on top.
+                    all_resolved = False
+                    continue
+                target = json.loads(operation["target_contract_json"])
+                prepared = json.loads(operation["prepared_evidence_json"])
+                wallet_type = str(target.get("wallet_type") or "")
+                wallet_id = (
+                    cfg.CAT_WALLET_ID if wallet_type == "cat" else cfg.WALLET_ID_XCH
+                )
+                owned_map = (
+                    self._get_owned_coin_amount_map(
+                        wallet_id,
+                        f"topup_late_confirm_{wallet_type}",
+                        require_complete=True,
+                    )
+                    or {}
+                )
+                pre_ids = {
+                    self._canonical_runtime_topup_coin_id(value)
+                    for value in prepared["pre_view_coin_ids"]
+                }
+                output_amounts = {
+                    int(output["amount_mojos"]) for output in target["outputs"]
+                }
+                narrowed = {
+                    coin_id: amount
+                    for coin_id, amount in owned_map.items()
+                    if self._canonical_runtime_topup_coin_id(coin_id) in pre_ids
+                    or amount in output_amounts
+                }
+                receipt = SimpleNamespace(operation=operation)
+                if narrowed and self._confirm_runtime_topup_prep(
+                    receipt, owned_map=narrowed
+                ):
+                    logged.discard(operation_id)
+                    if operation.get("operation_kind") == "combine":
+                        self._remember_absorbed_output_coins(receipt, narrowed)
+                    log_event(
+                        "info",
+                        "topup_late_confirmation_resolved",
+                        "Submitted top-up confirmed after the in-line wait; "
+                        "wallet reshaping resumes.",
+                        data={"operation_id": operation_id[:28]},
+                    )
+                    continue
+            except Exception as exc:
+                log_event(
+                    "debug",
+                    "topup_late_confirmation_error",
+                    f"Late top-up confirmation check failed: {exc}",
+                )
+            all_resolved = False
+            if operation_id not in logged:
+                logged.add(operation_id)
+                log_event(
+                    "info",
+                    "topup_late_confirmation_pending",
+                    "A submitted top-up is not yet proven on chain; new wallet "
+                    "reshaping waits for it.",
+                    data={"operation_id": operation_id[:28]},
+                )
+        return all_resolved
 
     def _remember_absorbed_output_coins(self, receipt, owned_map) -> None:
         """Mark coins created by a misfit absorption as internal, not deposits."""
