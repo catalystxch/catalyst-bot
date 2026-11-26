@@ -260,3 +260,54 @@ def test_workflow_exceeding_worker_batch_limit_is_refused_before_initial_effect(
     assert result["reason"] == "FEE_PREP_BATCH_LIMIT_EXCEEDED"
     assert result.get("preview_id") is None
     assert not any(utils._counts().values())
+
+
+def _fragmented_cat_ladder(staged, coin_count, amount):
+    """Distinct CAT tiers (no repeated sends) over many small CAT roots."""
+    for tier in ("INNER", "MID", "OUTER", "EXTREME"):
+        staged["config"].__dict__[f"SELL_{tier}_TIER_COUNT"] = 1
+    staged["add_cat_roots"]([amount] * coin_count)
+
+
+def test_fragmented_cat_preview_prices_every_later_cat_batch(staged):
+    """Live 2026-11-26: a fragmented CAT wallet needs several capped CAT batches.
+
+    90 x 300 CAT roots fund the 11,000 inner target in the exact first batch;
+    the simulated planner then needs one more 50-root CAT batch (with its own
+    XCH fee root) for the remaining tiers before the native stage.
+    """
+    _fragmented_cat_ladder(staged, 90, 300)
+    result = preview()
+    assert result["available"] is True and result["funded"] is True, result
+    assert [
+        (s["stage_id"], s["cost_kind"], s["transaction_count_max"])
+        for s in result["stages"]
+    ] == [
+        ("prep_cat", "exact_unsigned", 1),
+        ("prep_cat_remaining", "projected", 1),
+        ("prep_xch", "projected", 1),
+        ("cancel_xch", "projected", 1),
+        ("cancel_cat", "projected", 4),
+    ]
+    later = result["stages"][1]
+    assert later["transaction_count_min"] == 1
+    # 50 CAT roots + 1 XCH fee root -> 3 tiers + CAT change + XCH fee change.
+    assert later["profile"]["input_count_max"] == 51
+    assert later["profile"]["output_count_max"] == 5
+    assert "explicit_cat_split_outputs" in later["profile"]["assumptions"]
+    assert "simulated_greedy_cat_rounds_max_shape" in later["profile"]["assumptions"]
+    assert result["preparation_transaction_count_max"] == 3
+    assert result["estimated_preparation_fee_mojos"] == 60
+    assert not any(utils._counts().values())
+
+
+def test_fragmented_cat_rounds_that_cannot_converge_are_refused(staged):
+    # 451 x 60 roots: even the first target needs ~8 bounded CAT merges, so
+    # the greedy rounds exceed the worker batch limit. Refuse before any effect
+    # instead of approving a cap that would pause prep mid-way.
+    _fragmented_cat_ladder(staged, 451, 60)
+    result = preview()
+    assert result["available"] is False
+    assert result["reason"] == "FEE_PREP_BATCH_LIMIT_EXCEEDED"
+    assert result.get("preview_id") is None
+    assert not any(utils._counts().values())

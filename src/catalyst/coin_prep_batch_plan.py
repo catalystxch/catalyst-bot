@@ -244,9 +244,44 @@ def plan_batch(
         ),
         key=lambda item: (-item.amount_mojos, item.coin_id),
     )
-    selected: list[SelectableCoin] = []
-    selected_total = 0
-    for item in candidates:
+    cat_consolidation: list[SelectableCoin] = []
+    if batch_asset == "cat":
+        # A fragmented CAT wallet may not fund every missing target within the
+        # input cap. Prepare the leading targets the largest capped inputs can
+        # fund and leave the rest missing; the caller refreshes and replans,
+        # and prepared outputs are reused by (asset, purpose, amount).
+        capped_total = sum(
+            item.amount_mojos for item in candidates[: constraints.max_asset_inputs]
+        )
+        if required > capped_total:
+            fundable: list[TargetOutput] = []
+            funded = 0
+            for item in batch_targets:
+                if funded + item.amount_mojos > capped_total:
+                    break
+                fundable.append(item)
+                funded += item.amount_mojos
+            if fundable:
+                batch_targets = fundable
+                required = funded
+            elif (
+                constraints.allow_bounded_prerequisite
+                and len(candidates) > constraints.max_asset_inputs
+                and sum(item.amount_mojos for item in candidates)
+                >= batch_targets[0].amount_mojos
+            ):
+                # Not even the next target fits in the cap, yet the cohort
+                # can fund it: merge the smallest capped cohort into one CAT
+                # change coin (49 fewer roots, larger inputs kept intact) with
+                # the same separate XCH fee input as every CAT batch.
+                cat_consolidation = sorted(
+                    candidates, key=lambda item: (item.amount_mojos, item.coin_id)
+                )[: constraints.max_asset_inputs]
+                batch_targets = []
+                required = 0
+    selected: list[SelectableCoin] = list(cat_consolidation)
+    selected_total = sum(item.amount_mojos for item in selected)
+    for item in candidates if not cat_consolidation else ():
         if selected_total >= required:
             break
         selected.append(item)
@@ -260,9 +295,9 @@ def plan_batch(
         if constraints.allow_bounded_prerequisite and batch_asset == "xch":
             # Consolidate only one bounded cohort into a fresh selectable
             # source, then let the caller authoritatively refresh and replan.
-            # This is deliberately an XCH-only prerequisite: a fragmented CAT
-            # prerequisite also needs a separately claimed fee source and may
-            # use the compatibility path before any CAT effect instead.
+            # This XCH prerequisite pays its fee from the merged roots. The
+            # fragmented CAT prerequisite above instead keeps the separately
+            # claimed XCH fee input every CAT batch uses.
             selected = candidates[: constraints.max_asset_inputs]
             selected_total = sum(item.amount_mojos for item in selected)
             prerequisite_output = selected_total - constraints.fee_mojos

@@ -126,6 +126,125 @@ def test_fragmentation_over_input_cap_requests_bounded_prerequisite():
     assert result.prerequisite_allowed is True
 
 
+def test_fragmented_cat_funds_the_targets_its_capped_inputs_can_cover():
+    """Live 2026-11-26: 102 CAT coins could not fund a whole 73-coin ladder in
+    50 inputs, and CAT has no consolidation prerequisite, so prep was blocked.
+    The batch now prepares the leading targets those inputs fund; the rest stay
+    missing for the next round."""
+    cat = tuple(coin("cat", f"c{i:02}", 10) for i in range(10))
+    targets = tuple(target("cat", "mid", 15, i) for i in range(5))
+    result = plan_batch(
+        CoinSnapshot(cat + (coin("xch", "fee", 100),)),
+        targets,
+        constraints(max_asset_inputs=4, reserve_floors={"xch": 0, "cat": 0}),
+    )
+    assert isinstance(result, BatchPlan)
+    assert result.asset == "cat"
+    assert len(result.source_coin_ids) <= 4
+    planned = [o for o in result.outputs if o.purpose == "mid"]
+    assert [o.ordinal for o in planned] == [0, 1]
+    cat_out = sum(o.amount_mojos for o in result.outputs if o.asset == "cat")
+    assert cat_out == 10 * len(result.source_coin_ids)
+    assert result.fee_source_id == "fee"
+
+
+def test_fragmented_cat_keeps_refusing_when_one_target_exceeds_the_cap():
+    result = plan_batch(
+        CoinSnapshot(
+            tuple(coin("cat", f"c{i:02}", 10) for i in range(10))
+            + (coin("xch", "fee", 100),)
+        ),
+        (target("cat", "mid", 45, 0),),
+        constraints(max_asset_inputs=4, reserve_floors={"xch": 0, "cat": 0}),
+    )
+    assert isinstance(result, BatchRefusal)
+    assert result.code == "INPUT_CAP_REQUIRES_PREREQUISITE"
+
+
+def test_fragmented_cat_rounds_converge_on_the_whole_ladder():
+    coins = [coin("cat", f"c{i:02}", 10) for i in range(10)]
+    coins.append(coin("xch", "fee", 10_000))
+    targets = tuple(target("cat", "mid", 15, i) for i in range(5))
+    limits = constraints(max_asset_inputs=4, reserve_floors={"xch": 0, "cat": 0})
+    for _round in range(6):
+        result = plan_batch(CoinSnapshot(tuple(coins)), targets, limits)
+        assert isinstance(result, BatchPlan)
+        if result.transaction_required is False:
+            break
+        spent = set(result.source_coin_ids) | {result.fee_source_id}
+        coins = [c for c in coins if c.coin_id not in spent]
+        for n, out in enumerate(result.outputs):
+            purpose = "" if out.purpose in {"change", "fee_change"} else out.purpose
+            coins.append(
+                coin(out.asset, f"r{_round}-{n}", out.amount_mojos, purpose=purpose)
+            )
+    else:
+        pytest.fail("prep rounds did not converge")
+    assert len(result.reused_target_ids) == 5
+
+
+def _replay_rounds(coins, targets, limits, rounds=8):
+    plans = []
+    for number in range(rounds):
+        result = plan_batch(CoinSnapshot(tuple(coins)), targets, limits)
+        assert isinstance(result, BatchPlan), result
+        if result.transaction_required is False:
+            return plans, result
+        plans.append(result)
+        spent = set(result.source_coin_ids) | {result.fee_source_id}
+        coins = [c for c in coins if c.coin_id not in spent]
+        for n, out in enumerate(result.outputs):
+            purpose = "" if out.purpose in {"change", "fee_change"} else out.purpose
+            coins.append(
+                coin(out.asset, f"r{number}-{n}", out.amount_mojos, purpose=purpose)
+            )
+    pytest.fail("prep rounds did not converge")
+
+
+def test_fragmented_cat_consolidates_when_no_target_fits_the_cap():
+    """Live shape: the ladder fits in round one, but the exact-sum top-up then
+    needs more remaining fragments than one capped batch can spend. A bounded
+    CAT consolidation (smallest capped cohort -> one change coin) unblocks it."""
+    coins = [coin("cat", f"c{i:02}", 10) for i in range(10)]
+    coins.append(coin("xch", "fee", 10_000))
+    targets = (
+        target("cat", "mid", 15, 0),
+        target("cat", "mid", 15, 1),
+        target("cat", "top", 70, 2, rank=1),
+    )
+    limits = constraints(
+        max_asset_inputs=4,
+        reserve_floors={"xch": 0, "cat": 0},
+        allow_bounded_prerequisite=True,
+    )
+    plans, final = _replay_rounds(coins, targets, limits)
+    assert len(final.reused_target_ids) == 3
+    consolidations = [p for p in plans if all(o.ordinal < 0 for o in p.outputs)]
+    assert len(consolidations) == 1
+    merge = consolidations[0]
+    assert merge.asset == "cat" and len(merge.source_coin_ids) == 4
+    assert merge.fee_source_id is not None
+    assert [o.amount_mojos for o in merge.outputs if o.asset == "cat"] == [40]
+    assert all(len(p.source_coin_ids) <= 4 for p in plans)
+
+
+def test_cat_consolidation_is_not_planned_for_an_unfundable_target():
+    coins = tuple(coin("cat", f"c{i:02}", 10) for i in range(10)) + (
+        coin("xch", "fee", 100),
+    )
+    too_large = plan_batch(
+        CoinSnapshot(coins),
+        (target("cat", "top", 101, 0),),
+        constraints(
+            max_asset_inputs=4,
+            reserve_floors={"xch": 0, "cat": 0},
+            allow_bounded_prerequisite=True,
+        ),
+    )
+    assert isinstance(too_large, BatchRefusal)
+    assert too_large.code == "INSUFFICIENT_SOURCES"
+
+
 def test_output_cap_refuses_before_selecting_inputs():
     result = plan_batch(
         CoinSnapshot((coin("cat", "cat-source", 1000), coin("xch", "fee", 100))),

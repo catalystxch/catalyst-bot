@@ -761,6 +761,94 @@ def read_next_prep_fee_snapshot(request_options: dict) -> dict:
     }
 
 
+def _confirmed_after(coins, plan, round_label):
+    """Coins after ``plan`` confirms: its roots are gone, its outputs appear.
+
+    Output identities are synthetic labels used only to replay the planner;
+    they never become selectable evidence, claims or dispatch inputs.
+    """
+    from dataclasses import replace
+    from hashlib import sha256
+
+    spent = set(plan.source_coin_ids) | {plan.fee_source_id}
+    remaining = [c for c in coins if c.coin_id not in spent]
+    created = [
+        SelectableCoin(
+            output.asset,
+            sha256(f"projected-{round_label}:{index}".encode("ascii")).hexdigest(),
+            output.amount_mojos,
+        )
+        for index, output in enumerate(plan.outputs)
+    ]
+    # Classification decides reuse again each round, exactly as dispatch does.
+    return [c if c.protected else replace(c, purpose="") for c in remaining] + created
+
+
+def simulate_future_cat_rounds(snapshot, first_plan, targets, reserve_floors, fee):
+    """Replay the shared planner's greedy CAT rounds after ``first_plan``.
+
+    A fragmented CAT wallet funds only the leading targets its 50 largest
+    inputs can cover, so later rounds spend the remaining selectable CAT coins
+    plus earlier CAT change. Each later CAT batch also consumes one separate
+    XCH fee root (``fee``) and returns its change. Returns the later CAT plans
+    and the projected coins left for the following native stage, or a reason.
+    """
+    from coin_prep_batch_plan import BatchConstraints, BatchRefusal, plan_batch
+    from coin_prep_fee_funding import prepare_fee_inventory
+    from coin_prep_fee_pricing import MAX_PREP_BATCHES
+
+    coins = _confirmed_after(list(snapshot.coins), first_plan, "cat-1")
+    rounds = []
+    for number in range(2, MAX_PREP_BATCHES + 2):
+        funded = prepare_fee_inventory(
+            CoinSnapshot(tuple(coins)), targets, reserve_floors
+        )
+        plan = plan_batch(
+            funded["snapshot"],
+            targets,
+            BatchConstraints(reserve_floors, fee, allow_bounded_prerequisite=True),
+        )
+        if type(plan) is BatchRefusal:
+            return {
+                "available": False,
+                "reason": "FEE_FUTURE_CAT_FEE_SOURCE_UNAVAILABLE"
+                if plan.code == "FEE_SOURCE_REQUIRED"
+                else "FEE_FUTURE_CAT_ROUNDS_NOT_CONVERGED",
+            }
+        if plan.transaction_required is False or plan.asset != "cat":
+            return {
+                "available": True,
+                "rounds": rounds,
+                "snapshot": funded["snapshot"],
+                "next_plan": plan,
+            }
+        rounds.append(plan)
+        coins = _confirmed_after(list(funded["snapshot"].coins), plan, f"cat-{number}")
+    return {"available": False, "reason": "FEE_PREP_BATCH_LIMIT_EXCEEDED"}
+
+
+def _cat_round_profile(rounds):
+    """Componentwise maximum shape over every later CAT round (conservative)."""
+    shapes = []
+    for plan in rounds:
+        cat_amounts = [o.amount_mojos for o in plan.outputs if o.asset == "cat"]
+        shapes.append(
+            (
+                len(plan.source_coin_ids),
+                len(cat_amounts),
+                len(cat_amounts) - len(set(cat_amounts)),
+                sum(o.asset == "xch" for o in plan.outputs),
+            )
+        )
+    return {
+        "cat_inputs": max(s[0] for s in shapes),
+        "cat_outputs": max(s[1] for s in shapes),
+        "cat_ephemeral_outputs": max(s[2] for s in shapes),
+        # One XCH fee root, and at least one priced XCH output (its change).
+        "xch_outputs": max(1, max(s[3] for s in shapes)),
+    }
+
+
 def read_staged_prep_fee_snapshot(request_options: dict, *, quote_provider) -> dict:
     """Collect exact current batch, future XCH stage and cancellation cover.
 
@@ -861,10 +949,28 @@ def read_staged_prep_fee_snapshot(request_options: dict, *, quote_provider) -> d
         and missing_native
         and (plan.asset == "cat" or native_prerequisite)
     )
+    floors = context["recipe"]["economic_plan"]["reserve_floors_mojos"]
+    future_cat = None
+    if plan is not None and plan.transaction_required and plan.asset == "cat":
+        # Fee-independent first pass: CAT input selection never depends on the
+        # fee, so this bounds the later CAT rounds before any of them is priced.
+        future_cat = simulate_future_cat_rounds(
+            context["funding"]["snapshot"],
+            plan,
+            context["recipe"]["targets"],
+            floors,
+            0,
+        )
+        if future_cat["available"] is not True:
+            return unavailable(future_cat["reason"])
+        if not future_cat["rounds"]:
+            future_cat = None
     needed_templates = (
-        {"xch"} if need_future_native or any(cancellation_counts.values()) else set()
+        {"xch"}
+        if need_future_native or any(cancellation_counts.values()) or future_cat
+        else set()
     )
-    if cancellation_counts["cat"]:
+    if cancellation_counts["cat"] or future_cat:
         needed_templates.add("cat")
     for asset in sorted(needed_templates - templates.keys()):
         coin = next(
@@ -907,6 +1013,7 @@ def read_staged_prep_fee_snapshot(request_options: dict, *, quote_provider) -> d
         count_min=1,
         cancellation=False,
         ephemerals=0,
+        **cat_split,
     ):
         try:
             projection = project_standard_cost(
@@ -916,6 +1023,7 @@ def read_staged_prep_fee_snapshot(request_options: dict, *, quote_provider) -> d
                 cat_inputs=cat_inputs,
                 xch_outputs=xch_outputs,
                 native_ephemeral_outputs=ephemerals,
+                **cat_split,
             )
         except ValueError:
             return "FEE_PROJECTION_PROFILE_INVALID"
@@ -953,6 +1061,45 @@ def read_staged_prep_fee_snapshot(request_options: dict, *, quote_provider) -> d
                 "one_individual_cancel_per_prepared_replacement"
             )
         return None
+
+    if future_cat is not None:
+        # Price every later CAT batch with the largest simulated shape: up to
+        # 50 CAT roots plus one separate XCH fee root, creating its CAT targets,
+        # CAT change and XCH fee change (repeated denominations as disclosed
+        # intermediate CAT spends).
+        rounds = len(future_cat["rounds"])
+        shape = _cat_round_profile(future_cat["rounds"])
+        reason = add_projection(
+            "prep_cat_remaining",
+            xch_inputs=1,
+            cat_inputs=shape["cat_inputs"],
+            xch_outputs=shape["xch_outputs"],
+            count=rounds,
+            count_min=rounds,
+            cat_outputs=shape["cat_outputs"],
+            cat_ephemeral_outputs=shape["cat_ephemeral_outputs"],
+        )
+        if reason:
+            return unavailable(reason)
+        profiles["prep_cat_remaining"]["assumptions"].append(
+            "simulated_greedy_cat_rounds_max_shape"
+        )
+        # Replay with the priced fee so each later CAT batch claims its own
+        # XCH fee root and the native stage sees only the remaining change.
+        priced_cat = simulate_future_cat_rounds(
+            context["funding"]["snapshot"],
+            plan,
+            context["recipe"]["targets"],
+            floors,
+            quotes["prep_cat_remaining"]["fee_mojos"],
+        )
+        if priced_cat["available"] is not True:
+            return unavailable(priced_cat["reason"])
+        if [r.source_coin_ids for r in priced_cat["rounds"]] != [
+            r.source_coin_ids for r in future_cat["rounds"]
+        ]:
+            return unavailable("FEE_FUTURE_CAT_ROUNDS_NOT_CONVERGED")
+        future_cat = priced_cat
 
     if need_future_native:
         # Confirmation changes the fee root to change, never a known selectable
@@ -993,6 +1140,17 @@ def read_staged_prep_fee_snapshot(request_options: dict, *, quote_provider) -> d
             for o in plan.outputs
             if o.asset == "xch" and o.purpose in {"change", "fee_change"}
         ]
+        if future_cat is not None:
+            # Later CAT batches each consume one XCH fee root; only their
+            # projected fee change is left for the native stage.
+            future_amounts = [
+                c.amount_mojos
+                for c in future_cat["snapshot"].coins
+                if c.asset == "xch"
+                and c.selectable
+                and not c.protected
+                and c.coin_id not in future_cat["next_plan"].reused_coin_ids
+            ]
         principal = sum(t.amount_mojos for t in missing_native)
         largest = sum(sorted(future_amounts, reverse=True)[:50])
         if largest < principal + quotes["prep_xch"]["fee_mojos"]:
