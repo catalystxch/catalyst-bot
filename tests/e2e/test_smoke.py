@@ -423,6 +423,43 @@ def test_resolved_market_confidence_is_not_shown_as_still_gathering(page):
     )
 
 
+@pytest.mark.parametrize(
+    ("state", "badge_class"),
+    [
+        ("GREEN", "v4-data-strip-badge--muted"),
+        ("AMBER", "v4-data-strip-badge--warn"),
+        ("RED", "v4-data-strip-badge--danger"),
+    ],
+)
+def test_confidence_reason_badge_warns_only_when_confidence_is_degraded(
+    page, state, badge_class
+):
+    """GREEN with normal depth filtering must not look like a warning (live 2026-11-26)."""
+    gui = Path(__file__).resolve().parents[2] / "bot_gui.html"
+    page.goto(gui.as_uri(), wait_until="domcontentloaded")
+
+    classes = page.evaluate(
+        """state => {
+            window.renderMarketConfidence({
+                confidence: {state, reason_codes: ['out_of_range_depth_excluded']},
+                evidence: {source_ids: []},
+                providers: {},
+                metrics: {},
+            });
+            return [...document.getElementById('marketConfidenceReasons').classList];
+        }""",
+        state,
+    )
+
+    assert badge_class in classes
+    others = {
+        "v4-data-strip-badge--muted",
+        "v4-data-strip-badge--warn",
+        "v4-data-strip-badge--danger",
+    } - {badge_class}
+    assert not others.intersection(classes)
+
+
 def test_stale_market_confidence_shows_evidence_date_and_time(page):
     """An old safety snapshot must not look current because only its clock is shown."""
     gui = Path(__file__).resolve().parents[2] / "bot_gui.html"

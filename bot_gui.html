@@ -1620,6 +1620,7 @@
         .v4-data-strip-badge--danger { background: rgba(239,68,68,0.15); color: var(--status-danger); }
         .v4-data-strip-badge--warn   { background: rgba(251,191,36,0.15); color: var(--status-warning); }
         .v4-data-strip-badge--violet { background: rgba(139,92,246,0.15); color: var(--violet-300); }
+        .v4-data-strip-badge--muted  { background: rgba(148,163,184,0.12); color: var(--slate-400); }
         .v4-data-strip-last {
             color: var(--text-tertiary);
             font-size: 10px;
@@ -24346,7 +24347,24 @@
             const reasons = Array.isArray(confidence.reason_codes)
                 ? confidence.reason_codes.map(code => String(code).replaceAll('_', ' ')).join(' · ')
                 : 'market evidence warming';
-            setText('marketConfidenceReasons', reasons || 'healthy');
+            const reasonsNode = setText('marketConfidenceReasons', reasons || 'healthy');
+            if (reasonsNode) {
+                // Under GREEN the reason codes are informational (for example
+                // normal out-of-range depth filtering); only colour them as a
+                // warning when confidence itself is degraded.
+                reasonsNode.classList.remove(
+                    'v4-data-strip-badge--warn',
+                    'v4-data-strip-badge--danger',
+                    'v4-data-strip-badge--muted'
+                );
+                reasonsNode.classList.add(
+                    state === 'GREEN'
+                        ? 'v4-data-strip-badge--muted'
+                        : state === 'AMBER'
+                            ? 'v4-data-strip-badge--warn'
+                            : 'v4-data-strip-badge--danger'
+                );
+            }
             const stage = String(
                 (data.degraded && data.degraded.withdrawal_stage)
                 || confidence.withdrawal_stage
