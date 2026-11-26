@@ -28,7 +28,12 @@ from decimal import Decimal, InvalidOperation
 from typing import Deque, Dict, List, Optional
 
 from config import cfg
-from database import get_events_since, get_open_offers, log_event
+from database import (
+    get_events_since,
+    get_open_offers,
+    get_pending_refresh_lineage_parent_ids,
+    log_event,
+)
 from event_taxonomy import EventCategory, categorize_event
 
 
@@ -557,6 +562,16 @@ class RuntimeMonitor:
             offer_churn_reasons.append(f"pending_cancel:{pending_cancel_count}")
         if db_cancel_pending > 0:
             offer_churn_reasons.append(f"db_cancel_pending:{db_cancel_pending}")
+        # A staged refresh publishes its child before the parent's cancel is
+        # proven, so the tier mix is briefly off while both are counted.
+        for refresh_side in ("buy", "sell"):
+            try:
+                if get_pending_refresh_lineage_parent_ids(
+                    asset_id=cfg.CAT_ASSET_ID, side=refresh_side, limit=1
+                ):
+                    offer_churn_reasons.append(f"refresh_pending:{refresh_side}")
+            except Exception:
+                pass
         try:
             sweep = getattr(self._bot, "_sweep_protection", {}) or {}
             sweep_active = sorted(
@@ -1072,7 +1087,9 @@ class RuntimeMonitor:
 
         self._update_streak(
             "ladder_shape_drift",
-            bool(ladder_shape_mismatches) and not gap_closer_active,
+            bool(ladder_shape_mismatches)
+            and not gap_closer_active
+            and not bool(market.get("offer_churn_active")),
         )
         # Signature = the exact mismatch breakdown. If the same signature
         # re-fires within 2 hours, suppress the alert — the misfit mix hasn't
