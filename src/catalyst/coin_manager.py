@@ -11797,12 +11797,13 @@ class CoinManager:
                     if attempt < 30:
                         time.sleep(4)
                 if not confirmed:
+                    # Info, not warning: a slow block is routine, and the next
+                    # top-up cycle re-checks it (_resolve_late_runtime_topups).
                     log_event(
-                        "warning",
+                        "info",
                         f"consolidate_{name.lower()}_confirmation_pending",
-                        f"{name} consolidation remains safety-blocked because its "
-                        "exact combined output is not yet present in a complete "
-                        "wallet view.",
+                        f"{name} consolidation is still confirming; the next "
+                        "top-up cycle re-checks it before any new wallet change.",
                         data={"input_count": len(filtered_ids)},
                     )
                     return _TOPUP_PENDING
@@ -12494,11 +12495,13 @@ class CoinManager:
                     if attempt < 30:
                         time.sleep(4)
                 if not confirmed:
+                    # Info, not warning: a slow block is routine, and the next
+                    # top-up cycle re-checks it (_resolve_late_runtime_topups).
                     log_event(
-                        "warning",
+                        "info",
                         f"topup_{name.lower()}_absorb_confirmation_pending",
-                        "Misfit absorption remains safety-blocked because its exact "
-                        "combined output is not yet present in a complete wallet view.",
+                        "Misfit absorption is still confirming; the next top-up "
+                        "cycle re-checks it before any new wallet change.",
                         data={"input_count": len(filtered_ids)},
                     )
                     return _TOPUP_PENDING
