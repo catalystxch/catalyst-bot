@@ -5219,6 +5219,7 @@ def _reset_fresh_run_session(
     cancel_open_offers: bool = False,
     preserve_history: bool = False,
     reason: str = "fresh_start",
+    keep_fill_history: bool = False,
 ) -> Dict:
     """Reset session-facing bot state.
 
@@ -5235,6 +5236,14 @@ def _reset_fresh_run_session(
         Coin prep can still request coin and offer cleanup, but the same
         authority guard preserves every protected row and lock. This is the
         default Prepare Coins flow.
+    
+    * ``keep_fill_history=True`` (the UI's "Start Fresh"):
+        A fresh run that explicitly keeps the durable fill and round-trip
+        history instead of asking to delete it. Authoritative fills can
+        never be deleted, so the broad request above always fails closed
+        once a wallet has traded. This mode still resets the run's runtime
+        state, but keeps the position baseline because the fills behind it
+        are kept. The response reports ``fill_history_kept``.
     """
     global _run_history_cutoff, _session_start_time
 
@@ -5253,9 +5262,12 @@ def _reset_fresh_run_session(
         "inventory_cleared": False,
     }
 
+    clear_history = not preserve_history and not keep_fill_history
+    if keep_fill_history:
+        summary["fill_history_kept"] = True
     db_summary = guarded_reset_authoritative_state(
-        clear_fills=not preserve_history,
-        clear_round_trips=not preserve_history,
+        clear_fills=clear_history,
+        clear_round_trips=clear_history,
         clear_coins=clear_coins,
         cancel_open_offers=cancel_open_offers,
         clear_price_history=clear_price_history,
@@ -5276,7 +5288,7 @@ def _reset_fresh_run_session(
         cfg.RUN_HISTORY_CUTOFF = reset_at
         _session_start_time = reset_at
 
-    if not preserve_history and bot and getattr(bot, "risk_manager", None):
+    if clear_history and bot and getattr(bot, "risk_manager", None):
         # Only zero the position baseline on a full reset. A coin-prep
         # re-run doesn't change the on-chain position, so the accumulated
         # net_position_cat must remain intact (otherwise the next cycle

@@ -20,6 +20,16 @@ bp = Blueprint("session", __name__)
 @bp.route("/api/session/fresh-start", methods=["POST"])
 def api_session_fresh_start():
     """Begin a brand new run without carrying forward old session state."""
+    body = request.get_json(silent=True)
+    if body is None:
+        body = {}
+    keep_fill_history = body.get("keep_fill_history", False) if type(body) is dict else None
+    if (
+        type(body) is not dict
+        or set(body) - {"keep_fill_history"}
+        or type(keep_fill_history) is not bool
+    ):
+        return jsonify({"success": False, "error": "invalid_request"}), 400
     try:
         payload = api_server._reset_fresh_run_session(
             clear_coins=False,
@@ -27,6 +37,7 @@ def api_session_fresh_start():
             clear_inventory=False,
             cancel_open_offers=False,
             reason="session_fresh_start",
+            keep_fill_history=keep_fill_history,
         )
         if not payload["success"]:
             return jsonify(api_server._serialize_dict(payload)), 409

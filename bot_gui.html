@@ -13333,7 +13333,10 @@
             try {
                 const response = await apiFetch(`${API_URL}/session/fresh-start`, {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' }
+                    headers: { 'Content-Type': 'application/json' },
+                    // Durable fills can never be deleted; keep them explicitly
+                    // so a wallet that has traded can still start fresh.
+                    body: JSON.stringify({ keep_fill_history: true })
                 });
                 const result = await response.json();
                 if (!response.ok || result?.success === false) {
@@ -32332,7 +32335,10 @@
             try {
                 const response = await apiFetch(`${API_URL}/session/fresh-start`, {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' }
+                    headers: { 'Content-Type': 'application/json' },
+                    // Durable fills can never be deleted; keep them explicitly
+                    // so a wallet that has traded can still start fresh.
+                    body: JSON.stringify({ keep_fill_history: true })
                 });
                 const result = await response.json();
                 if (!response.ok || result?.success === false) {
