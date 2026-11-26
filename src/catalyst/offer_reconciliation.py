@@ -17,6 +17,7 @@ from decimal import Decimal, InvalidOperation
 from functools import lru_cache
 from typing import Any, Callable
 
+from sage_cancel_contract import batch_fee_coin_ids
 from offer_registry import (
     EvidenceSource,
     OfferEvidence,
@@ -4053,10 +4054,8 @@ def _derive_sage_bulk_cancel_context(
             or isinstance(wallet_effect.get("fee_mojos"), bool)
             or wallet_effect["fee_mojos"] < 0
             or type(wallet_effect.get("batch")) is not dict
-            or set(wallet_effect["batch"])
-            != {"protocol", "trade_ids", "source_coin_ids", "fee_coin_id"}
-            or wallet_effect["batch"].get("protocol")
-            != "sage_native_cancel_offers_zero_plus_fee_v1"
+            # Exact v1 (one fee coin) or v2 (several fee coins) key set.
+            or batch_fee_coin_ids(wallet_effect["batch"], strict=False) is None
         ):
             return None
         if shared_wallet_effect is None:
@@ -4111,20 +4110,24 @@ def _derive_sage_bulk_cancel_context(
     batch = shared_wallet_effect["batch"]
     trade_ids = [member["trade_id"] for member in exact_manifest["members"]]
     source_coin_ids = batch.get("source_coin_ids")
-    fee_coin_id = _hex_id(batch.get("fee_coin_id"))
+    fee_coin_ids = [
+        _hex_id(value) for value in batch_fee_coin_ids(batch, strict=False) or []
+    ]
     if (
         batch.get("trade_ids") != trade_ids
         or type(source_coin_ids) is not list
         or len(source_coin_ids) != len(trade_ids)
         or len({_hex_id(value) for value in source_coin_ids}) != len(source_coin_ids)
-        or not fee_coin_id
+        or not fee_coin_ids
+        or not all(fee_coin_ids)
+        or len(set(fee_coin_ids)) != len(fee_coin_ids)
     ):
         return None
     for durable, source_coin_id in zip(durable_members, source_coin_ids):
         selected = [_hex_id(value) for value in durable["selected_coin_ids"]]
         if selected != [_hex_id(source_coin_id)] or not selected[0]:
             return None
-    if fee_coin_id in {_hex_id(value) for value in source_coin_ids}:
+    if set(fee_coin_ids).intersection(_hex_id(value) for value in source_coin_ids):
         return None
 
     transaction_source = evidence.get("transaction_history")
@@ -4137,7 +4140,7 @@ def _derive_sage_bulk_cancel_context(
         return None
     expected_spent_ids = {
         *(_hex_id(value) for value in source_coin_ids),
-        *([fee_coin_id] if shared_wallet_effect["fee_mojos"] > 0 else []),
+        *(fee_coin_ids if shared_wallet_effect["fee_mojos"] > 0 else []),
     }
     contexts: list[dict[str, Any]] = []
     # Authoritative evidence is loaded for one intent and scoped to its own
@@ -4234,7 +4237,7 @@ def _derive_sage_bulk_cancel_context(
             "manifest_sha256": exact_manifest["manifest_sha256"],
             "members": members,
             "auxiliary_coin_ids": (
-                [fee_coin_id] if shared_wallet_effect["fee_mojos"] > 0 else []
+                list(fee_coin_ids) if shared_wallet_effect["fee_mojos"] > 0 else []
             ),
         }
         proof = _classify_terminal_evidence(

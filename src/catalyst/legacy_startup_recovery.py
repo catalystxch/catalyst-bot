@@ -16,6 +16,8 @@ import json
 import time
 from typing import Any
 
+from sage_cancel_contract import SAGE_NATIVE_CANCEL_PROTOCOLS
+
 
 _HEX = frozenset("0123456789abcdef")
 _XCH_SCALE = Decimal("1000000000000")
@@ -375,7 +377,11 @@ def _native_bulk_cancel_manifest(blocker: Any, database_module: Any) -> dict | N
             )
             batch = wallet_effect.get("batch") if type(wallet_effect) is dict else None
             protocols.append(batch.get("protocol") if type(batch) is dict else None)
-        if set(protocols) != {"sage_native_cancel_offers_zero_plus_fee_v1"}:
+        # A native cohort is single-protocol: v1 (one fee coin) or v2 (fees
+        # funded by several coins).  Mixed or unknown protocols fail closed.
+        if len(set(protocols)) != 1 or not set(protocols).issubset(
+            SAGE_NATIVE_CANCEL_PROTOCOLS
+        ):
             return None
         return manifest
     except (AttributeError, KeyError, TypeError, ValueError, json.JSONDecodeError):

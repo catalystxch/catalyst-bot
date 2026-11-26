@@ -2058,6 +2058,8 @@ def _confirmed_sage_bulk_cancel_evidence(
     transaction_id: str,
     spend_identity: str,
     transaction_time_offset_seconds: int = 2,
+    fee_coin_ids: list[str] | None = None,
+    fee_coin_amount: int = 1_000_000_000,
 ) -> dict:
     request_times = [
         datetime.fromisoformat(
@@ -2153,15 +2155,32 @@ def _confirmed_sage_bulk_cancel_evidence(
         and journaled_fee_mojos > 0
         else 13_079_100
     )
-    fee_input = fee_mojos + 6_920_900
-    spent.append(
-        {
-            "coin_id": fee_coin_id,
-            "asset_id": "xch",
-            "amount": fee_input,
-            "address_kind": "own",
-        }
+    fee_inputs = (
+        [(fee_coin_id, fee_mojos + 6_920_900)]
+        if fee_coin_ids is None
+        else [(coin_id, fee_coin_amount) for coin_id in fee_coin_ids]
     )
+    fee_input = sum(amount for _coin_id, amount in fee_inputs)
+    assert fee_input > fee_mojos
+    for input_coin_id, input_amount in fee_inputs:
+        spent.append(
+            {
+                "coin_id": input_coin_id,
+                "asset_id": "xch",
+                "amount": input_amount,
+                "address_kind": "own",
+            }
+        )
+        coins[input_coin_id] = {
+            "coin_id": input_coin_id,
+            "asset_id": "xch",
+            "amount": input_amount,
+            "created_height": 1,
+            "spent_height": 42,
+            "transaction_id": transaction_id,
+            "offer_id": None,
+            "owned": True,
+        }
     created.append(
         {
             "coin_id": fee_return_coin_id,
@@ -2170,16 +2189,6 @@ def _confirmed_sage_bulk_cancel_evidence(
             "address_kind": "own",
         }
     )
-    coins[fee_coin_id] = {
-        "coin_id": fee_coin_id,
-        "asset_id": "xch",
-        "amount": fee_input,
-        "created_height": 1,
-        "spent_height": 42,
-        "transaction_id": transaction_id,
-        "offer_id": None,
-        "owned": True,
-    }
     coins[fee_return_coin_id] = {
         "coin_id": fee_return_coin_id,
         "asset_id": "xch",
@@ -6326,3 +6335,325 @@ def test_resolver_refuses_a_cancel_that_is_not_submitted(isolated_database):
     assert (
         database.resolve_cancel_superseded_by_terminal(OPERATION_ID)["resolved"] is False
     )
+
+
+
+SAGE_CANCEL_V2 = "sage_native_cancel_offers_zero_plus_fees_v2"
+
+
+def _submit_v2_sage_bulk_cohort(
+    monkeypatch,
+    *,
+    member_count: int,
+    pool_coin_count: int,
+    pool_coin_amount: int,
+    submitted_transaction_id: str,
+    seed: str,
+):
+    trade_ids = [f"{0x100 + index:064x}" for index in range(member_count)]
+    source_coin_ids = [f"{0x1000 + index:064x}" for index in range(member_count)]
+    pool_coin_ids = [f"{0x5000 + index:064x}" for index in range(pool_coin_count)]
+    wallet_fingerprint_hash = mutation_gate.wallet_fingerprint_hash(
+        _binding().fingerprint
+    )
+    for index, (trade_id, coin_id) in enumerate(
+        zip(trade_ids, source_coin_ids), start=1
+    ):
+        _seed_task7_created_offer(
+            trade_id=trade_id,
+            coin_id=coin_id,
+            intent_seed=f"{seed}-{index}",
+            wallet_fingerprint_hash=wallet_fingerprint_hash,
+        )
+    batch_effects = []
+
+    def batch_effect(
+        selected_trade_ids,
+        secure,
+        max_workers,
+        fee_mojos,
+        skip_confirmation,
+        *,
+        source_coin_ids,
+        fee_coin_id,
+        fee_coin_ids,
+        _identity_recheck=None,
+    ):
+        _identity_recheck("cancel_offers")
+        batch_effects.append(
+            {
+                "trade_ids": selected_trade_ids,
+                "fee_mojos": fee_mojos,
+                "source_coin_ids": source_coin_ids,
+                "fee_coin_id": fee_coin_id,
+                "fee_coin_ids": fee_coin_ids,
+            }
+        )
+        shared = cancellation_result(
+            CANCEL_SUBMITTED_UNCONFIRMED,
+            method="sage_native_cancel_offers",
+            raw_response={"success": True, "transaction_id": submitted_transaction_id},
+            transaction_id=submitted_transaction_id,
+        )
+        return {trade_id: dict(shared) for trade_id in selected_trade_ids}
+
+    _stub_cancel_continuation_authority(
+        monkeypatch,
+        effect=lambda *_args, **_kwargs: pytest.fail("serial cancel is forbidden"),
+        batch_effect=batch_effect,
+        identity_count=member_count * 4,
+    )
+    monkeypatch.setattr(
+        offer_manager, "get_effective_transaction_fee_mojos", lambda: 13_079_100
+    )
+    pool = FeeCoinPool()
+    pool.refresh(
+        [
+            {"coin_id": coin_id, "coin": {"amount": pool_coin_amount}}
+            for coin_id in pool_coin_ids
+        ]
+    )
+    manager = OfferManager()
+    manager._fee_pool = pool
+    submitted = manager.cancel_offers(trade_ids, force_storm=True)
+    return SimpleNamespace(
+        manager=manager,
+        pool=pool,
+        trade_ids=trade_ids,
+        source_coin_ids=source_coin_ids,
+        batch_effects=batch_effects,
+        submitted=submitted,
+    )
+
+
+def test_48_offer_book_cancels_in_one_v2_transaction_and_settles(
+    isolated_database,
+    monkeypatch,
+):
+    """The live 73 x 0.001 XCH pool funds a whole 48-offer book at once."""
+
+    submitted_transaction_id = "1" * 64
+    cohort = _submit_v2_sage_bulk_cohort(
+        monkeypatch,
+        member_count=48,
+        pool_coin_count=73,
+        pool_coin_amount=1_000_000_000,
+        submitted_transaction_id=submitted_transaction_id,
+        seed="sage-v2-book",
+    )
+    trade_ids = cohort.trade_ids
+    expected_fee = (20_000_000 + 60 * 31_000_000) * 6
+
+    assert len(cohort.batch_effects) == 1
+    effect = cohort.batch_effects[0]
+    fee_coin_ids = effect["fee_coin_ids"]
+    assert effect["trade_ids"] == trade_ids
+    assert effect["source_coin_ids"] == cohort.source_coin_ids
+    assert effect["fee_coin_id"] is None
+    assert len(fee_coin_ids) == 12
+    assert effect["fee_mojos"] == expected_fee
+    assert all(
+        result["outcome"] == CANCEL_SUBMITTED_UNCONFIRMED
+        for result in cohort.submitted.values()
+    )
+
+    # Durable PREPARED evidence carries the exact v2 contract for every member.
+    expected_wallet_effect = {
+        "secure": True,
+        "timeout": 60,
+        "fee_mojos": expected_fee,
+        "batch": {
+            "protocol": SAGE_CANCEL_V2,
+            "trade_ids": trade_ids,
+            "source_coin_ids": cohort.source_coin_ids,
+            "fee_coin_ids": fee_coin_ids,
+        },
+    }
+    for trade_id in trade_ids:
+        events = database.get_offer_operation_events(f"cancel:{trade_id}")
+        assert [event["phase"] for event in events] == ["PREPARED", "FINALIZED"]
+        prepared = json.loads(events[0]["evidence_json"])
+        assert prepared["wallet_effect"] == expected_wallet_effect
+        assert mutation_gate._is_exact_cancel_wallet_effect(
+            prepared["wallet_effect"], trade_id=trade_id, cohort_size=48
+        )
+        assert (
+            database.get_offer_cancel_effect_claim(
+                operation_id=f"cancel:{trade_id}", attempt=1
+            )
+            is not None
+        )
+
+    blockers = database.get_unresolved_offer_operation_blockers()
+    manifest = OfferManager._sage_bulk_cancel_manifest_for_blockers(blockers)
+    assert manifest is not None
+    assert manifest["member_count"] == 48
+
+    import legacy_startup_recovery
+
+    assert (
+        legacy_startup_recovery._native_bulk_cancel_manifest(blockers[0], database)
+        == manifest
+    )
+
+    evidence = _confirmed_sage_bulk_cancel_evidence(
+        trade_ids=trade_ids,
+        source_coin_ids=cohort.source_coin_ids,
+        fee_coin_id=fee_coin_ids[0],
+        fee_coin_ids=fee_coin_ids,
+        transaction_id="",
+        spend_identity="sha256:" + "2" * 64,
+    )
+    context = offer_reconciliation._derive_sage_bulk_cancel_context(
+        manifest,
+        [row["operation_id"] for row in blockers],
+        evidence,
+        database_module=database,
+        observed_at=evidence["observed_at"],
+    )
+    assert context is not None
+    assert sorted(context["auxiliary_coin_ids"]) == sorted(fee_coin_ids)
+
+    # Missing one fee input from the confirmed spend is not this cohort.
+    partial = copy.deepcopy(evidence)
+    partial_tx = partial["transaction_history"]["records"][0]
+    partial_tx["spent"] = [
+        row for row in partial_tx["spent"] if row["coin_id"] != fee_coin_ids[-1]
+    ]
+    assert (
+        offer_reconciliation._derive_sage_bulk_cancel_context(
+            manifest,
+            [row["operation_id"] for row in blockers],
+            partial,
+            database_module=database,
+            observed_at=partial["observed_at"],
+        )
+        is None
+    )
+
+    # The durable claim refuses a context whose auxiliary coins differ.
+    tampered = copy.deepcopy(context)
+    tampered["auxiliary_coin_ids"] = tampered["auxiliary_coin_ids"][:-1]
+    target = manifest["members"][1]
+    conn = database._stability_connection()
+    try:
+        exact = database._validate_reconciliation_cancel_context(
+            conn,
+            context,
+            intent_id=target["intent_id"],
+            trade_id=target["trade_id"],
+            fee_mojos=expected_fee,
+        )
+        assert len(exact["latest_sequences"]) == 48
+        for bad_context, bad_fee in (
+            (tampered, expected_fee),
+            (context, expected_fee - 1),
+        ):
+            with pytest.raises(ValueError, match="Task 8"):
+                database._validate_reconciliation_cancel_context(
+                    conn,
+                    bad_context,
+                    intent_id=target["intent_id"],
+                    trade_id=target["trade_id"],
+                    fee_mojos=bad_fee,
+                )
+    finally:
+        conn.close()
+
+    reconciled = offer_reconciliation.reconcile_offer(
+        manifest["members"][0]["intent_id"],
+        evidence=evidence,
+        cancel_context=context,
+        now=evidence["observed_at"],
+    )
+    assert reconciled["classification"] == offer_reconciliation.CANCELLED_PROVEN
+    assert reconciled["applied"] is True
+
+    monkeypatch.setattr(
+        offer_reconciliation, "load_authoritative_evidence", lambda _intent: evidence
+    )
+    monkeypatch.setattr(
+        offer_reconciliation, "_clock_utc", lambda: evidence["observed_at"]
+    )
+    monkeypatch.setattr(offer_manager.cfg, "CANCEL_MAX_WAIT_SECS", 0)
+    monkeypatch.setattr(
+        mutation_gate,
+        "current_runtime",
+        lambda: SimpleNamespace(
+            release_resolved=lambda *_args, **_kwargs: {"released": True},
+            status=lambda: {"allowed": True},
+        ),
+    )
+    assert OfferManager().retry_failed_cancels() == 0
+    assert database.get_unresolved_offer_operation_blockers() == []
+    for trade_id in trade_ids:
+        assert database.get_authoritative_terminal_record(trade_id)["outcome"] == (
+            "CANCELLED_PROVEN"
+        )
+
+
+def test_v2_all_peer_rejection_checks_every_fee_coin_and_resolves(
+    isolated_database,
+    monkeypatch,
+):
+    transaction_id = "d" * 64
+    # 3 coins of 0.0004 XCH: no single coin funds 2 members, three together do.
+    cohort = _submit_v2_sage_bulk_cohort(
+        monkeypatch,
+        member_count=2,
+        pool_coin_count=3,
+        pool_coin_amount=400_000_000,
+        submitted_transaction_id=transaction_id,
+        seed="sage-v2-rejected",
+    )
+    fee_coin_ids = cohort.batch_effects[0]["fee_coin_ids"]
+    assert len(fee_coin_ids) == 3
+    assert cohort.batch_effects[0]["fee_mojos"] == 1_050_000_000
+
+    relay = {
+        "status": "rejected",
+        "transaction_id": transaction_id,
+        "reason_code": "INVALID_FEE_TOO_CLOSE_TO_ZERO",
+        "evidence_sha256": "e" * 64,
+        "source": "sage_native_log",
+        "source_file": "app.log.2026-09-13",
+    }
+    monkeypatch.setattr(wallet, "get_transaction_relay_outcome", lambda _txid: relay)
+    monkeypatch.setattr(wallet, "get_pending_transactions", lambda: [])
+    requested = []
+    unspent = {
+        "0x" + coin_id: {
+            "amount": 1_000,
+            "offer_id": offer_id,
+            "spent_height": None,
+            "created_height": 1,
+            "transaction_id": None,
+        }
+        for coin_id, offer_id in [
+            *zip(cohort.source_coin_ids, cohort.trade_ids),
+            *((coin_id, None) for coin_id in fee_coin_ids),
+        ]
+    }
+    monkeypatch.setattr(
+        wallet,
+        "get_coins_by_ids",
+        lambda coin_ids: requested.append(list(coin_ids)) or unspent,
+    )
+    monkeypatch.setattr(offer_manager.cfg, "CANCEL_MAX_WAIT_SECS", 0)
+    monkeypatch.setattr(
+        mutation_gate,
+        "current_runtime",
+        lambda: SimpleNamespace(
+            release_resolved=lambda *_args, **_kwargs: {"released": True},
+            status=lambda: {"allowed": True},
+        ),
+    )
+    monkeypatch.setattr(
+        database,
+        "record_coin_prep_cancellation_fee_outcome",
+        lambda manifest: {"state": "RELEASED_NO_EFFECT"},
+    )
+
+    assert cohort.manager.reconcile_submitted_cancels_only() == 0
+    assert requested and requested[0] == [*cohort.source_coin_ids, *fee_coin_ids]
+    assert database.get_unresolved_offer_operation_blockers() == []

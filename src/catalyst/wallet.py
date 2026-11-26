@@ -1526,6 +1526,7 @@ def cancel_offers_batch(
     *,
     source_coin_ids: list = None,
     fee_coin_id: str = None,
+    fee_coin_ids: list = None,
     _validated_unsigned: dict = None,
     _cancel_continuation=None,
     _cancel_operation_id: str = None,
@@ -1566,6 +1567,10 @@ def cancel_offers_batch(
             "source_coin_ids": source_coin_ids,
             "fee_coin_id": fee_coin_id,
         }
+        # Several fee-pool coins fund one v2 cohort.  The single-coin v1 call
+        # shape is left byte-for-byte unchanged for older adapters.
+        if fee_coin_ids is not None:
+            callback_kwargs["fee_coin_ids"] = fee_coin_ids
         if _validated_unsigned is not None:
             callback_kwargs["_validated_unsigned"] = _validated_unsigned
         return _run_offer_operation_continuation(

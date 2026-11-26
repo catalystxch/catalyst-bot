@@ -25,6 +25,7 @@ from functools import wraps
 from typing import Any, Callable, Mapping, Optional
 
 import database
+import sage_cancel_contract
 from bootstrap_campaign import BootstrapDecision, CampaignStage
 
 try:
@@ -679,62 +680,11 @@ def _is_exact_cancel_wallet_effect(
     trade_id: Optional[str] = None,
     cohort_size: Optional[int] = None,
 ) -> bool:
-    if value == {"secure": True, "timeout": 60, "fee_mojos": None}:
-        return True
-    if type(value) is not dict or set(value) != {
-        "secure",
-        "timeout",
-        "fee_mojos",
-        "batch",
-    }:
-        return False
-    fee_mojos = value["fee_mojos"]
-    batch = value["batch"]
-    if (
-        value["secure"] is not True
-        or value["timeout"] != 60
-        or type(fee_mojos) is not int
-        or isinstance(fee_mojos, bool)
-        or fee_mojos < 0
-        or type(batch) is not dict
-        or set(batch)
-        != {
-            "protocol",
-            "trade_ids",
-            "source_coin_ids",
-            "fee_coin_id",
-        }
-        or batch["protocol"] != "sage_native_cancel_offers_zero_plus_fee_v1"
-    ):
-        return False
-    trade_ids = batch["trade_ids"]
-    source_coin_ids = batch["source_coin_ids"]
-    fee_coin_id = batch["fee_coin_id"]
-    if (
-        type(trade_ids) is not list
-        or type(source_coin_ids) is not list
-        or len(trade_ids) < 1
-        or len(trade_ids) != len(source_coin_ids)
-        or len(set(trade_ids)) != len(trade_ids)
-        or len(set(source_coin_ids)) != len(source_coin_ids)
-        or type(fee_coin_id) is not str
-        or fee_coin_id in source_coin_ids
-        or (cohort_size is not None and len(trade_ids) != cohort_size)
-        or (trade_id is not None and trade_id not in trade_ids)
-    ):
-        return False
-    try:
-        for identifier in [*trade_ids, *source_coin_ids, fee_coin_id]:
-            if (
-                type(identifier) is not str
-                or len(identifier) != 64
-                or identifier != identifier.lower()
-            ):
-                return False
-            bytes.fromhex(identifier)
-    except ValueError:
-        return False
-    return True
+    # Same exact v1 (one fee coin) / v2 (several fee coins) validator as the
+    # offer coordinator, so the gate never disagrees with the journal writer.
+    return sage_cancel_contract.is_exact_cancel_wallet_effect(
+        value, trade_id=trade_id, cohort_size=cohort_size
+    )
 
 
 def _is_exact_prepared_operation_blocker(

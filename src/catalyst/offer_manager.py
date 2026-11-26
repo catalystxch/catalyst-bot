@@ -59,6 +59,7 @@ import offer_registry
 from refresh_safety import RefreshPlan, plan_refresh
 from replacement_capacity import COIN_PURPOSES
 from sage_offer_wire import canonical_sage_offer_text
+import sage_cancel_contract
 from tx_fees import get_effective_transaction_fee_mojos
 import wallet
 from cancel_outcomes import (
@@ -6720,73 +6721,14 @@ class OfferManager:
         trade_id: Optional[str] = None,
         cohort_size: Optional[int] = None,
     ) -> bool:
-        if value == {"secure": True, "timeout": 60, "fee_mojos": None}:
-            return True
-        if type(value) is not dict or set(value) != {
-            "secure",
-            "timeout",
-            "fee_mojos",
-            "batch",
-        }:
-            return False
-        fee_mojos = value["fee_mojos"]
-        batch = value["batch"]
-        if (
-            value["secure"] is not True
-            or value["timeout"] != 60
-            or type(fee_mojos) is not int
-            or isinstance(fee_mojos, bool)
-            or fee_mojos < 0
-            or type(batch) is not dict
-            or set(batch)
-            != {
-                "protocol",
-                "trade_ids",
-                "source_coin_ids",
-                "fee_coin_id",
-            }
-            or batch["protocol"] != "sage_native_cancel_offers_zero_plus_fee_v1"
-        ):
-            return False
-        trade_ids = batch["trade_ids"]
-        source_coin_ids = batch["source_coin_ids"]
-        fee_coin_id = batch["fee_coin_id"]
-        if (
-            type(trade_ids) is not list
-            or type(source_coin_ids) is not list
-            or len(trade_ids) < 1
-            or len(trade_ids) != len(source_coin_ids)
-            or len(set(trade_ids)) != len(trade_ids)
-            or len(set(source_coin_ids)) != len(source_coin_ids)
-            or type(fee_coin_id) is not str
-            or fee_coin_id in source_coin_ids
-            or (cohort_size is not None and len(trade_ids) != cohort_size)
-            or (trade_id is not None and trade_id not in trade_ids)
-        ):
-            return False
-        try:
-            for identifier in [*trade_ids, *source_coin_ids, fee_coin_id]:
-                if (
-                    type(identifier) is not str
-                    or len(identifier) != 64
-                    or identifier != identifier.lower()
-                ):
-                    return False
-                bytes.fromhex(identifier)
-        except ValueError:
-            return False
-        return True
+        # One shared validator accepts the single-fee-coin v1 contract and the
+        # multi-fee-coin v2 contract with identical strictness.
+        return sage_cancel_contract.is_exact_cancel_wallet_effect(
+            value, trade_id=trade_id, cohort_size=cohort_size
+        )
 
     @staticmethod
-    def _sage_bulk_cancel_fee_mojos(member_count: int) -> int:
-        """Return the relay-safe fee for one native Sage cancel cohort."""
-
-        if (
-            type(member_count) is not int
-            or isinstance(member_count, bool)
-            or member_count < 1
-        ):
-            raise ValueError("Sage bulk cancel member count must be positive")
+    def _configured_cancel_fee_mojos() -> int:
         configured_fee_mojos = get_effective_transaction_fee_mojos()
         if (
             type(configured_fee_mojos) is not int
@@ -6794,12 +6736,62 @@ class OfferManager:
             or configured_fee_mojos <= 0
         ):
             raise ValueError("configured cancellation fee is invalid")
-        input_count = member_count + 1
-        estimated_cost = 20_000_000 + (input_count * 31_000_000)
-        return max(configured_fee_mojos, estimated_cost * 6)
+        return configured_fee_mojos
+
+    @staticmethod
+    def _sage_bulk_cancel_fee_mojos(
+        member_count: int,
+        fee_coin_count: int = 1,
+        *,
+        configured_fee_mojos: Optional[int] = None,
+    ) -> int:
+        """Return the relay-safe fee for one native Sage cancel cohort.
+
+        Every fee coin is itself a spent input, so a cohort funded by several
+        fee-pool coins pays for ``member_count + fee_coin_count`` inputs.
+        """
+
+        for count, label in ((member_count, "member"), (fee_coin_count, "fee coin")):
+            if type(count) is not int or isinstance(count, bool) or count < 1:
+                raise ValueError(f"Sage bulk cancel {label} count must be positive")
+        if configured_fee_mojos is None:
+            configured_fee_mojos = OfferManager._configured_cancel_fee_mojos()
+        elif (
+            type(configured_fee_mojos) is not int
+            or isinstance(configured_fee_mojos, bool)
+            or configured_fee_mojos <= 0
+        ):
+            raise ValueError("configured cancellation fee is invalid")
+        estimated_cost = sage_cancel_contract.estimated_cancel_cost(
+            member_count + fee_coin_count
+        )
+        return max(
+            configured_fee_mojos,
+            estimated_cost * sage_cancel_contract.FEE_MOJOS_PER_COST,
+        )
+
+    def _available_fee_amounts(self) -> list[int]:
+        """Return unreserved fee-pool coin amounts, largest first."""
+
+        amounts = getattr(self._fee_pool, "available_amounts", None)
+        if type(amounts) is list and all(
+            type(amount) is int and not isinstance(amount, bool) and amount > 0
+            for amount in amounts
+        ):
+            return sorted(amounts, reverse=True)
+        largest = getattr(self._fee_pool, "largest_available_amount", None)
+        if type(largest) is not int or isinstance(largest, bool) or largest <= 0:
+            return []
+        return [largest]
 
     def get_sage_bulk_cancel_capacity(self, max_members: int = 500) -> int:
-        """Return the largest cohort supportable by one available fee coin."""
+        """Return the largest cohort the fee pool can fund in one transaction.
+
+        A cohort may be funded by several fee-pool coins together, so the
+        bound is the pool's combined value, with each fee coin counted as an
+        extra input.  Every cohort also stays under the conservative
+        per-transaction cost cap in :mod:`sage_cancel_contract`.
+        """
 
         if (
             type(max_members) is not int
@@ -6809,20 +6801,38 @@ class OfferManager:
             raise ValueError("Sage bulk cancel capacity bound must be positive")
         if get_wallet_type() != "sage" or self._fee_pool is None:
             return 1
-        largest = self._fee_pool.largest_available_amount
-        if type(largest) is not int or isinstance(largest, bool) or largest <= 0:
+        amounts = self._available_fee_amounts()
+        if not amounts:
             return 1
+        try:
+            configured = self._configured_cancel_fee_mojos()
+        except (TypeError, ValueError):
+            return 1
+        prefix = [0]
+        for amount in amounts:
+            prefix.append(prefix[-1] + amount)
         for member_count in range(max_members, 1, -1):
-            try:
-                required_fee = self._sage_bulk_cancel_fee_mojos(member_count)
-            except (TypeError, ValueError):
-                return 1
-            if required_fee <= largest:
-                return member_count
+            for fee_coin_count in range(1, len(amounts) + 1):
+                if not sage_cancel_contract.within_cost_cap(
+                    member_count + fee_coin_count
+                ):
+                    break
+                required_fee = self._sage_bulk_cancel_fee_mojos(
+                    member_count,
+                    fee_coin_count,
+                    configured_fee_mojos=configured,
+                )
+                if required_fee <= prefix[fee_coin_count]:
+                    return member_count
         return 1
 
     def _plan_sage_bulk_cancel(self, members: list[tuple]) -> Optional[dict]:
-        """Select exact roots for Sage's one-transaction bulk cancel path."""
+        """Select exact roots for Sage's one-transaction bulk cancel path.
+
+        One sufficiently large fee coin yields the v1 contract exactly as
+        before.  Only when no single coin covers the fee are several fee-pool
+        coins combined under the v2 contract.
+        """
 
         if len(members) < 2 or get_wallet_type() != "sage" or self._fee_pool is None:
             return None
@@ -6842,14 +6852,24 @@ class OfferManager:
             source_coin_ids.append(coin_id)
         if len(set(source_coin_ids)) != len(source_coin_ids):
             return None
+        member_count = len(members)
+        if not sage_cancel_contract.within_cost_cap(member_count + 1):
+            return None
         try:
-            # Sage submits the offer roots plus one explicit XCH fee input.
+            # Sage submits the offer roots plus explicit XCH fee inputs.
             # TEST7 proved that a flat 35M-cost fee is rejected when this
             # combined spend is larger (INVALID_FEE_TOO_CLOSE_TO_ZERO).
-            fee_mojos = self._sage_bulk_cancel_fee_mojos(len(members))
+            configured = self._configured_cancel_fee_mojos()
+            fee_mojos = self._sage_bulk_cancel_fee_mojos(
+                member_count, configured_fee_mojos=configured
+            )
         except Exception:
             return None
         fee_coin_id = self._fee_pool.reserve(minimum_amount_mojos=fee_mojos)
+        if fee_coin_id is None:
+            return self._plan_sage_bulk_cancel_multi_fee(
+                trade_ids, source_coin_ids, configured
+            )
         fee_coin_id = str(fee_coin_id or "").strip().lower().removeprefix("0x")
         try:
             valid_fee_coin = len(fee_coin_id) == 64 and bool(bytes.fromhex(fee_coin_id))
@@ -6858,7 +6878,7 @@ class OfferManager:
         if not valid_fee_coin or fee_coin_id in source_coin_ids:
             return None
         contract = {
-            "protocol": "sage_native_cancel_offers_zero_plus_fee_v1",
+            "protocol": sage_cancel_contract.SAGE_NATIVE_CANCEL_V1,
             "trade_ids": trade_ids,
             "source_coin_ids": source_coin_ids,
             "fee_coin_id": fee_coin_id,
@@ -6873,6 +6893,67 @@ class OfferManager:
             },
         }
         return contract if self._is_exact_cancel_wallet_effect(wallet_effect) else None
+
+    def _plan_sage_bulk_cancel_multi_fee(
+        self,
+        trade_ids: list[str],
+        source_coin_ids: list[str],
+        configured_fee_mojos: int,
+    ) -> Optional[dict]:
+        """Fund one cohort from several fee-pool coins (v2 contract)."""
+
+        reserve_covering = getattr(self._fee_pool, "reserve_covering", None)
+        release_tickets = getattr(self._fee_pool, "release_tickets", None)
+        if not callable(reserve_covering) or not callable(release_tickets):
+            return None
+        member_count = len(trade_ids)
+
+        def required_fee(fee_coin_count: int) -> Optional[int]:
+            if not sage_cancel_contract.within_cost_cap(
+                member_count + fee_coin_count
+            ):
+                return None
+            return self._sage_bulk_cancel_fee_mojos(
+                member_count,
+                fee_coin_count,
+                configured_fee_mojos=configured_fee_mojos,
+            )
+
+        try:
+            reservation = reserve_covering(
+                required_fee,
+                min_coins=2,
+                max_coins=sage_cancel_contract.MAX_FEE_COIN_IDS,
+            )
+        except (TypeError, ValueError):
+            return None
+        if reservation is None:
+            return None
+        reserved_ids, _total, ticket = reservation
+        fee_coin_ids = [
+            str(coin_id or "").strip().lower().removeprefix("0x")
+            for coin_id in reserved_ids
+        ]
+        contract = {
+            "protocol": sage_cancel_contract.SAGE_NATIVE_CANCEL_V2,
+            "trade_ids": trade_ids,
+            "source_coin_ids": source_coin_ids,
+            "fee_coin_ids": fee_coin_ids,
+            "fee_mojos": required_fee(len(fee_coin_ids)),
+        }
+        wallet_effect = {
+            "secure": True,
+            "timeout": 60,
+            "fee_mojos": contract["fee_mojos"],
+            "batch": {
+                key: value for key, value in contract.items() if key != "fee_mojos"
+            },
+        }
+        if not self._is_exact_cancel_wallet_effect(wallet_effect):
+            # Nothing has been journaled or dispatched; undo exactly this set.
+            release_tickets(list(reserved_ids), ticket)
+            return None
+        return contract
 
     def _plan_coin_prep_cancel(
         self,
@@ -8000,6 +8081,12 @@ class OfferManager:
     ) -> Dict[str, dict]:
         """Run one manifest-bound Sage bulk cancellation wallet effect."""
 
+        # v1 funds the fee from one coin, v2 from several.  The planner has
+        # already validated the contract; derive the facade keyword before
+        # any effect claim so a malformed contract cannot strand a claim.
+        fee_coin_kwargs = sage_cancel_contract.fee_coin_kwargs(
+            {key: value for key, value in batch_contract.items() if key != "fee_mojos"}
+        )
         representative = members[0][0]
         member_authorities = {
             intent.trade_id: authorities[intent.trade_id]
@@ -8137,7 +8224,7 @@ class OfferManager:
                 fee_mojos=batch_contract["fee_mojos"],
                 skip_confirmation=False,
                 source_coin_ids=list(batch_contract["source_coin_ids"]),
-                fee_coin_id=batch_contract["fee_coin_id"],
+                **fee_coin_kwargs,
                 _validated_unsigned=validated_unsigned,
                 _cancel_continuation=continuation,
                 _cancel_operation_id=first_intent.operation_id,
@@ -9564,7 +9651,9 @@ class OfferManager:
             }
         except (KeyError, TypeError, ValueError, json.JSONDecodeError):
             return None
-        if protocols != {"sage_native_cancel_offers_zero_plus_fee_v1"}:
+        if len(protocols) != 1 or not protocols.issubset(
+            sage_cancel_contract.SAGE_NATIVE_CANCEL_PROTOCOLS
+        ):
             return None
         return manifest
 
@@ -9620,8 +9709,10 @@ class OfferManager:
             ):
                 return False
             source_ids = list(batch["source_coin_ids"])
-            fee_coin_id = batch["fee_coin_id"]
-            claimed_ids = [*source_ids, fee_coin_id]
+            fee_coin_ids = sage_cancel_contract.batch_fee_coin_ids(batch)
+            if fee_coin_ids is None:
+                return False
+            claimed_ids = [*source_ids, *fee_coin_ids]
             records = wallet.get_coins_by_ids(claimed_ids)
             expected_record_ids = {"0x" + coin_id for coin_id in claimed_ids}
             if type(records) is not dict or not expected_record_ids.issubset(records):
@@ -9636,7 +9727,10 @@ class OfferManager:
                 normalized_offer = str(offer_id or "").lower().removeprefix("0x")
                 if normalized_offer != trade_id:
                     return False
-            if records["0x" + fee_coin_id].get("offer_id") not in {None, ""}:
+            if any(
+                records["0x" + fee_coin_id].get("offer_id") not in {None, ""}
+                for fee_coin_id in fee_coin_ids
+            ):
                 return False
 
             pending = wallet.get_pending_transactions()

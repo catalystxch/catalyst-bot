@@ -33,6 +33,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
+from sage_cancel_contract import batch_fee_coin_ids
+
 
 # ---------------------------------------------------------------------------
 # Coin ID normalization — Sage returns without 0x, DB stores with 0x
@@ -27536,10 +27538,8 @@ def _validate_reconciliation_cancel_context(
                     or wallet_effect["fee_mojos"] < 0
                     or wallet_effect["fee_mojos"] != fee_mojos
                     or type(batch) is not dict
-                    or set(batch)
-                    != {"protocol", "trade_ids", "source_coin_ids", "fee_coin_id"}
-                    or batch.get("protocol")
-                    != "sage_native_cancel_offers_zero_plus_fee_v1"
+                    # Exact v1 (one fee coin) or v2 (several fee coins) shape.
+                    or batch_fee_coin_ids(batch, strict=False) is None
                     or type(batch.get("trade_ids")) is not list
                     or type(batch.get("source_coin_ids")) is not list
                     or len(batch["trade_ids"]) != len(context["members"])
@@ -27559,13 +27559,17 @@ def _validate_reconciliation_cancel_context(
                     )[0]
                     for value in batch["source_coin_ids"]
                 ]
-                batch_fee_id = _reconciliation_coin_identity(
-                    batch["fee_coin_id"], "Task 8 native bulk fee coin"
-                )[0]
+                batch_fee_ids = [
+                    _reconciliation_coin_identity(value, "Task 8 native bulk fee coin")[
+                        0
+                    ]
+                    for value in batch_fee_coin_ids(batch, strict=False)
+                ]
                 if (
                     len(set(batch_trade_ids)) != len(batch_trade_ids)
                     or len(set(batch_source_ids)) != len(batch_source_ids)
-                    or batch_fee_id in batch_source_ids
+                    or len(set(batch_fee_ids)) != len(batch_fee_ids)
+                    or set(batch_fee_ids).intersection(batch_source_ids)
                     or member_trade not in batch_trade_ids
                     or len(selected_bare) != 1
                     or batch_source_ids[batch_trade_ids.index(member_trade)]
@@ -27578,12 +27582,12 @@ def _validate_reconciliation_cancel_context(
                     "protocol": batch["protocol"],
                     "trade_ids": batch_trade_ids,
                     "source_coin_ids": batch_source_ids,
-                    "fee_coin_id": batch_fee_id,
+                    "fee_coin_ids": batch_fee_ids,
                     "fee_mojos": wallet_effect["fee_mojos"],
                 }
                 native_batch_claims.append(native_batch_for_member)
                 durable_auxiliary = (
-                    [batch_fee_id] if wallet_effect["fee_mojos"] > 0 else []
+                    sorted(batch_fee_ids) if wallet_effect["fee_mojos"] > 0 else []
                 )
         missing_prepared_auxiliary = bool(auxiliary_bare and durable_auxiliary is None)
         if durable_auxiliary is not None and durable_auxiliary != auxiliary_bare:
@@ -27836,7 +27840,8 @@ def _validate_reconciliation_cancel_context(
                     if native_batch_for_member is not None:
                         cancel_result = latest_evidence.get("cancel_result")
                         if (
-                            auxiliary_bare != [native_batch_for_member["fee_coin_id"]]
+                            auxiliary_bare
+                            != sorted(native_batch_for_member["fee_coin_ids"])
                             or type(cancel_result) is not dict
                             or cancel_result.get("method")
                             not in {
@@ -27996,7 +28001,7 @@ def _validate_reconciliation_cancel_context(
         if (
             native_batch["trade_ids"] != contextual_trade_ids
             or native_batch["source_coin_ids"] != contextual_source_ids
-            or auxiliary_bare != [native_batch["fee_coin_id"]]
+            or auxiliary_bare != sorted(native_batch["fee_coin_ids"])
             or native_batch["fee_mojos"] != fee_mojos
         ):
             raise ValueError("Task 8 native bulk cancellation context is not exact")

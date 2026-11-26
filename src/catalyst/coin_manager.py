@@ -912,6 +912,101 @@ class FeeCoinPool:
             self._reserved.discard(coin_id)
             return True
 
+    def reserve_covering(
+        self,
+        minimum_total_mojos,
+        *,
+        min_coins: int = 1,
+        max_coins: int | None = None,
+    ) -> tuple[list[str], int, int] | None:
+        """Atomically reserve the fewest coins whose sum covers a minimum.
+
+        ``minimum_total_mojos`` is either a nonnegative integer or a pure
+        callable ``count -> int | None`` giving the minimum for a set of
+        ``count`` coins (each fee input adds cost, so the requirement grows
+        with the count); ``None`` means that count is not allowed and stops
+        the search.  Coins are taken largest first, so the first count that
+        covers its requirement is the smallest possible set.
+
+        Returns ``(coin_ids, total_mojos, ticket)`` with ``coin_ids`` in
+        selection order, or ``None``.  On ``None`` nothing is reserved.  The
+        ticket releases the whole set through :meth:`release_tickets`.
+        """
+
+        if callable(minimum_total_mojos):
+            required_for_count = minimum_total_mojos
+        else:
+            if (
+                type(minimum_total_mojos) is not int
+                or isinstance(minimum_total_mojos, bool)
+                or minimum_total_mojos < 0
+            ):
+                raise ValueError("minimum fee total must be a nonnegative integer")
+            fixed_minimum = minimum_total_mojos
+
+            def required_for_count(_count):
+                return fixed_minimum
+
+        for bound in (min_coins, 1 if max_coins is None else max_coins):
+            if type(bound) is not int or isinstance(bound, bool) or bound < 1:
+                raise ValueError("fee coin count bounds must be positive integers")
+        if max_coins is not None and max_coins < min_coins:
+            raise ValueError("fee coin count bounds are inverted")
+
+        with self._lock:
+            candidates = sorted(
+                (
+                    (amount, coin_id)
+                    for coin_id, amount in self._available
+                    if coin_id not in self._reserved
+                ),
+                key=lambda item: (-item[0], item[1]),
+            )
+            limit = len(candidates) if max_coins is None else min(
+                max_coins, len(candidates)
+            )
+            total = 0
+            for count in range(1, limit + 1):
+                total += candidates[count - 1][0]
+                if count < min_coins:
+                    continue
+                required = required_for_count(count)
+                if required is None:
+                    return None
+                if (
+                    type(required) is not int
+                    or isinstance(required, bool)
+                    or required < 0
+                ):
+                    raise ValueError("minimum fee total must be a nonnegative integer")
+                if total >= required:
+                    coin_ids = [coin_id for _amount, coin_id in candidates[:count]]
+                    self._next_reservation_ticket += 1
+                    ticket = self._next_reservation_ticket
+                    for coin_id in coin_ids:
+                        self._reserved.add(coin_id)
+                        self._reservation_tickets[coin_id] = ticket
+                    return coin_ids, total, ticket
+        return None
+
+    def release_tickets(self, coin_ids: list, ticket: int) -> bool:
+        """Release a whole multi-coin reservation, or nothing at all."""
+        with self._lock:
+            if (
+                type(coin_ids) is not list
+                or not coin_ids
+                or len(set(coin_ids)) != len(coin_ids)
+                or any(
+                    self._reservation_tickets.get(coin_id) != ticket
+                    for coin_id in coin_ids
+                )
+            ):
+                return False
+            for coin_id in coin_ids:
+                del self._reservation_tickets[coin_id]
+                self._reserved.discard(coin_id)
+            return True
+
     # ---- introspection ----
 
     @property
@@ -928,6 +1023,20 @@ class FeeCoinPool:
     def reserved_count(self) -> int:
         with self._lock:
             return len(self._reserved)
+
+    @property
+    def available_amounts(self) -> list[int]:
+        """Return unreserved fee-coin amounts in mojos, largest first."""
+
+        with self._lock:
+            return sorted(
+                (
+                    amount
+                    for cid, amount in self._available
+                    if cid not in self._reserved
+                ),
+                reverse=True,
+            )
 
     @property
     def largest_available_amount(self) -> int:
