@@ -729,6 +729,33 @@ class TestSettingsValidate(_FlaskBase):
         resp = self._post("/api/settings/validate", {"SPREAD_BPS": 100})
         self.assertEqual(resp.status_code, 200)
 
+    def _warnings(self, body):
+        return self._post("/api/settings/validate", body).get_json()["warnings"]
+
+    def test_thin_market_wide_spread_is_not_warned(self):
+        """Live 2026-11-26: Smart Settings picked a 25.8% base spread for a
+        thin MZ book whose outside spread was ~123%, then validation warned
+        that its own choice "can stall fills". Thin-market quotes are
+        anchored to the outside Dexie book, so the wide-spread warnings do
+        not apply there."""
+        warnings = self._warnings(
+            {"base_spread_bps": 2580, "SPREAD_BPS": 2580, "THIN_MARKET_MODE": True}
+        )
+        self.assertFalse([w for w in warnings if "very wide" in w])
+        self.assertFalse([w for w in warnings if "unlikely to fill" in w])
+
+    def test_wide_spread_still_warned_without_thin_market(self):
+        warnings = self._warnings(
+            {"base_spread_bps": 2580, "SPREAD_BPS": 2580, "THIN_MARKET_MODE": False}
+        )
+        self.assertTrue([w for w in warnings if "very wide" in w])
+        self.assertTrue([w for w in warnings if "unlikely to fill" in w])
+
+    def test_thin_market_mode_falls_back_to_saved_config(self):
+        with patch.object(api_server.cfg, "THIN_MARKET_MODE", True):
+            warnings = self._warnings({"base_spread_bps": 2580})
+        self.assertFalse([w for w in warnings if "very wide" in w])
+
     def test_response_has_valid_errors_warnings(self):
         resp = self._post("/api/settings/validate", {"SPREAD_BPS": 100})
         body = resp.get_json()

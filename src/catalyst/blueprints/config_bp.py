@@ -845,6 +845,12 @@ def api_settings_validate():
             return None
         return str(raw).strip().lower() in {"1", "true", "yes", "on"}
 
+    # Thin-market quotes are anchored inside the outside Dexie book, so a
+    # wide configured spread does not push offers out of the market there.
+    thin_market = _bool_value("THIN_MARKET_MODE", "thin_market_mode")
+    if thin_market is None:
+        thin_market = bool(getattr(cfg, "THIN_MARKET_MODE", False))
+
     if "SPREAD_BPS" in data:
         try:
             spread = float(data["SPREAD_BPS"])
@@ -852,7 +858,7 @@ def api_settings_validate():
                 warnings.append(
                     "Spread below 0.1% is very tight — high risk of adverse selection"
                 )
-            if spread > 2000:
+            if spread > 2000 and not thin_market:
                 warnings.append("Spread above 20% — offers unlikely to fill")
         except ValueError:
             errors.append("SPREAD_BPS must be a number")
@@ -943,7 +949,7 @@ def api_settings_validate():
             warnings.append(
                 "Base spread below 2% is very aggressive for live market making"
             )
-        elif base_spread > Decimal("1500"):
+        elif base_spread > Decimal("1500") and not thin_market:
             warnings.append("Base spread above 15% is very wide and can stall fills")
 
     if min_edge is not None and min_edge < 0:
