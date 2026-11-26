@@ -260,7 +260,11 @@ def read_fee_wallet_snapshot() -> dict:
     ids = [row["coin_id"] for rows in observed.values() for row in rows]
     if len(ids) != len(set(ids)):
         raise ValueError("FEE_WALLET_INVENTORY_UNAVAILABLE")
-    reconciliation = set(database.get_coin_reconciliation_protected_ids(ids))
+    # The protection query returns norm_coin_id ('0x'-prefixed) ids while the
+    # wallet rows are bare hex; compare in one canonical form.
+    reconciliation = {
+        _hex(coin_id) for coin_id in database.get_coin_reconciliation_protected_ids(ids)
+    }
     coins = []
     for asset, rows in observed.items():
         # DB 'reserve' designations are top-up pool fuel that prep and the bot

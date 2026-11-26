@@ -11847,7 +11847,7 @@ class CoinManager:
             return candidates
         try:
             protected = {
-                str(coin_id).strip().lower()
+                str(coin_id).strip().lower().removeprefix("0x")
                 for coin_id in get_coin_reconciliation_protected_ids(bounded_ids)
             }
         except Exception:
@@ -11855,7 +11855,7 @@ class CoinManager:
         return [
             coin_id
             for coin_id in candidates
-            if str(coin_id).strip().lower() not in protected
+            if str(coin_id).strip().lower().removeprefix("0x") not in protected
         ]
 
     # ------------------------------------------------------------------

@@ -87,6 +87,26 @@ def test_reconciliation_claim_is_protected_but_a_reserve_designation_is_not(
     assert coin.protected is protected
 
 
+def test_reconciliation_protection_matches_the_real_0x_prefixed_ids(live_reads):
+    """Live 2026-11-26: get_coin_reconciliation_protected_ids returns
+    norm_coin_id ('0x'-prefixed) ids but the wallet rows are bare hex, so the
+    membership test never matched, the planner picked fenced coins, and the
+    exact claim then refused the batch."""
+    coin_id = live_reads["xch"][0]["coin_id"]
+    patch = live_reads["monkeypatch"]
+    patch.setattr(database, "get_reserve_coins", lambda asset: [])
+    patch.setattr(
+        database,
+        "get_coin_reconciliation_protected_ids",
+        lambda _ids: ["0x" + coin_id.removeprefix("0x")],
+    )
+    coin = next(
+        c for c in _collect(live_reads)["snapshot"].coins if c.coin_id == coin_id
+    )
+    assert coin.protected is True
+    assert coin.purpose == "protected"
+
+
 @pytest.mark.parametrize(
     "cats",
     [
