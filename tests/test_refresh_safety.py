@@ -888,6 +888,55 @@ def test_replaying_task8_reconciled_cancel_waits_for_task9_proof(
     assert cancelled == []
 
 
+def test_all_cancel_ready_parents_retire_in_one_bulk_cancel(
+    isolated_database, monkeypatch
+):
+    """Live 2026-11-26: a 10-offer requote cancelled one parent per block."""
+
+    database.init_database()
+    database.acquire_runtime_mutation_lease(
+        owner_run_id="run-a",
+        owner_pid=1,
+        owner_host="test-host",
+        wallet_fingerprint_hash=_sha("wallet-a"),
+        network="mainnet",
+        lease_expires_at="2026-08-15T12:10:00.000000Z",
+        now="2026-08-15T12:00:00.000000Z",
+    )
+    for slot, name in enumerate(("p1", "p2", "p3")):
+        slot_key = f"ladder:{_sha('asset-a')}:buy:{slot}"
+        _prepare(name, slot_key=slot_key)
+        _confirm(name)
+        _prepare(
+            f"{name}-child", parent_intent_id=name, generation=1, slot_key=slot_key
+        )
+        _confirm(f"{name}-child")
+        database.bind_refresh_lineage(name, f"{name}-child")
+        database.record_offer_intent_visibility(
+            f"{name}-child", publication_identity=f"registry:{name}-child"
+        )
+
+    from offer_manager import OfferManager
+
+    monkeypatch.setattr("offer_manager.cfg.CAT_ASSET_ID", _sha("asset-a"))
+    manager = OfferManager.__new__(OfferManager)
+    calls = []
+    manager.cancel_offers = lambda ids, **kwargs: calls.append(
+        (list(ids), kwargs.get("reason"))
+    )
+
+    parents, pause = manager._collect_staged_refresh_parents(
+        [{"trade_id": _sha(f"trade:{name}")} for name in ("p1", "p2", "p3")], "buy"
+    )
+
+    assert parents == {}
+    assert pause == "awaiting_task8_task9"
+    assert len(calls) == 1
+    ids, reason = calls[0]
+    assert sorted(ids) == sorted(_sha(f"trade:{name}") for name in ("p1", "p2", "p3"))
+    assert reason == "refresh_lineage"
+
+
 def test_pending_lineage_query_finds_parent_when_only_its_live_child_remains(
     isolated_database,
 ):

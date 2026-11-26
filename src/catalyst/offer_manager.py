@@ -804,12 +804,21 @@ class OfferManager:
         # exact identity, state, and slot validation.  Task 8 remains the
         # only cancellation authority and owns its wallet effect.
         action_priority = {"commit": 0, "cancel": 1, "wait": 2}
+        # Every cancel-ready parent goes into ONE Task 8 call, which Sage
+        # settles as a single native bulk-cancel transaction.  Cancelling one
+        # parent per cycle serialised a requote behind one block per offer
+        # (live 2026-11-26: a 10-offer inner requote took ~5 min per parent
+        # while the replaced quotes stayed live beside their children).
+        cancel_batch: List[str] = []
+        deferred_pause: Optional[str] = None
         for action, parent, pause in sorted(
             resume_actions,
             key=lambda item: (action_priority[item[0]], item[1]["intent_id"]),
         ):
             if action == "wait":
-                return {}, pause
+                if cancel_batch:
+                    break
+                return {}, deferred_pause or pause
             if action == "commit":
                 completion = database.commit_refresh_lineage_completion(
                     parent["intent_id"]
@@ -835,7 +844,8 @@ class OfferManager:
                 parent["intent_id"], require_visible=True
             )
             if not eligibility.get("eligible"):
-                return {}, "awaiting_visibility_or_terminal_proof"
+                deferred_pause = deferred_pause or "awaiting_visibility_or_terminal_proof"
+                continue
             trade_id = parent.get("sage_trade_id")
             events = database.get_offer_operation_events(f"cancel:{trade_id}")
             if events:
@@ -844,11 +854,16 @@ class OfferManager:
                     latest.get("phase") == "RECONCILED"
                     and latest.get("outcome") == CANCEL_CONFIRMED
                 ):
-                    return {}, "awaiting_task8_task9"
+                    deferred_pause = deferred_pause or "awaiting_task8_task9"
+                    continue
+            cancel_batch.append(trade_id)
+        if cancel_batch:
             self.cancel_offers(
-                [trade_id], reason="refresh_lineage", skip_confirmation=False
+                cancel_batch, reason="refresh_lineage", skip_confirmation=False
             )
             return {}, "awaiting_task8_task9"
+        if deferred_pause is not None:
+            return {}, deferred_pause
         return candidates, None
 
     def _advance_pending_refresh_lineage(
