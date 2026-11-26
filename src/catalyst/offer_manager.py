@@ -2152,6 +2152,24 @@ class OfferManager:
             normalized = "0x" + normalized
         return normalized
 
+    @staticmethod
+    def _refresh_slot_order(staged: List[tuple]) -> List[int]:
+        """Slots to refresh, oldest live offer first.
+
+        Prices come from each slot, so order only decides which slots get a
+        coin when matching tier coins run short.  Slot-number order let the
+        same low slots win every round and starved the rest (live 2026-11-26:
+        three inner offers per side stayed at a prior Close the Gap price while
+        every requote re-replaced slots 0-6).  Oldest-first rotates coverage.
+        """
+
+        def key(item: tuple) -> tuple:
+            offer, _parent, slot = item
+            created = offer.get("created_at") if isinstance(offer, dict) else None
+            return (str(created or ""), slot)
+
+        return [slot for _offer, _parent, slot in sorted(staged, key=key)]
+
     def _sort_open_offers_for_requote(
         self, offers: List[Dict], side: str, mid_price: Decimal = None
     ) -> List[Dict]:
@@ -6494,7 +6512,7 @@ class OfferManager:
                 current_price,
                 side,
                 num_offers=len(staged),
-                slot_sequence=sorted(refresh_parent_ids),
+                slot_sequence=self._refresh_slot_order(staged),
                 total_slots=(
                     cfg.MAX_ACTIVE_BUY_OFFERS
                     if side == "buy"

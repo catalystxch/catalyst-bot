@@ -1883,3 +1883,20 @@ def test_requote_reuses_a_live_parent_whose_child_died(
     assert cancelled == []
     assert pause is None
     assert list(parents) == ["dead-parent"]
+
+
+def test_refresh_slots_are_offered_coins_oldest_offer_first():
+    """Live 2026-11-26: slot-number order starved three stale inner slots."""
+
+    from offer_manager import OfferManager
+
+    staged = [
+        ({"created_at": "2026-11-26 18:35:38"}, {}, 0),
+        ({"created_at": "2026-11-26 18:35:37"}, {}, 1),
+        ({"created_at": "2026-11-26 15:55:48"}, {}, 7),
+        ({"created_at": "2026-11-26 15:55:49"}, {}, 9),
+        ({"created_at": "2026-11-26 15:55:48"}, {}, 8),
+    ]
+
+    assert OfferManager._refresh_slot_order(staged) == [7, 8, 9, 1, 0]
+
