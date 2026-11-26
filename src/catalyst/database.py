@@ -10980,7 +10980,12 @@ def _acquire_wallet_effect_process_authority(
     try:
         import mutation_gate
 
-        permit = mutation_gate.enter_wallet_mutation(f"wallet-effect:{operation_id}")
+        # Same admission lock as offer prepares: a coin-prep effect never starts
+        # between an offer path's in-flight check and its PREPARED journal row.
+        with mutation_gate.wallet_effect_admission_lock():
+            permit = mutation_gate.enter_wallet_mutation(
+                mutation_gate.WALLET_EFFECT_OPERATION_PREFIX + operation_id
+            )
         binding, _adapter = mutation_gate.require_wallet_mutation_permit_authority(
             permit, f"wallet-effect:{operation_id}:claim"
         )

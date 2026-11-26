@@ -3221,32 +3221,33 @@ class OfferManager:
             }
             self._offer_creation_crash_boundary("before_intent_commit", intent)
             try:
-                database.prepare_offer_intent(
-                    intent_id=intent.intent_id,
-                    operation_id=intent.operation_id,
-                    event_id=f"{intent.operation_id}:prepared",
-                    run_id=run_id,
-                    wallet_fingerprint_hash=wallet_hash,
-                    network=network,
-                    asset_id=intent.asset_id,
-                    side=intent.side,
-                    tier=intent.tier,
-                    purpose=intent.purpose,
-                    slot_key=intent.slot_key,
-                    generation=intent.generation,
-                    parent_intent_id=intent.parent_intent_id,
-                    offered_amount_atomic=intent.offered_amount_atomic,
-                    requested_amount_atomic=intent.requested_amount_atomic,
-                    selected_coin_ids_json=[intent.selected_coin_id],
-                    cat_decimals=int(getattr(cfg, "CAT_DECIMALS", 3)),
-                    fee_mojos_xch=0,
-                    fee_provenance="EXPLICIT_CREATE_OFFER_FEE_V1",
-                    wallet_identity_json=journal,
-                    evidence_json=prepared_evidence,
-                    prepared_at=prepared_at,
-                    reserve_selected_coins=True,
-                    require_new_intent=True,
-                )
+                with mutation_gate.offer_operation_admission("wallet:create_offer"):
+                    database.prepare_offer_intent(
+                        intent_id=intent.intent_id,
+                        operation_id=intent.operation_id,
+                        event_id=f"{intent.operation_id}:prepared",
+                        run_id=run_id,
+                        wallet_fingerprint_hash=wallet_hash,
+                        network=network,
+                        asset_id=intent.asset_id,
+                        side=intent.side,
+                        tier=intent.tier,
+                        purpose=intent.purpose,
+                        slot_key=intent.slot_key,
+                        generation=intent.generation,
+                        parent_intent_id=intent.parent_intent_id,
+                        offered_amount_atomic=intent.offered_amount_atomic,
+                        requested_amount_atomic=intent.requested_amount_atomic,
+                        selected_coin_ids_json=[intent.selected_coin_id],
+                        cat_decimals=int(getattr(cfg, "CAT_DECIMALS", 3)),
+                        fee_mojos_xch=0,
+                        fee_provenance="EXPLICIT_CREATE_OFFER_FEE_V1",
+                        wallet_identity_json=journal,
+                        evidence_json=prepared_evidence,
+                        prepared_at=prepared_at,
+                        reserve_selected_coins=True,
+                        require_new_intent=True,
+                    )
             except Exception as exc:
                 message = str(exc)
                 if (
@@ -7070,24 +7071,25 @@ class OfferManager:
         journal: dict,
         claim_effect: bool = True,
     ) -> bool:
-        claim = database.prepare_offer_cancel(
-            operation_id=intent.operation_id,
-            event_id=f"{intent.operation_id}:attempt:{attempt}:prepared",
-            trade_id=intent.trade_id,
-            intent_id=intent.intent_id,
-            attempt=attempt,
-            wallet_identity_json=journal,
-            evidence_json=OfferManager._cancel_prepared_evidence(
-                intent,
+        with mutation_gate.offer_operation_admission("wallet:cancel_offer"):
+            claim = database.prepare_offer_cancel(
+                operation_id=intent.operation_id,
+                event_id=f"{intent.operation_id}:attempt:{attempt}:prepared",
+                trade_id=intent.trade_id,
+                intent_id=intent.intent_id,
                 attempt=attempt,
-                reason=reason,
-                cohort_id=cohort_id,
-                cohort_size=cohort_size,
-                member_id=member_id,
-                journal=journal,
-            ),
-            claim_effect=claim_effect,
-        )
+                wallet_identity_json=journal,
+                evidence_json=OfferManager._cancel_prepared_evidence(
+                    intent,
+                    attempt=attempt,
+                    reason=reason,
+                    cohort_id=cohort_id,
+                    cohort_size=cohort_size,
+                    member_id=member_id,
+                    journal=journal,
+                ),
+                claim_effect=claim_effect,
+            )
         if not claim_effect:
             if type(claim) is not dict:
                 raise ValueError("cancellation prepared event is invalid")
@@ -8740,10 +8742,13 @@ class OfferManager:
                                 ),
                             }
                         )
-                    cohort_prepare = database.prepare_offer_cancel_cohort(
-                        manifest_json=manifest,
-                        member_requests_json=requests,
-                    )
+                    with mutation_gate.offer_operation_admission(
+                        "wallet:cancel_offer"
+                    ):
+                        cohort_prepare = database.prepare_offer_cancel_cohort(
+                            manifest_json=manifest,
+                            member_requests_json=requests,
+                        )
                     if cohort_prepare["inserted"] is False:
                         replay_results = {}
                         for (

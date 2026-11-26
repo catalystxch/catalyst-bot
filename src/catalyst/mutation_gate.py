@@ -19,6 +19,7 @@ import threading
 import time
 import uuid
 import weakref
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import wraps
@@ -35,6 +36,8 @@ except Exception:  # pragma: no cover - only minimal diagnostic environments
     def slog(*_args, **_kwargs):
         return None
 
+
+WALLET_EFFECT_OPERATION_PREFIX = "wallet-effect:"
 
 DELEGATION_ID_ENV = "_CATALYST_DELEGATION_ID"
 DELEGATION_TOKEN_ENV = "_CATALYST_DELEGATION_TOKEN"
@@ -2094,6 +2097,32 @@ class MutationGate:
         with self._lock:
             return len(self._active_wallet_mutations)
 
+    def _active_wallet_effect_operations_locked(self) -> list[str]:
+        return sorted(
+            operation
+            for permit, operation in self._active_mutations.items()
+            if permit in self._active_wallet_mutations
+            and operation.startswith(WALLET_EFFECT_OPERATION_PREFIX)
+        )
+
+    def active_wallet_effect_operations(self) -> list[str]:
+        """Name every coin-prep style wallet effect whose adapter call is live."""
+
+        with self._lock:
+            return self._active_wallet_effect_operations_locked()
+
+    def wait_for_wallet_effects_to_settle(self, timeout_seconds: float) -> bool:
+        """Wait boundedly until no wallet-effect permit is held in this process."""
+
+        deadline = time.monotonic() + max(0.0, float(timeout_seconds))
+        with self._mutation_condition:
+            while self._active_wallet_effect_operations_locked():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._mutation_condition.wait(timeout=remaining)
+            return True
+
     @_stop_callback_boundary
     def trip(
         self, reason_code: str, blocking_operation_ids: list[str] | tuple[str, ...]
@@ -3534,6 +3563,66 @@ def initialize(
 def current_runtime() -> Optional[MutationGate]:
     with _runtime_lock:
         return _runtime
+
+
+# Admission between offer operations and coin-prep wallet effects.
+#
+# A PREPARED offer journal row refuses every other wallet adapter call, and a
+# live wallet-effect permit means a coin-prep adapter call is in flight. When
+# the bot loop journaled a trim cancel while a top-up split was mid-call, the
+# split came back UNKNOWN, the cancel could not finish, the latch held both
+# kinds of blocker and the bot stopped (live 2026-11-26 19:41). Offer prepares
+# and wallet-effect admissions therefore take this lock, and an offer prepare
+# first waits for in-flight wallet effects to return.
+_wallet_effect_admission_lock = threading.RLock()
+
+OFFER_PREPARE_WALLET_EFFECT_WAIT_SECONDS = 20.0
+
+
+def wallet_effect_admission_lock() -> threading.RLock:
+    return _wallet_effect_admission_lock
+
+
+def active_wallet_effect_operations() -> list[str]:
+    reader = getattr(current_runtime(), "active_wallet_effect_operations", None)
+    return reader() if callable(reader) else []
+
+
+@contextmanager
+def offer_operation_admission(
+    operation: str,
+    *,
+    timeout_seconds: float = OFFER_PREPARE_WALLET_EFFECT_WAIT_SECONDS,
+):
+    """Hold off new offer journal rows while a coin-prep wallet effect is live.
+
+    Raises :class:`MutationBlocked` (without tripping anything) when the effect
+    is still in flight after the bounded wait, so callers defer to a later cycle.
+    """
+
+    safe_operation = _safe_operation(operation)
+    runtime = current_runtime()
+    if runtime is None or not callable(
+        getattr(runtime, "wait_for_wallet_effects_to_settle", None)
+    ):
+        # No owned runtime (or an embedder stand-in): nothing tracks effects.
+        yield
+        return
+    if not runtime.wait_for_wallet_effects_to_settle(timeout_seconds):
+        slog(
+            "SAFETY",
+            "Offer operation deferred while a coin-prep wallet effect is in flight",
+            {
+                "operation": safe_operation,
+                "wallet_effects": runtime.active_wallet_effect_operations()[:4],
+            },
+            level="info",
+        )
+        raise MutationBlocked("UNRESOLVED_OPERATIONS", safe_operation)
+    with _wallet_effect_admission_lock:
+        if runtime.active_wallet_effect_operations():
+            raise MutationBlocked("UNRESOLVED_OPERATIONS", safe_operation)
+        yield
 
 
 def _uninitialized_status() -> GateStatus:

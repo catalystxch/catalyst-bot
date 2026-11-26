@@ -9925,3 +9925,92 @@ def test_release_clears_a_fence_installed_at_an_older_unobserved_generation(
 
     assert released["released"] is True
     assert gate.status().allowed is True
+
+
+def _hold_coin_prep_permit(gate, permit="coin-prep-permit"):
+    """Mirror a top-up split whose wallet adapter call is still in flight."""
+
+    with gate._lock:
+        gate._active_mutations[permit] = "wallet-effect:coin-prep:" + "a" * 64
+        gate._active_wallet_mutations.add(permit)
+        gate._active_mutations["cancel-permit"] = "wallet:cancel_offer"
+        gate._active_wallet_mutations.add("cancel-permit")
+    return permit
+
+
+def test_wallet_effect_wait_returns_once_the_coin_prep_permit_exits(
+    isolated_gate_database,
+):
+    _path, clock = isolated_gate_database
+    gate = _gate(clock)
+    permit = _hold_coin_prep_permit(gate)
+
+    assert gate.active_wallet_effect_operations() == [
+        "wallet-effect:coin-prep:" + "a" * 64
+    ]
+    assert gate.wait_for_wallet_effects_to_settle(0.05) is False
+
+    threading.Timer(0.1, gate.exit_mutation, args=(permit,)).start()
+    assert gate.wait_for_wallet_effects_to_settle(5.0) is True
+    # The offer path's own cancel permit is not a wallet effect.
+    assert gate.active_wallet_effect_operations() == []
+
+
+def test_offer_prepare_defers_without_tripping_while_coin_prep_is_live(
+    isolated_gate_database, monkeypatch
+):
+    """Live 2026-11-26 19:41: a trim cancel journaled mid top-up split stopped the bot."""
+
+    _path, clock = isolated_gate_database
+    gate = _gate(clock)
+    _hold_coin_prep_permit(gate)
+    monkeypatch.setattr(mutation_gate, "current_runtime", lambda: gate)
+    ran = []
+
+    with pytest.raises(mutation_gate.MutationBlocked) as blocked:
+        with mutation_gate.offer_operation_admission(
+            "wallet:cancel_offer", timeout_seconds=0.05
+        ):
+            ran.append(True)
+
+    assert blocked.value.reason_code == "UNRESOLVED_OPERATIONS"
+    assert ran == []
+    assert database.get_runtime_safety_latch()["state"] == "resolved"
+    assert gate._local_reason_code == ""
+
+
+def test_coin_prep_claim_waits_for_an_offer_prepare_in_progress(
+    isolated_gate_database, monkeypatch
+):
+    _path, clock = isolated_gate_database
+    gate = _gate(clock)
+    monkeypatch.setattr(mutation_gate, "current_runtime", lambda: gate)
+    entered = []
+
+    def fake_enter(operation):
+        entered.append(operation)
+        raise mutation_gate.MutationBlocked("UNRESOLVED_OPERATIONS", operation)
+
+    monkeypatch.setattr(mutation_gate, "enter_wallet_mutation", fake_enter)
+    holding = threading.Event()
+    release = threading.Event()
+
+    def offer_prepare():
+        with mutation_gate.offer_operation_admission("wallet:cancel_offer"):
+            holding.set()
+            release.wait(5.0)
+
+    offer = threading.Thread(target=offer_prepare)
+    offer.start()
+    assert holding.wait(5.0)
+    claim = threading.Thread(
+        target=database._acquire_wallet_effect_process_authority,
+        args=("coin-prep:" + "b" * 64,),
+    )
+    claim.start()
+    time.sleep(0.2)
+    assert entered == []  # the split cannot start while the cancel journals
+    release.set()
+    offer.join(5.0)
+    claim.join(5.0)
+    assert entered == ["wallet-effect:coin-prep:" + "b" * 64]
