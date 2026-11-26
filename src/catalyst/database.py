@@ -10937,7 +10937,10 @@ def _acquire_wallet_effect_process_authority(
         state.generation = None
         state.dispatch_token = None
         return state
-    except Exception:
+    except Exception as exc:
+        _log_wallet_effect_claim_refused(
+            operation_id, "process_authority_error", type(exc).__name__ + ": " + str(exc)[:160]
+        )
         if permit is not None:
             try:
                 import mutation_gate
@@ -11006,6 +11009,24 @@ def _wallet_effect_runtime_authority_is_current(
     )
 
 
+def _log_wallet_effect_claim_refused(
+    operation_id: Any, reason: str, detail: Any = None
+) -> None:
+    """Say why an exact wallet-effect claim was refused; never raises."""
+
+    try:
+        from super_log import slog
+
+        slog(
+            "WALLET_EFFECT",
+            f"claim refused: {reason}",
+            {"operation_id": str(operation_id)[:96], "reason": reason, "detail": detail},
+            level="warn",
+        )
+    except Exception:
+        pass
+
+
 def claim_wallet_effect(
     *,
     operation_id: str,
@@ -11026,9 +11047,11 @@ def claim_wallet_effect(
             allow_empty=True,
         )
     except (TypeError, ValueError):
+        _log_wallet_effect_claim_refused(operation_id, "invalid_cohort")
         return None
     cohort = sorted(set(source) | set(fee))
     if len(cohort) > _MAX_WALLET_EFFECT_COIN_IDS:
+        _log_wallet_effect_claim_refused(operation_id, "cohort_too_large", len(cohort))
         return None
     cohort_json = json.dumps(
         cohort, ensure_ascii=True, sort_keys=True, separators=(",", ":")
@@ -11037,6 +11060,7 @@ def claim_wallet_effect(
     when = _stability_timestamp_or_now(claimed_at, "claimed_at")
     process_authority = _acquire_wallet_effect_process_authority(safe_operation)
     if process_authority is None:
+        _log_wallet_effect_claim_refused(safe_operation, "process_authority_unavailable")
         return None
     conn = _stability_connection()
     retained = False
@@ -11044,17 +11068,26 @@ def claim_wallet_effect(
         conn.execute("BEGIN IMMEDIATE")
         if not _wallet_effect_runtime_authority_is_current(conn, process_authority):
             conn.rollback()
+            _log_wallet_effect_claim_refused(safe_operation, "runtime_authority_stale")
             return None
         unavailable = _nonterminal_registry_coin_ids(
             conn
         ) | _active_wallet_effect_coin_ids(conn)
         if unavailable.intersection(cohort):
             conn.rollback()
+            _log_wallet_effect_claim_refused(
+                safe_operation,
+                "coin_already_claimed_or_reserved",
+                sorted(unavailable.intersection(cohort))[:8],
+            )
             return None
         for coin_id in cohort:
             outcome = _authoritative_coin_outcome(conn, coin_id)
             if outcome is not None and outcome["disposition"] == "spent":
                 conn.rollback()
+                _log_wallet_effect_claim_refused(
+                    safe_operation, "coin_proven_spent", coin_id
+                )
                 return None
         placeholders = ",".join("?" for _coin_id in cohort)
         rows = conn.execute(
@@ -11062,11 +11095,16 @@ def claim_wallet_effect(
             f"WHERE coin_id IN ({placeholders})",
             tuple(cohort),
         ).fetchall()
-        if any(
-            row["status"] not in {"free", "gone"} or row["trade_id"] is not None
+        busy = [
+            row["coin_id"]
             for row in rows
-        ):
+            if row["status"] not in {"free", "gone"} or row["trade_id"] is not None
+        ]
+        if busy:
             conn.rollback()
+            _log_wallet_effect_claim_refused(
+                safe_operation, "coin_locked_or_offer_bound", busy[:8]
+            )
             return None
         generation_row = conn.execute(
             "SELECT COALESCE(MAX(generation), 0) FROM wallet_effect_claims "
@@ -11128,9 +11166,12 @@ def claim_wallet_effect(
             "cohort_coin_ids": cohort,
             "cohort_coin_ids_sha256": cohort_sha,
         }
-    except Exception:
+    except Exception as exc:
         if conn.in_transaction:
             conn.rollback()
+        _log_wallet_effect_claim_refused(
+            safe_operation, "claim_write_failed", type(exc).__name__
+        )
         return None
     finally:
         conn.close()
