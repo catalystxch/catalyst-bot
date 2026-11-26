@@ -7,6 +7,8 @@ from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
+import pytest
+
 import coin_manager
 import database
 import mutation_gate
@@ -405,10 +407,103 @@ def test_runtime_fee_topup_contract_purposes_new_coins_as_fee_reserve():
     ]
 
 
+def _settled_detail(heights: dict) -> dict:
+    return {
+        "0x" + coin_id: {
+            "amount": amount,
+            "created_height": height,
+            "spent_height": None,
+        }
+        for coin_id, (amount, height) in heights.items()
+    }
+
+
+def _runtime_confirmation_case(monkeypatch, detail):
+    identity = _identity()
+    operation = {
+        "operation_id": "coin-prep:" + "c" * 64,
+        "source_coin_ids_json": json.dumps([SOURCE]),
+        "target_contract_json": json.dumps(_prep_contract()["target_contract"]),
+        "wallet_identity_json": json.dumps(identity),
+        "prepared_evidence_json": json.dumps({"pre_view_coin_ids": [SOURCE]}),
+        "effect_claim_token": "a" * 64,
+        "effect_claim_generation": 1,
+    }
+    receipt = coin_manager._PreparedWalletEffectReceipt(
+        result={"transaction_id": "0xtx"},
+        operation=operation,
+        dispatch_outcome="SUBMITTED",
+    )
+    recorded = []
+    observed = datetime(2026, 8, 22, 20, 0, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(
+        mutation_gate,
+        "validate_wallet_identity",
+        lambda *_a, **_k: {
+            "allowed": True,
+            "observed_at_utc": observed.isoformat(timespec="microseconds").replace(
+                "+00:00", "Z"
+            ),
+        },
+    )
+    monkeypatch.setattr(
+        coin_manager,
+        "get_wallet_identity",
+        lambda: {"success": True, "fingerprint": 736588221, "network_id": "mainnet"},
+    )
+    monkeypatch.setattr(coin_manager, "get_owned_coins_detailed", lambda _wid: detail)
+    monkeypatch.setattr(
+        coin_manager,
+        "record_coin_prep_operation_outcome",
+        lambda *args, **kwargs: recorded.append((args, kwargs)),
+    )
+    monkeypatch.setattr(database, "upsert_coin", lambda **kwargs: True)
+    monkeypatch.setattr(database, "set_coin_designation", lambda *a, **k: True)
+    manager = coin_manager.CoinManager.__new__(coin_manager.CoinManager)
+    confirmed = manager._confirm_runtime_topup_prep(
+        receipt,
+        owned_map={"0x" + TARGET: 100, "0x" + CHANGE: 400},
+    )
+    return confirmed, recorded
+
+
+@pytest.mark.parametrize(
+    "detail",
+    [
+        # Live 2026-11-22: Sage listed the predicted output one second after
+        # submission; it never settled and later vanished.
+        _settled_detail({TARGET: (100, None), CHANGE: (400, None)}),
+        _settled_detail({TARGET: (100, 5_000_000), CHANGE: (400, 0)}),
+        _settled_detail({TARGET: (100, 5_000_000)}),
+        None,
+    ],
+)
+def test_runtime_topup_optimistic_output_view_is_not_confirmation(monkeypatch, detail):
+    """Only outputs with a positive created_height prove the effect settled."""
+
+    confirmed, recorded = _runtime_confirmation_case(monkeypatch, detail)
+    assert confirmed is False
+    assert recorded == []
+
+
+def test_runtime_topup_settled_outputs_confirm(monkeypatch):
+    confirmed, recorded = _runtime_confirmation_case(
+        monkeypatch,
+        _settled_detail({TARGET: (100, 5_000_000), CHANGE: (400, 5_000_000)}),
+    )
+    assert confirmed is True
+    assert recorded[0][1]["outcome"] == "CONFIRMED"
+
+
 def test_runtime_topup_confirmation_records_exact_new_outputs(monkeypatch):
     """A fresh complete post-view clears the submitted latch with exact outputs."""
 
     identity = _identity()
+    monkeypatch.setattr(
+        coin_manager,
+        "get_owned_coins_detailed",
+        lambda _wid: _settled_detail({TARGET: (100, 7), CHANGE: (400, 7)}),
+    )
     operation = {
         "operation_id": "coin-prep:" + "b" * 64,
         "source_coin_ids_json": json.dumps([SOURCE]),

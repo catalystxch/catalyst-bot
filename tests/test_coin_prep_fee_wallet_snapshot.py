@@ -687,3 +687,47 @@ def test_live_reserve_fuel_wallet_is_funded_and_every_batch_keeps_the_floor(
         pytest.fail("live-shape prep rounds did not converge")
     assert len(plan.reused_target_ids) == len(targets)
     assert 0 < spent_fees <= fee_funding
+
+
+def test_snapshot_gives_rule_b_its_complete_view_before_protection(live_reads):
+    """The fee snapshot hands its fresh complete selectable view to the
+    unsettled-confirmation check before computing protection, so a released
+    claim is plannable in the very same snapshot."""
+    patch = live_reads["monkeypatch"]
+    patch.setattr(database, "get_reserve_coins", lambda asset: [])
+    calls = []
+    released = {"done": False}
+    xch_id = live_reads["xch"][0]["coin_id"]
+    cat_id = live_reads["cat"][0]["coin_id"]
+
+    def reconcile(view):
+        calls.append(("reconcile", view))
+        released["done"] = True
+        return []
+
+    def protection(ids):
+        calls.append(("protect", sorted(ids)))
+        return [] if released["done"] else ["0x" + cat_id]
+
+    patch.setattr(database, "reconcile_unsettled_coin_prep_confirmations", reconcile)
+    patch.setattr(database, "get_coin_reconciliation_protected_ids", protection)
+    coins = _collect(live_reads)["snapshot"].coins
+
+    assert [name for name, _ in calls] == ["reconcile", "protect"]
+    view = calls[0][1]
+    assert view["fresh"] is True and view["complete"] is True
+    assert view["wallet_fingerprint"] == 736588221
+    assert view["network"] == "mainnet"
+    assert view["selectable_coin_ids"] == {"xch": [xch_id], "cat": [cat_id]}
+    assert not any(c.protected for c in coins)
+
+
+def test_snapshot_survives_a_failing_rule_b_check(live_reads):
+    patch = live_reads["monkeypatch"]
+    patch.setattr(database, "get_reserve_coins", lambda asset: [])
+
+    def boom(_view):
+        raise RuntimeError("db busy")
+
+    patch.setattr(database, "reconcile_unsettled_coin_prep_confirmations", boom)
+    assert len(_collect(live_reads)["snapshot"].coins) == 2

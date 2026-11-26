@@ -9,6 +9,7 @@ and HTTP/native integration follow this boundary.
 import os
 import re
 import json
+from datetime import datetime, timezone
 from decimal import Decimal
 
 from coin_prep_batch_plan import CoinSnapshot, SelectableCoin
@@ -199,6 +200,40 @@ def _selectable_inventory(asset_id: str | None, network: str) -> list[dict]:
     raise ValueError("FEE_WALLET_INVENTORY_UNAVAILABLE")
 
 
+def _reconcile_unsettled_confirmations(
+    identity: dict, observed: dict, observed_at: datetime
+) -> None:
+    """Give Rule B the complete, identity-bracketed view this read just made.
+
+    A confirmed Coin Prep effect whose sources are all selectable again long
+    after it finalized never settled; the database journals that and releases
+    its claim before protection is computed.  Never blocks the snapshot.
+    """
+    try:
+        database.reconcile_unsettled_coin_prep_confirmations(
+            {
+                "fresh": True,
+                "complete": True,
+                "observed_at": observed_at.isoformat(timespec="microseconds").replace(
+                    "+00:00", "Z"
+                ),
+                "wallet_fingerprint": identity["wallet_fingerprint"],
+                "network": identity["network"],
+                "selectable_coin_ids": {
+                    asset: [row["coin_id"] for row in rows]
+                    for asset, rows in observed.items()
+                },
+            }
+        )
+    except Exception as exc:
+        database.log_event(
+            "warning",
+            "coin_prep_reversion_check_failed",
+            "Unsettled Coin Prep confirmation check failed; claims stay fenced.",
+            data={"error": str(exc)[:160]},
+        )
+
+
 def read_fee_wallet_snapshot() -> dict:
     """Derive fresh trusted identity, exact asset and complete coin inventory."""
     config = _configuration()
@@ -239,6 +274,7 @@ def read_fee_wallet_snapshot() -> dict:
         asset: _selectable_inventory(aid, identity["network"])
         for asset, aid in (("xch", None), ("cat", asset_id))
     }
+    observed_at = datetime.now(timezone.utc)
     address = wallet.get_next_address(config["WALLET_ID_XCH"], new_address=False)
     if not _succeeded(address) or type(address.get("address")) is not str:
         raise ValueError("FEE_WALLET_ADDRESS_UNAVAILABLE")
@@ -260,6 +296,7 @@ def read_fee_wallet_snapshot() -> dict:
     ids = [row["coin_id"] for rows in observed.values() for row in rows]
     if len(ids) != len(set(ids)):
         raise ValueError("FEE_WALLET_INVENTORY_UNAVAILABLE")
+    _reconcile_unsettled_confirmations(identity, observed, observed_at)
     # The protection query returns norm_coin_id ('0x'-prefixed) ids while the
     # wallet rows are bare hex; compare in one canonical form.
     reconciliation = {

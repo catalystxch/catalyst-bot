@@ -2663,6 +2663,62 @@ BEGIN
     SELECT RAISE(ABORT, 'wallet effect claim resolution is invalid');
 END;
 
+-- A CONFIRMED coin prep outcome can rest on an optimistic local wallet view.
+-- When a later fresh, complete wallet view shows every consumed source
+-- selectable again (and the expected outputs absent and never used by us),
+-- the effect never settled.  This append-only journal records that proof and
+-- is the only authority that releases the confirmed claim's cohort.
+CREATE TABLE IF NOT EXISTS coin_prep_operation_reversions (
+    operation_id                TEXT PRIMARY KEY,
+    claim_token                 TEXT NOT NULL UNIQUE CHECK(length(claim_token)=64),
+    generation                  INTEGER NOT NULL CHECK(generation>0),
+    outcome                     TEXT NOT NULL
+        CHECK(outcome='REVERTED_NOT_SETTLED'),
+    evidence_json               TEXT NOT NULL,
+    evidence_sha256             TEXT NOT NULL CHECK(length(evidence_sha256)=64),
+    recorded_at                 TEXT NOT NULL,
+    FOREIGN KEY(operation_id) REFERENCES coin_prep_operations(operation_id),
+    FOREIGN KEY(claim_token) REFERENCES wallet_effect_claims(claim_token)
+);
+CREATE TRIGGER IF NOT EXISTS coin_prep_operation_reversions_no_update
+BEFORE UPDATE ON coin_prep_operation_reversions
+BEGIN
+    SELECT RAISE(ABORT, 'coin_prep_operation_reversions is append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS coin_prep_operation_reversions_no_delete
+BEFORE DELETE ON coin_prep_operation_reversions
+BEGIN
+    SELECT RAISE(ABORT, 'coin_prep_operation_reversions is append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS coin_prep_operation_reversions_guard
+BEFORE INSERT ON coin_prep_operation_reversions
+WHEN catalyst_is_canonical_json(NEW.evidence_json)<>1
+  OR catalyst_sha256(NEW.evidence_json) IS NOT NEW.evidence_sha256
+  OR json_extract(NEW.evidence_json, '$.reason_code') IS NOT 'REVERTED_NOT_SETTLED'
+  OR json_extract(NEW.evidence_json, '$.operation_id') IS NOT NEW.operation_id
+  OR json_extract(NEW.evidence_json, '$.effect_claim_token') IS NOT NEW.claim_token
+  OR json_extract(NEW.evidence_json, '$.effect_claim_generation') IS NOT NEW.generation
+  OR NOT EXISTS (
+      SELECT 1
+        FROM coin_prep_operations AS operation
+        JOIN wallet_effect_claims AS claim
+          ON claim.claim_token=operation.effect_claim_token
+         AND claim.generation=operation.effect_claim_generation
+         AND claim.operation_id=operation.operation_id
+       WHERE operation.operation_id=NEW.operation_id
+         AND operation.outcome='CONFIRMED'
+         AND operation.effect_claim_token=NEW.claim_token
+         AND operation.effect_claim_generation=NEW.generation
+         AND json_extract(operation.outcome_evidence_json, '$.reason_code')=
+             'AUTHORITATIVE_POST_VIEW_CONFIRMED'
+         AND catalyst_sha256(operation.outcome_evidence_json)=json_extract(
+               NEW.evidence_json, '$.confirmed_evidence_sha256'
+             )
+  )
+BEGIN
+    SELECT RAISE(ABORT, 'coin prep reversion lacks bound confirmed evidence');
+END;
+
 -- The sole economic-fill capability.  A fills.verification_status value is
 -- compatibility metadata only; readers must join this immutable projection
 -- and compare every economic/receipt field before treating a row as real.
@@ -4546,6 +4602,15 @@ _STABILITY_REQUIRED_COLUMNS = {
         "evidence_json",
         "evidence_sha256",
         "resolved_at",
+    },
+    "coin_prep_operation_reversions": {
+        "operation_id",
+        "claim_token",
+        "generation",
+        "outcome",
+        "evidence_json",
+        "evidence_sha256",
+        "recorded_at",
     },
     "offer_fill_hook_outbox": {
         "fill_id",
@@ -7439,6 +7504,7 @@ def _migrate_stability_schema() -> None:
                 "wallet_effect_claim_authorities",
                 "wallet_effect_dispatches",
                 "wallet_effect_claim_resolutions",
+                "coin_prep_operation_reversions",
                 "offer_authority_revocations",
                 "offer_fill_hook_claim_attestations",
                 "offer_fill_sweep_delivery_claim_attestations",
@@ -10593,6 +10659,63 @@ def _validated_coin_outcome_predicate(alias: str = "permanent_outcome") -> str:
          )"""
 
 
+# One definition of "this wallet-effect claim still fences this coin", shared
+# by every reader (claim admission, mutation protection, planner protection and
+# the SQL availability projection).  Aliases: effect_coin, effect_resolution,
+# effect_dispatch, effect_prep.
+_WALLET_EFFECT_CLAIM_COIN_JOIN_SQL = (
+    "FROM wallet_effect_claim_coins AS effect_coin "
+    "LEFT JOIN wallet_effect_claim_resolutions AS effect_resolution "
+    "  ON effect_resolution.claim_token=effect_coin.claim_token "
+    "LEFT JOIN wallet_effect_dispatches AS effect_dispatch "
+    "  ON effect_dispatch.claim_token=effect_coin.claim_token "
+    "LEFT JOIN coin_prep_operations AS effect_prep "
+    "  ON effect_prep.effect_claim_token=effect_coin.claim_token"
+)
+
+_WALLET_EFFECT_CLAIM_COIN_ACTIVE_SQL = (
+    # Released: the adapter proved the dispatch had no effect.
+    "(effect_resolution.claim_token IS NULL "
+    "   OR effect_resolution.outcome<>'RELEASED_NO_EFFECT' "
+    "   OR NOT ("
+    "       (effect_dispatch.dispatch_token IS NOT NULL "
+    "        AND effect_dispatch.dispatch_token=json_extract("
+    "              effect_resolution.evidence_json, '$.dispatch_token')) "
+    "    OR (effect_dispatch.dispatch_token IS NULL "
+    "        AND json_extract(effect_resolution.evidence_json, '$.reason_code')="
+    "            'PRE_DISPATCH_RETRY_CONTRACT_COLLISION' "
+    "        AND json_extract(effect_resolution.evidence_json, '$.effect_attempted')=0)"
+    "   )) "
+    # Released: an authoritative view proved the operation had no effect.
+    "AND COALESCE(NOT (effect_prep.outcome='FAILED' "
+    "       AND json_extract(effect_prep.outcome_evidence_json, '$.reason_code')="
+    "           'AUTHORITATIVE_NO_EFFECT_CONFIRMED' "
+    "       AND json_extract(effect_prep.outcome_evidence_json, '$.effect_attempted')=0), 1) "
+    # Rule A: a confirmed operation's recorded consumption is exactly its
+    # evidence source_coin_ids.  A claim coin that is only a named fee coin
+    # and is absent from that exact consumed set no longer belongs to the
+    # claim.  If the wallet did spend it, it simply leaves the wallet view;
+    # Chia cannot spend it twice.
+    "AND COALESCE(NOT (effect_coin.role='fee' "
+    "       AND effect_prep.outcome='CONFIRMED' "
+    "       AND json_extract(effect_prep.outcome_evidence_json, '$.reason_code')="
+    "           'AUTHORITATIVE_POST_VIEW_CONFIRMED' "
+    "       AND json_extract(effect_prep.outcome_evidence_json, '$.effect_claim_token')="
+    "           effect_coin.claim_token "
+    "       AND json_type(effect_prep.outcome_evidence_json, '$.source_coin_ids')='array' "
+    # Hex-only ids cannot straddle JSON separators, so textual absence of the
+    # 64-hex identity proves absence; any odd encoding only fails closed.
+    "       AND length(effect_coin.coin_id)=66 "
+    "       AND instr(lower(json_extract(effect_prep.outcome_evidence_json, "
+    "             '$.source_coin_ids')), substr(effect_coin.coin_id, 3))=0), 1) "
+    # Rule B: a journaled REVERTED_NOT_SETTLED proves the confirmed effect
+    # never landed, so its whole cohort is released.
+    "AND NOT EXISTS (SELECT 1 FROM coin_prep_operation_reversions AS reversion "
+    "       WHERE reversion.claim_token=effect_coin.claim_token "
+    "         AND reversion.operation_id=effect_prep.operation_id)"
+)
+
+
 def _authoritative_coin_available_predicate(alias: str = "coins") -> str:
     """Return the indexed SQL predicate for mutable availability projections."""
 
@@ -10605,29 +10728,9 @@ def _authoritative_coin_available_predicate(alias: str = "coins") -> str:
         + _validated_coin_outcome_predicate("permanent_outcome")
         + ") "
         "AND NOT EXISTS ("
-        "SELECT 1 FROM wallet_effect_claim_coins AS effect_coin "
-        "LEFT JOIN wallet_effect_claim_resolutions AS effect_resolution "
-        "  ON effect_resolution.claim_token=effect_coin.claim_token "
-        "LEFT JOIN wallet_effect_dispatches AS effect_dispatch "
-        "  ON effect_dispatch.claim_token=effect_coin.claim_token "
-        "LEFT JOIN coin_prep_operations AS effect_prep "
-        "  ON effect_prep.effect_claim_token=effect_coin.claim_token "
+        "SELECT 1 " + _WALLET_EFFECT_CLAIM_COIN_JOIN_SQL + " "
         f"WHERE effect_coin.coin_id={alias}.coin_id "
-        "  AND (effect_resolution.claim_token IS NULL "
-        "       OR effect_resolution.outcome<>'RELEASED_NO_EFFECT' "
-        "       OR NOT ("
-        "          (effect_dispatch.dispatch_token IS NOT NULL "
-        "           AND effect_dispatch.dispatch_token=json_extract("
-        "                 effect_resolution.evidence_json, '$.dispatch_token')) "
-        "       OR (effect_dispatch.dispatch_token IS NULL "
-        "           AND json_extract(effect_resolution.evidence_json, '$.reason_code')="
-        "               'PRE_DISPATCH_RETRY_CONTRACT_COLLISION' "
-        "           AND json_extract(effect_resolution.evidence_json, '$.effect_attempted')=0)"
-        "      )) "
-        "  AND COALESCE(NOT (effect_prep.outcome='FAILED' "
-        "       AND json_extract(effect_prep.outcome_evidence_json, '$.reason_code')="
-        "           'AUTHORITATIVE_NO_EFFECT_CONFIRMED' "
-        "       AND json_extract(effect_prep.outcome_evidence_json, '$.effect_attempted')=0), 1)) "
+        "  AND " + _WALLET_EFFECT_CLAIM_COIN_ACTIVE_SQL + ") "
         "AND NOT EXISTS ("
         "SELECT 1 FROM coin_prep_operations AS prep, "
         "json_each(prep.source_coin_ids_json) AS prep_source "
@@ -10661,29 +10764,10 @@ def _canonical_wallet_effect_coin_ids(
 def _active_wallet_effect_coin_ids(conn: sqlite3.Connection) -> set[str]:
     rows = conn.execute(
         "SELECT DISTINCT effect_coin.coin_id "
-        "FROM wallet_effect_claim_coins AS effect_coin "
-        "LEFT JOIN wallet_effect_claim_resolutions AS effect_resolution "
-        "  ON effect_resolution.claim_token=effect_coin.claim_token "
-        "LEFT JOIN wallet_effect_dispatches AS effect_dispatch "
-        "  ON effect_dispatch.claim_token=effect_coin.claim_token "
-        "LEFT JOIN coin_prep_operations AS effect_prep "
-        "  ON effect_prep.effect_claim_token=effect_coin.claim_token "
-        "WHERE (effect_resolution.claim_token IS NULL "
-        "   OR effect_resolution.outcome<>'RELEASED_NO_EFFECT' "
-        "   OR NOT ("
-        "       (effect_dispatch.dispatch_token IS NOT NULL "
-        "        AND effect_dispatch.dispatch_token=json_extract("
-        "              effect_resolution.evidence_json, '$.dispatch_token')) "
-        "    OR (effect_dispatch.dispatch_token IS NULL "
-        "        AND json_extract(effect_resolution.evidence_json, '$.reason_code')="
-        "            'PRE_DISPATCH_RETRY_CONTRACT_COLLISION' "
-        "        AND json_extract(effect_resolution.evidence_json, '$.effect_attempted')=0)"
-        "   )) "
-        "  AND COALESCE(NOT (effect_prep.outcome='FAILED' "
-        "       AND json_extract(effect_prep.outcome_evidence_json, '$.reason_code')="
-        "           'AUTHORITATIVE_NO_EFFECT_CONFIRMED' "
-        "       AND json_extract(effect_prep.outcome_evidence_json, '$.effect_attempted')=0), 1) "
-        "ORDER BY effect_coin.coin_id LIMIT ?",
+        + _WALLET_EFFECT_CLAIM_COIN_JOIN_SQL
+        + " WHERE "
+        + _WALLET_EFFECT_CLAIM_COIN_ACTIVE_SQL
+        + " ORDER BY effect_coin.coin_id LIMIT ?",
         (_MAX_NONTERMINAL_INTENT_RESERVATIONS + 1,),
     ).fetchall()
     if len(rows) > _MAX_NONTERMINAL_INTENT_RESERVATIONS:
@@ -12478,6 +12562,360 @@ def get_coin_reconciliation_protected_ids(coin_ids: Any) -> List[str]:
         return []
     conn = get_connection()
     return sorted(_batch_coin_terminal_mutation_protection(conn, normalized))
+
+
+# Rule B bounds.  A confirmed operation is only reconsidered after it has been
+# final for this long, so a bundle that is merely slow in the mempool is never
+# declared unsettled; Chia cannot re-spend a spent coin, so a later conflicting
+# spend of a released source would fail rather than lose funds.
+COIN_PREP_REVERSION_MINIMUM_AGE_SECONDS = 3600
+_COIN_PREP_REVERSION_VIEW_MAX_AGE_SECONDS = 60
+_COIN_PREP_REVERSION_MAX_CANDIDATES = 512
+_COIN_PREP_REVERSION_MAX_VIEW_COINS = 20_000
+
+
+def _parse_utc_iso(value: Any) -> Optional[datetime]:
+    if type(value) is not str or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(timezone.utc)
+
+
+def _utc_iso(value: datetime) -> str:
+    return (
+        value.astimezone(timezone.utc)
+        .isoformat(timespec="microseconds")
+        .replace("+00:00", "Z")
+    )
+
+
+def _active_wallet_effect_claims_by_coin(
+    conn: sqlite3.Connection, coin_ids: list[str]
+) -> dict[str, set[str]]:
+    """Return {coin_id: active claim tokens} for an exact bounded coin list."""
+
+    result: dict[str, set[str]] = {}
+    for start in range(0, len(coin_ids), 500):
+        chunk = coin_ids[start : start + 500]
+        placeholders = ",".join("?" for _ in chunk)
+        for row in conn.execute(
+            "SELECT DISTINCT effect_coin.coin_id, effect_coin.claim_token "
+            + _WALLET_EFFECT_CLAIM_COIN_JOIN_SQL
+            + f" WHERE effect_coin.coin_id IN ({placeholders}) AND "
+            + _WALLET_EFFECT_CLAIM_COIN_ACTIVE_SQL,
+            tuple(chunk),
+        ).fetchall():
+            result.setdefault(str(row["coin_id"]), set()).add(str(row["claim_token"]))
+    return result
+
+
+def _coin_prep_reversion_candidate(
+    conn: sqlite3.Connection,
+    row: sqlite3.Row,
+    *,
+    selectable: dict[str, set[str]],
+    view_fingerprint: int,
+    view_network: str,
+) -> Optional[dict]:
+    """Return exact Rule B proof for one confirmed operation, or None.
+
+    Every check fails closed: anything unexpected leaves the claim fenced.
+    """
+
+    try:
+        evidence = json.loads(row["outcome_evidence_json"] or "null")
+        identity = json.loads(row["wallet_identity_json"])
+        target = json.loads(row["target_contract_json"])
+        operation_sources = sorted(
+            {norm_coin_id(value) for value in json.loads(row["source_coin_ids_json"])}
+        )
+    except (TypeError, ValueError):
+        return None
+    if (
+        type(evidence) is not dict
+        or type(identity) is not dict
+        or type(target) is not dict
+        or evidence.get("reason_code") != "AUTHORITATIVE_POST_VIEW_CONFIRMED"
+        or evidence.get("effect_claim_token") != row["effect_claim_token"]
+        or evidence.get("effect_claim_generation") != row["effect_claim_generation"]
+        or identity.get("fingerprint") != view_fingerprint
+        or identity.get("network_id") != view_network
+        or target.get("wallet_type") not in selectable
+        or type(evidence.get("source_coin_ids")) is not list
+        or type(evidence.get("expected_outputs")) is not list
+        or not evidence["expected_outputs"]
+    ):
+        return None
+    try:
+        sources = sorted({norm_coin_id(value) for value in evidence["source_coin_ids"]})
+        outputs = sorted(
+            {norm_coin_id(output["coin_id"]) for output in evidence["expected_outputs"]}
+        )
+    except (KeyError, TypeError, AttributeError):
+        return None
+    if (
+        not sources
+        or len(sources) != len(evidence["source_coin_ids"])
+        or sources != operation_sources
+        or len(outputs) != len(evidence["expected_outputs"])
+        or any(len(coin_id) != 66 for coin_id in sources + outputs)
+    ):
+        return None
+    claim = conn.execute(
+        "SELECT source_coin_ids_json FROM wallet_effect_claims "
+        "WHERE claim_token=? AND generation=? AND operation_id=?",
+        (
+            row["effect_claim_token"],
+            row["effect_claim_generation"],
+            row["operation_id"],
+        ),
+    ).fetchone()
+    if claim is None or sorted(json.loads(claim["source_coin_ids_json"])) != sources:
+        return None
+    # Every consumed source is selectable again in the operation's own wallet.
+    # A partial reappearance is not a reversal (a bundle is atomic), so the
+    # claim stays fenced until the evidence is complete.
+    if not set(sources).issubset(selectable[target["wallet_type"]]):
+        return None
+    every_selectable = set().union(*selectable.values())
+    if every_selectable.intersection(outputs):
+        return None
+    # The vanished outputs were never consumed, offered, reserved or claimed
+    # by any durable operation of ours.
+    placeholders = ",".join("?" for _ in outputs)
+    output_rows = conn.execute(
+        f"SELECT coin_id, status, trade_id FROM coins WHERE coin_id IN ({placeholders})",
+        tuple(outputs),
+    ).fetchall()
+    if any(r["status"] != "gone" or r["trade_id"] for r in output_rows):
+        return None
+    if conn.execute(
+        f"SELECT 1 FROM wallet_effect_claim_coins WHERE coin_id IN ({placeholders}) "
+        "LIMIT 1",
+        tuple(outputs),
+    ).fetchone():
+        return None
+    if conn.execute(
+        "SELECT 1 FROM offer_reconciliation_coin_outcomes "
+        f"WHERE coin_id IN ({placeholders}) LIMIT 1",
+        tuple(outputs),
+    ).fetchone():
+        return None
+    if conn.execute(
+        "SELECT 1 FROM coin_prep_operations AS prep, "
+        "json_each(prep.source_coin_ids_json) AS prep_source "
+        "WHERE '0x' || lower(CASE WHEN lower(substr(prep_source.value, 1, 2))='0x' "
+        "      THEN substr(prep_source.value, 3) ELSE prep_source.value END) "
+        f"IN ({placeholders}) LIMIT 1",
+        tuple(outputs),
+    ).fetchone():
+        return None
+    registry = _nonterminal_registry_coin_ids(conn)
+    if registry.intersection(outputs) or registry.intersection(sources):
+        return None
+    for coin_id in sources:
+        outcome = _authoritative_coin_outcome(conn, coin_id)
+        if outcome is not None and outcome["disposition"] == "spent":
+            return None
+    # The only active fence on each source is this operation's own claim.
+    claims_by_coin = _active_wallet_effect_claims_by_coin(conn, sources)
+    if any(
+        tokens - {str(row["effect_claim_token"])} for tokens in claims_by_coin.values()
+    ):
+        return None
+    return {
+        "wallet_type": target["wallet_type"],
+        "sources": sources,
+        "outputs": outputs,
+        "confirmed_evidence_sha256": hashlib.sha256(
+            str(row["outcome_evidence_json"]).encode("utf-8")
+        ).hexdigest(),
+    }
+
+
+def reconcile_unsettled_coin_prep_confirmations(view: Any) -> List[str]:
+    """Rule B: journal confirmed coin prep effects that provably never settled.
+
+    ``view`` is one fresh, complete, identity-verified selectable wallet view:
+    ``{"fresh": True, "complete": True, "observed_at": ISO-8601 UTC,
+    "wallet_fingerprint": int, "network": str,
+    "selectable_coin_ids": {"xch": [...], "cat": [...]}}``.
+
+    For a CONFIRMED operation finalized at least
+    ``COIN_PREP_REVERSION_MINIMUM_AGE_SECONDS`` before the view, whose every
+    consumed source is selectable again while every expected output is absent
+    and was never used by any durable operation of ours, this appends one
+    ``REVERTED_NOT_SETTLED`` journal row (which releases the claim cohort) and
+    restores the source coin rows to ``free``.  Idempotent and bounded; a stale
+    or incomplete view changes nothing.  Returns the reverted operation ids.
+    """
+
+    if (
+        type(view) is not dict
+        or view.get("fresh") is not True
+        or view.get("complete") is not True
+        or type(view.get("wallet_fingerprint")) is not int
+        or type(view.get("network")) is not str
+        or type(view.get("selectable_coin_ids")) is not dict
+    ):
+        return []
+    observed_at = _parse_utc_iso(view.get("observed_at"))
+    now = _parse_utc_iso(_stability_wall_clock())
+    if (
+        observed_at is None
+        or now is None
+        or observed_at > now + timedelta(seconds=5)
+        or now - observed_at
+        > timedelta(seconds=_COIN_PREP_REVERSION_VIEW_MAX_AGE_SECONDS)
+    ):
+        return []
+    selectable: dict[str, set[str]] = {}
+    for wallet_type in ("xch", "cat"):
+        values = view["selectable_coin_ids"].get(wallet_type)
+        if type(values) not in {list, tuple} or len(values) > (
+            _COIN_PREP_REVERSION_MAX_VIEW_COINS
+        ):
+            return []
+        try:
+            selectable[wallet_type] = {
+                norm_coin_id(_required_stability_text(value, "coin_id"))
+                for value in values
+            }
+        except (TypeError, ValueError):
+            return []
+    cutoff = _utc_iso(
+        observed_at - timedelta(seconds=COIN_PREP_REVERSION_MINIMUM_AGE_SECONDS)
+    )
+    query = (
+        "SELECT prep.operation_id, prep.source_coin_ids_json, "
+        "       prep.target_contract_json, prep.wallet_identity_json, "
+        "       prep.effect_claim_token, prep.effect_claim_generation, "
+        "       prep.outcome_evidence_json, prep.finalized_at "
+        "FROM coin_prep_operations AS prep "
+        "WHERE prep.outcome='CONFIRMED' "
+        "  AND prep.effect_claim_token IS NOT NULL "
+        "  AND prep.finalized_at IS NOT NULL AND prep.finalized_at<=? "
+        "  AND json_extract(prep.outcome_evidence_json, '$.reason_code')="
+        "      'AUTHORITATIVE_POST_VIEW_CONFIRMED' "
+        "  AND NOT EXISTS (SELECT 1 FROM coin_prep_operation_reversions AS rv "
+        "                  WHERE rv.operation_id=prep.operation_id) "
+        "ORDER BY prep.finalized_at DESC, prep.operation_id LIMIT ?"
+    )
+    params = (cutoff, _COIN_PREP_REVERSION_MAX_CANDIDATES)
+    conn = get_connection()
+    # Cheap read-only pre-scan: only take the writer lock when some old
+    # confirmed operation has every source selectable again.
+    every_selectable = set().union(*selectable.values())
+    prescan = [
+        row
+        for row in conn.execute(query, params).fetchall()
+        if _coin_prep_reversion_sources_reappeared(row, every_selectable)
+    ]
+    if not prescan:
+        return []
+    reverted: list[str] = []
+    started = not conn.in_transaction
+    if started:
+        conn.execute("BEGIN IMMEDIATE")
+    try:
+        for row in conn.execute(query, params).fetchall():
+            if parsed_finalized := _parse_utc_iso(row["finalized_at"]):
+                if observed_at - parsed_finalized < timedelta(
+                    seconds=COIN_PREP_REVERSION_MINIMUM_AGE_SECONDS
+                ):
+                    continue
+            else:
+                continue
+            proof = _coin_prep_reversion_candidate(
+                conn,
+                row,
+                selectable=selectable,
+                view_fingerprint=view["wallet_fingerprint"],
+                view_network=view["network"],
+            )
+            if proof is None:
+                continue
+            recorded_at = _stability_wall_clock()
+            evidence_json = _canonical_json_text(
+                {
+                    "reason_code": "REVERTED_NOT_SETTLED",
+                    "operation_id": row["operation_id"],
+                    "effect_claim_token": row["effect_claim_token"],
+                    "effect_claim_generation": row["effect_claim_generation"],
+                    "confirmed_evidence_sha256": proof["confirmed_evidence_sha256"],
+                    "confirmed_finalized_at": row["finalized_at"],
+                    "minimum_age_seconds": COIN_PREP_REVERSION_MINIMUM_AGE_SECONDS,
+                    "authoritative_view": {
+                        "fresh": True,
+                        "complete": True,
+                        "observed_at": _utc_iso(observed_at),
+                        "wallet_fingerprint": view["wallet_fingerprint"],
+                        "network": view["network"],
+                        "wallet_type": proof["wallet_type"],
+                        "selectable_coin_count": len(every_selectable),
+                        "reappeared_source_coin_ids": proof["sources"],
+                        "absent_output_coin_ids": proof["outputs"],
+                    },
+                },
+                "coin prep reversion evidence",
+                expected_type=dict,
+            )
+            conn.execute(
+                "INSERT INTO coin_prep_operation_reversions "
+                "(operation_id,claim_token,generation,outcome,evidence_json,"
+                "evidence_sha256,recorded_at) "
+                "VALUES (?,?,?,'REVERTED_NOT_SETTLED',?,?,?)",
+                (
+                    row["operation_id"],
+                    row["effect_claim_token"],
+                    row["effect_claim_generation"],
+                    evidence_json,
+                    hashlib.sha256(evidence_json.encode("utf-8")).hexdigest(),
+                    recorded_at,
+                ),
+            )
+            # Sources are unspent again: restore their rows exactly as a
+            # reappearing coin (designation re-derived by classification).
+            placeholders = ",".join("?" for _ in proof["sources"])
+            conn.execute(
+                "UPDATE coins SET status='free', designation='unknown', "
+                "assigned_tier='none', last_seen=? "
+                f"WHERE coin_id IN ({placeholders}) AND status IN ('spent','gone')",
+                (_now(), *proof["sources"]),
+            )
+            reverted.append(str(row["operation_id"]))
+        if started:
+            conn.commit()
+    except Exception:
+        if started:
+            conn.rollback()
+        raise
+    for operation_id in reverted:
+        log_event(
+            "warning",
+            "coin_prep_confirmation_reverted_not_settled",
+            "A confirmed Coin Prep effect never settled: its sources are "
+            "selectable again and its output vanished. The claim is released.",
+            data={"operation_id": operation_id[:32]},
+        )
+    return reverted
+
+
+def _coin_prep_reversion_sources_reappeared(
+    row: sqlite3.Row, every_selectable: set[str]
+) -> bool:
+    try:
+        sources = {
+            norm_coin_id(value) for value in json.loads(row["source_coin_ids_json"])
+        }
+    except (TypeError, ValueError, AttributeError):
+        return False
+    return bool(sources) and sources.issubset(every_selectable)
 
 
 def free_unreserved_locked_coin_for_reconciliation(coin_id: str) -> bool:

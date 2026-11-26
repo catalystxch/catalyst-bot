@@ -9750,6 +9750,43 @@ class CoinManager:
         except (TypeError, ValueError):
             return None
 
+    def _runtime_topup_outputs_settled(
+        self, wallet_type: str, output_coin_ids: List[str]
+    ) -> bool:
+        """Return True only when every exact output is created on chain."""
+
+        wallet_id = WALLET_ID_XCH if wallet_type == "xch" else cfg.CAT_WALLET_ID
+        try:
+            detailed = get_owned_coins_detailed(wallet_id)
+            if type(detailed) is not dict:
+                return False
+            settled = set()
+            for raw_coin_id, info in detailed.items():
+                if type(info) is not dict:
+                    continue
+                created_height = info.get("created_height")
+                if (
+                    type(created_height) is int
+                    and created_height > 0
+                    and info.get("spent_height") is None
+                ):
+                    settled.add(self._canonical_runtime_topup_coin_id(raw_coin_id))
+            return bool(output_coin_ids) and all(
+                self._canonical_runtime_topup_coin_id(coin_id) in settled
+                for coin_id in output_coin_ids
+            )
+        except (TypeError, ValueError):
+            return False
+        except Exception as exc:
+            log_event(
+                "warning",
+                "runtime_topup_settlement_view_unavailable",
+                "Runtime top-up stays unresolved: the confirmed owned-coin view "
+                "is unavailable.",
+                data={"error": str(exc)[:160]},
+            )
+            return False
+
     def _confirm_runtime_topup_prep(
         self,
         receipt,
@@ -9854,6 +9891,18 @@ class CoinManager:
                 expected_wallet_identity=expected_identity,
             )
             if decision.confirmed is not True:
+                return False
+            # Sage lists a pending transaction's predicted outputs as owned
+            # (live 2026-11-22: a 51-coin combine "confirmed" one second after
+            # submission never settled).  Only a positive created_height on
+            # every exact output proves the effect landed on chain; until then
+            # the operation stays unresolved for the confirmed-view recovery.
+            if expected_identity.get(
+                "backend"
+            ) == "sage" and not self._runtime_topup_outputs_settled(
+                str(target["wallet_type"]),
+                [output["coin_id"] for output in expected_outputs],
+            ):
                 return False
 
             # ``top_up`` outputs are reserve capacity, not trading coins.  Stamp
