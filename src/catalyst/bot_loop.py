@@ -4263,9 +4263,22 @@ class BotLoop:
                 )
             except (ArithmeticError, TypeError, ValueError):
                 buy, sell, limited = unlimited["buy"], unlimited["sell"], []
-        if limited:
+        # Log a hold once per held price, at info: the cap acting is the
+        # safety working, and while requotes lag the target re-limits to the
+        # same live price every tick (live 2026-11-26: a warning every 8 s).
+        held_key = (
+            tuple(limited),
+            tuple(
+                f"{(buy if side == 'buy' else sell):.10f}" for side in limited
+            ),
+        )
+        log_hold = bool(limited) and held_key != getattr(
+            self, "_close_gap_step_limit_logged", None
+        )
+        self._close_gap_step_limit_logged = held_key if limited else None
+        if log_hold:
             log_event(
-                "warning",
+                "info",
                 "close_gap_step_limited",
                 "Close the Gap limited a large price move to one step: "
                 + ", ".join(

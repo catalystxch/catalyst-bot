@@ -1090,10 +1090,14 @@ def test_a_bad_reading_moves_the_sell_target_only_one_step(monkeypatch):
     loop = _loop(monkeypatch)
 
     result = loop._close_gap_cycle(_confidence(), now=NOW)
+    loop._close_gap_cycle(_confidence(), now=NOW)
 
     assert result["targets"]["sell"] == last_sell * D("0.95")
     assert result["targets"]["buy"] == buy
-    assert ("warning", "close_gap_step_limited") in warnings
+    # Logged once per held price, as info: the cap is the safety working
+    # (live 2026-11-26: a warning every 8 s while requotes lagged).
+    assert warnings.count(("info", "close_gap_step_limited")) == 1
+    assert ("warning", "close_gap_step_limited") not in warnings
 
 
 def _live_inner(monkeypatch, buys, sells):
