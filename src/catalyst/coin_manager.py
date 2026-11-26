@@ -7758,7 +7758,26 @@ class CoinManager:
                     fee_xch_have = int(
                         self._tier_spares.get("xch", {}).get("fees", 0) or 0
                     )
-                    if fee_xch_have < fee_threshold and fee_xch_mojos > 0:
+                    # While Close the Gap is running or a requote is retiring
+                    # offers, a fee refill would hold the single wallet-effect
+                    # gate for a block and stall live requotes (live
+                    # 2026-11-26: a 41/50 refill blocked a requote).  Refill
+                    # only when the pool is genuinely short.
+                    fee_urgent_floor = max(5, fee_target // 4)
+                    if (
+                        fee_xch_have < fee_threshold
+                        and fee_xch_mojos > 0
+                        and absorb_deferral is not None
+                        and fee_xch_have >= fee_urgent_floor
+                    ):
+                        log_event(
+                            "info",
+                            "topup_fees_deferred_for_requote",
+                            f"XCH fee pool {fee_xch_have}/{fee_target} is above its "
+                            f"urgent floor ({fee_urgent_floor}); refill waits while "
+                            f"{absorb_deferral}.",
+                        )
+                    elif fee_xch_have < fee_threshold and fee_xch_mojos > 0:
                         any_tier_needed = True
                         deficit = (fee_target - fee_xch_have) + 2
                         log_event(
