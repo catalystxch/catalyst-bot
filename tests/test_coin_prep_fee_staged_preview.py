@@ -311,3 +311,80 @@ def test_fragmented_cat_rounds_that_cannot_converge_are_refused(staged):
     assert result["reason"] == "FEE_PREP_BATCH_LIMIT_EXCEEDED"
     assert result.get("preview_id") is None
     assert not any(utils._counts().values())
+
+
+def _cost_cap(monkeypatch, cap):
+    monkeypatch.setattr(
+        import_module("coin_prep_fee_pricing"), "MAX_PREP_TRANSACTION_COST", cap
+    )
+
+
+def test_over_cap_exact_first_batch_is_replanned_with_fewer_outputs(
+    staged, monkeypatch
+):
+    """The mempool rejects bundles over half a block; a too-costly exact batch
+    must be replanned smaller, never priced or dispatched as one bundle."""
+    staged["config"].BUY_EXTREME_TIER_COUNT = 1
+    staged["config"].LIQUIDITY_MODE = "buy_only"
+    runtime = import_module("coin_prep_fee_runtime")
+    full = runtime.read_next_prep_fee_snapshot({})["pricing"]
+    assert full["max_outputs"] is None and len(full["plan"].outputs) == 5
+    cap = full["inspection"]["cost"] - 1
+    _cost_cap(monkeypatch, cap)
+    trimmed = runtime.read_next_prep_fee_snapshot({})["pricing"]
+    assert trimmed["available"] is True
+    assert trimmed["inspection"]["cost"] <= cap
+    assert trimmed["max_outputs"] == 4
+    assert sorted(o.ordinal for o in trimmed["plan"].outputs if o.ordinal >= 0) == [
+        0,
+        2,
+        3,
+    ]
+    # The leftover target's conservative projection cannot fit this tiny cap,
+    # so the preview refuses before any effect instead of under-pricing it.
+    result = preview()
+    assert result["available"] is False
+    assert result["reason"] == "FEE_PREP_COST_CAP_EXCEEDED"
+    assert result.get("preview_id") is None
+
+
+def test_over_cap_projected_native_stage_is_split_into_fitting_batches(
+    staged, monkeypatch
+):
+    staged["config"].BUY_EXTREME_TIER_COUNT = 1
+    baseline = preview()
+    assert [(s["stage_id"], s["transaction_count_max"]) for s in baseline["stages"]][
+        :2
+    ] == [("prep_cat", 1), ("prep_xch", 1)]
+    native = baseline["stages"][1]
+    _cost_cap(monkeypatch, native["cost"] - 1)
+    result = preview()
+    assert result["available"] is True, result
+    split = result["stages"][1]
+    assert split["stage_id"] == "prep_xch"
+    assert split["transaction_count_max"] == 2
+    assert split["cost"] <= native["cost"] - 1
+    # Four targets in two batches: two targets plus change each.
+    assert split["profile"]["output_count_max"] == 3
+    assert "split_under_per_transaction_cost_cap" in split["profile"]["assumptions"]
+    assert result["estimated_preparation_fee_mojos"] == 20 + 2 * 20
+    assert result["preparation_transaction_count_max"] == 3
+
+
+def test_over_cap_later_cat_shape_is_replayed_as_smaller_cat_batches(
+    staged, monkeypatch
+):
+    _fragmented_cat_ladder(staged, 90, 300)
+    baseline = preview()
+    later = [s for s in baseline["stages"] if s["stage_id"] == "prep_cat_remaining"][0]
+    assert later["transaction_count_max"] == 1
+    _cost_cap(monkeypatch, later["cost"] - 1)
+    result = preview()
+    assert result["available"] is True, result
+    split = [s for s in result["stages"] if s["stage_id"] == "prep_cat_remaining"][0]
+    assert split["cost"] <= later["cost"] - 1
+    assert split["transaction_count_max"] == 2
+    assert split["profile"]["output_count_max"] < later["profile"]["output_count_max"]
+    assert result["estimated_preparation_fee_mojos"] == (
+        baseline["estimated_preparation_fee_mojos"] + 20
+    )

@@ -2433,6 +2433,13 @@ class CoinPrepWorker:
             or priced_batch["receive_address"] != address
         ):
             raise ValueError("FEE_DISPATCH_PLAN_MISMATCH")
+        # The mempool rejects an over-cap bundle after relay, which would
+        # strand prep mid-way. Refuse before any effect claim, hold or signing.
+        from coin_prep_fee_pricing import MAX_PREP_TRANSACTION_COST
+
+        cost = (pricing.get("inspection") or {}).get("cost")
+        if type(cost) is not int or not 0 < cost <= MAX_PREP_TRANSACTION_COST:
+            raise ValueError("FEE_PREP_COST_CAP_EXCEEDED")
         fee_coin_ids = [plan.fee_source_id] if plan.fee_source_id else []
         # Neither the worker's independently sized tiers nor a CLI/env asset
         # override may replace the canonical economic contract confirmed in UI.

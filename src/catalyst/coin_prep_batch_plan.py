@@ -37,6 +37,10 @@ class BatchConstraints:
     max_asset_inputs: int = 50
     max_outputs: int = 128
     allow_bounded_prerequisite: bool = False
+    # Prepare only the leading missing targets that fit ``max_outputs`` (with
+    # room for change) instead of refusing. Pricing enables it solely to keep
+    # one batch under the per-transaction cost cap; later rounds replan.
+    trim_to_max_outputs: bool = False
 
 
 @dataclass(frozen=True)
@@ -121,6 +125,7 @@ def plan_batch(
         or type(constraints.max_outputs) is not int
         or constraints.max_outputs < 1
         or type(constraints.allow_bounded_prerequisite) is not bool
+        or type(constraints.trim_to_max_outputs) is not bool
     ):
         return _refuse("INVALID_CONSTRAINTS", "Batch constraints are malformed")
 
@@ -279,6 +284,18 @@ def plan_batch(
                 )[: constraints.max_asset_inputs]
                 batch_targets = []
                 required = 0
+    if constraints.trim_to_max_outputs and batch_targets:
+        # Room for asset change, plus XCH fee change for a CAT batch.
+        room = constraints.max_outputs - (2 if batch_asset == "cat" else 1)
+        if room < 1:
+            return _refuse(
+                "OUTPUT_CAP_EXCEEDED", "Final outputs exceed the configured batch cap"
+            )
+        if len(batch_targets) > room:
+            batch_targets = batch_targets[:room]
+            required = sum(item.amount_mojos for item in batch_targets)
+            if batch_asset == "xch":
+                required += constraints.fee_mojos
     selected: list[SelectableCoin] = list(cat_consolidation)
     selected_total = sum(item.amount_mojos for item in selected)
     for item in candidates if not cat_consolidation else ():

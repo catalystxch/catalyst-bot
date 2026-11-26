@@ -9,6 +9,7 @@ import time
 
 from coin_prep_batch_plan import BatchConstraints, BatchRefusal, plan_batch
 from coin_prep_targets import MAX_ATOMIC_AMOUNT
+from sage_cancel_contract import SAFE_CANCEL_COST_CAP
 from coin_prep_unsigned import inspect_batch_unsigned
 from fee_estimation import (
     QUOTE_MAX_AGE_SECONDS,
@@ -18,6 +19,25 @@ from fee_estimation import (
 )
 
 MAX_PREP_BATCHES = 8
+# Chia's mempool refuses any spend bundle costing more than half a block
+# (MAX_BLOCK_COST_CLVM // 2). Share the cancel cap so no prep batch is
+# dispatched that the relay must reject.
+MAX_PREP_TRANSACTION_COST = SAFE_CANCEL_COST_CAP
+
+
+def prep_batch_constraints(reserve_floors, fee_mojos, max_outputs=None):
+    """Planner limits shared by pricing and dispatch reconstruction."""
+    if max_outputs is None:
+        return BatchConstraints(
+            reserve_floors, fee_mojos, allow_bounded_prerequisite=True
+        )
+    return BatchConstraints(
+        reserve_floors,
+        fee_mojos,
+        max_outputs=max_outputs,
+        allow_bounded_prerequisite=True,
+        trim_to_max_outputs=True,
+    )
 
 
 def _now():
@@ -86,11 +106,10 @@ def price_next_prep_batch(
     ):
         raise ValueError("FEE_PRICING_CONSTRAINTS_INVALID")
     fee = 0
+    max_outputs = None
     for _round in range(4):
         plan = plan_batch(
-            snapshot,
-            targets,
-            BatchConstraints(reserve_floors, fee, allow_bounded_prerequisite=True),
+            snapshot, targets, prep_batch_constraints(reserve_floors, fee, max_outputs)
         )
         if type(plan) is BatchRefusal:
             return _unavailable(plan.code)
@@ -100,6 +119,7 @@ def price_next_prep_batch(
                 "reason": "targets_already_prepared",
                 "plan": plan,
                 "transaction_required": False,
+                "max_outputs": max_outputs,
                 "dispatch_authorized": False,
             }
         try:
@@ -122,6 +142,20 @@ def price_next_prep_batch(
             return _unavailable(
                 reason if type(reason) is str else "FEE_UNSIGNED_COST_UNAVAILABLE"
             )
+        if inspection["cost"] > MAX_PREP_TRANSACTION_COST:
+            fitted = _fit_cost_cap(
+                snapshot,
+                targets,
+                reserve_floors,
+                fee,
+                len(plan.outputs),
+                receive_address,
+                cat_asset_id,
+            )
+            if fitted["available"] is not True:
+                return fitted
+            plan, inspection = fitted["plan"], fitted["inspection"]
+            max_outputs = fitted["max_outputs"]
         try:
             quote = quote_fee(inspection["cost"], target_seconds=target_seconds)
         except Exception:
@@ -136,7 +170,50 @@ def price_next_prep_batch(
                 "inspection": inspection,
                 "quote": quote,
                 "transaction_required": True,
+                "max_outputs": max_outputs,
                 "dispatch_authorized": False,
             }
         fee = quote["fee_mojos"]
     return _unavailable("FEE_PRICING_NOT_CONVERGED")
+
+
+def _fit_cost_cap(
+    snapshot, targets, reserve_floors, fee, outputs, receive_address, cat_asset_id
+):
+    """Largest output limit whose exact batch stays under the cost cap.
+
+    Deterministic binary search below the over-cap batch's own output count:
+    at most seven unsigned builds for 128 outputs. A limit too small to plan
+    counts as too small; one whose exact cost exceeds the cap as too large.
+    Only the leading targets are prepared; the rest wait for later batches.
+    """
+    low, high, best = 1, outputs - 1, None
+    while low <= high:
+        middle = (low + high) // 2
+        plan = plan_batch(
+            snapshot, targets, prep_batch_constraints(reserve_floors, fee, middle)
+        )
+        if type(plan) is BatchRefusal or plan.transaction_required is False:
+            low = middle + 1
+            continue
+        try:
+            inspection = inspect_batch_unsigned(plan, receive_address, cat_asset_id)
+        except Exception:
+            return _unavailable("FEE_UNSIGNED_COST_UNAVAILABLE")
+        if (
+            type(inspection) is not dict
+            or inspection.get("available") is not True
+            or not _integer(inspection.get("cost"), 1)
+        ):
+            reason = inspection.get("reason") if type(inspection) is dict else None
+            return _unavailable(
+                reason if type(reason) is str else "FEE_UNSIGNED_COST_UNAVAILABLE"
+            )
+        if inspection["cost"] > MAX_PREP_TRANSACTION_COST:
+            high = middle - 1
+        else:
+            best = {"plan": plan, "inspection": inspection, "max_outputs": middle}
+            low = middle + 1
+    if best is None:
+        return _unavailable("FEE_PREP_COST_CAP_EXCEEDED")
+    return {"available": True, **best}

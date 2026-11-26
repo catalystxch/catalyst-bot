@@ -421,9 +421,9 @@ def test_post_effect_observer_receives_journal_bound_constructed_additions(
     ):
         _submit(active_worker)
     assert len(observed) == 1
-    assert isinstance(observed[0].get("constructed_outputs_json"), str), (
-        "worker lost exact additions bound by fee service"
-    )
+    assert isinstance(
+        observed[0].get("constructed_outputs_json"), str
+    ), "worker lost exact additions bound by fee service"
     assert observed[0]["outcome"] == "SUBMITTED_UNKNOWN"
     plan = active_worker["priced"]["pricing"]["plan"]
     assert [
@@ -544,3 +544,22 @@ def test_worker_success_accepts_campaign_managed_completion(active_worker, monke
     result = active_worker["worker"]._complete_approved_fee_session()
 
     assert result == campaign_result
+
+
+def test_over_cost_cap_batch_stops_before_claim_hold_or_signing(
+    active_worker, monkeypatch
+):
+    """The mempool rejects a bundle over the per-transaction cost cap after
+    relay, stranding prep. The worker must refuse it before any effect."""
+    priced = active_worker["priced"]
+    cost = priced["pricing"]["inspection"]["cost"]
+    monkeypatch.setattr(
+        import_module("coin_prep_fee_pricing"), "MAX_PREP_TRANSACTION_COST", cost - 1
+    )
+    with pytest.raises(ValueError, match="FEE_PREP_COST_CAP_EXCEEDED"):
+        active_worker["worker"]._submit_direct_batch_plan(
+            priced["pricing"]["plan"], utils.ADDRESS, priced_batch=priced
+        )
+    assert active_worker["adapter_attempts"] == []
+    assert utils._counts()["wallet_effect_claims"] == 0
+    assert utils._counts()["coin_prep_operations"] == 0

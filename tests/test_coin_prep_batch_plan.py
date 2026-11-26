@@ -356,3 +356,45 @@ def test_observed_size_fixture_needs_one_cat_then_one_xch_batch():
     )
     assert isinstance(second, BatchPlan) and second.asset == "xch"
     assert len(first.outputs) <= 128 and len(second.outputs) <= 128
+
+
+def test_output_trim_prepares_leading_targets_that_fit_the_output_limit():
+    targets = tuple(target("xch", "inner", 10, i) for i in range(5))
+    snapshot = CoinSnapshot((coin("xch", "big", 1000),))
+    limits = constraints(reserve_floors={"xch": 0, "cat": 0})
+    full = plan_batch(snapshot, targets, limits)
+    trimmed = plan_batch(
+        snapshot, targets, replace(limits, max_outputs=3, trim_to_max_outputs=True)
+    )
+    assert isinstance(full, BatchPlan) and isinstance(trimmed, BatchPlan)
+    assert len(full.outputs) == 6
+    assert len(trimmed.outputs) == 3
+    assert [o.ordinal for o in trimmed.outputs if o.ordinal >= 0] == [0, 1]
+    change = [o for o in trimmed.outputs if o.purpose == "change"]
+    assert change[0].amount_mojos == 1000 - 20 - 10
+
+
+def test_output_trim_keeps_room_for_cat_and_fee_change():
+    targets = tuple(target("cat", "inner", 10, i) for i in range(5))
+    snapshot = CoinSnapshot((coin("cat", "c", 100), coin("xch", "fee", 100)))
+    limits = constraints(
+        reserve_floors={"xch": 0, "cat": 0}, max_outputs=4, trim_to_max_outputs=True
+    )
+    trimmed = plan_batch(snapshot, targets, limits)
+    assert isinstance(trimmed, BatchPlan)
+    assert len(trimmed.outputs) == 4
+    assert sum(o.ordinal >= 0 for o in trimmed.outputs) == 2
+    too_small = plan_batch(snapshot, targets, replace(limits, max_outputs=2))
+    assert isinstance(too_small, BatchRefusal)
+    assert too_small.code == "OUTPUT_CAP_EXCEEDED"
+
+
+def test_output_limit_without_trim_still_refuses():
+    targets = tuple(target("xch", "inner", 10, i) for i in range(5))
+    result = plan_batch(
+        CoinSnapshot((coin("xch", "big", 1000),)),
+        targets,
+        constraints(reserve_floors={"xch": 0, "cat": 0}, max_outputs=3),
+    )
+    assert isinstance(result, BatchRefusal)
+    assert result.code == "OUTPUT_CAP_EXCEEDED"
