@@ -216,6 +216,32 @@ def test_fee_preview_age_advances_and_expired_quote_cannot_be_approved(page):
     assert result["maximum"] is None
 
 
+def test_wallet_check_hides_previous_runs_expired_fee_approval(page):
+    _open_gui(page)
+    preview = _preview()
+    result = page.evaluate(
+        """preview => {
+            const now = Math.floor(Date.now() / 1000);
+            preview.observed_at = now - 5000;
+            preview.expires_at = now - 4700;
+            renderCoinPrepFeePreview(preview);
+            const shownBefore = document.getElementById('cpFeePanel').style.display;
+            showCoinPrepConfirmLoading({});
+            return {
+                shownBefore,
+                shownDuringCheck: document.getElementById('cpFeePanel').style.display,
+                previewCleared: _coinPrepFeePreview === null,
+                timerCleared: _coinPrepFeeAgeTimer === null,
+            };
+        }""",
+        preview,
+    )
+    assert result["shownBefore"] != "none"
+    assert result["shownDuringCheck"] == "none"
+    assert result["previewCleared"] is True
+    assert result["timerCleared"] is True
+
+
 def test_fee_preview_is_read_only_and_renders_lossless_operator_evidence(page):
     _open_gui(page)
     preview = _preview()
