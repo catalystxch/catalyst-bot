@@ -56,11 +56,17 @@ def test_fresh_identity_asset_and_integer_selectable_inventory_without_effects(
 
 
 @pytest.mark.parametrize(
-    "reserved,recon,purpose",
-    [(True, False, "reserve"), (False, True, "protected"), (True, True, "protected")],
+    "reserved,recon,purpose,protected",
+    [
+        # A DB 'reserve' designation is top-up fuel: an ordinary source.
+        (True, False, "", False),
+        # Reconciliation claims stay untouchable, designated or not.
+        (False, True, "protected", True),
+        (True, True, "protected", True),
+    ],
 )
-def test_reconciliation_claim_is_not_misclassified_as_permanent_reserve(
-    live_reads, reserved, recon, purpose
+def test_reconciliation_claim_is_protected_but_a_reserve_designation_is_not(
+    live_reads, reserved, recon, purpose, protected
 ):
     coin_id = live_reads["xch"][0]["coin_id"]
     patch = live_reads["monkeypatch"]
@@ -78,7 +84,7 @@ def test_reconciliation_claim_is_not_misclassified_as_permanent_reserve(
         c for c in _collect(live_reads)["snapshot"].coins if c.coin_id == coin_id
     )
     assert coin.purpose == purpose
-    assert coin.protected is True
+    assert coin.protected is protected
 
 
 @pytest.mark.parametrize(
@@ -381,9 +387,9 @@ def _next_collect(state):
     service = _service()
     state["monkeypatch"].setattr(service, "cfg", state["config"])
     collector = getattr(service, "read_next_prep_fee_snapshot", None)
-    assert callable(collector), (
-        "runtime funding and unsigned cost collection are missing"
-    )
+    assert callable(
+        collector
+    ), "runtime funding and unsigned cost collection are missing"
     return collector({})
 
 
@@ -548,3 +554,116 @@ def test_runtime_change_after_cost_collection_cannot_return_a_confirmable_contex
     )
     with pytest.raises(ValueError, match="FEE_WALLET_CONTEXT_CHANGED"):
         _next_collect(economic_reads)
+
+
+def test_reserve_designated_coin_is_a_source_but_a_reconciliation_claim_is_not(
+    live_reads,
+):
+    from coin_prep_batch_plan import (
+        BatchConstraints,
+        BatchPlan,
+        TargetOutput,
+        plan_batch,
+    )
+
+    live_reads["xch"] = [_coin(1, "5000"), _coin(2, "9000")]
+    reserve_id, claimed_id = (row["coin_id"] for row in live_reads["xch"])
+    patch = live_reads["monkeypatch"]
+    patch.setattr(
+        database,
+        "get_reserve_coins",
+        lambda asset: [{"coin_id": reserve_id}] if asset == "xch" else [],
+    )
+    patch.setattr(
+        database, "get_coin_reconciliation_protected_ids", lambda _ids: [claimed_id]
+    )
+    snapshot = _collect(live_reads)["snapshot"]
+    plan = plan_batch(
+        snapshot,
+        (TargetOutput("xch", "replacement", 0, 3000, 0),),
+        BatchConstraints({"xch": 1000, "cat": 0}, 10),
+    )
+    assert isinstance(plan, BatchPlan)
+    assert plan.source_coin_ids == (reserve_id,)
+    assert claimed_id not in plan.source_coin_ids
+
+
+def _live_reserve_fuel_wallet(state):
+    """Run 44812c40: 156 XCH coins (115.186 XCH, 19 big 'reserve'-designated
+    tier spares ~66.24 XCH) and 102 CAT coins incl. a designated reserve."""
+    big = [3_486_000_000_000] * 18 + [3_492_000_000_000]
+    small = [357_000_000_000] * 136 + [394_000_000_000]
+    state["xch"] = [_coin(i + 1, str(a)) for i, a in enumerate(big + small)]
+    cat = [13_291_000] * 100 + [1_355_121_571 - 13_291_000 * 100, 61_769_000]
+    state["cat"] = [_coin(10_001 + i, str(a)) for i, a in enumerate(cat)]
+    reserves = {
+        "xch": [{"coin_id": row["coin_id"]} for row in state["xch"][:19]],
+        "cat": [{"coin_id": state["cat"][-1]["coin_id"]}],
+    }
+    state["monkeypatch"].setattr(
+        database, "get_reserve_coins", lambda asset: reserves[asset]
+    )
+    from coin_prep_batch_plan import TargetOutput
+
+    targets = (
+        tuple(
+            TargetOutput("xch", "fee_reserve", 4, 10_000_000_000, i) for i in range(50)
+        )
+        + tuple(
+            TargetOutput("xch", "replacement", 0, 1_234_000_000_000, 50 + i)
+            for i in range(72)
+        )
+        + (TargetOutput("xch", "replacement", 1, 1_284_240_000_000, 122),)
+        + (TargetOutput("cat", "replacement", 0, 959_595_570, 0),)
+    )
+    assert sum(t.amount_mojos for t in targets if t.asset == "xch") == (
+        90_632_240_000_000
+    )
+    return targets, {"xch": 6_395_000_000_000, "cat": 61_769_000}
+
+
+def test_live_reserve_fuel_wallet_is_funded_and_every_batch_keeps_the_floor(
+    live_reads,
+):
+    """Live 2026-11-26: treating 'reserve'-designated top-up fuel as a
+    permanent reserve retained ~66.5 XCH on top of 90.6 XCH principal, so a
+    115.2 XCH wallet looked unfunded. The floors are honoured by value."""
+    from coin_prep_batch_plan import CoinSnapshot, BatchPlan, plan_batch
+    from coin_prep_fee_funding import prepare_fee_inventory
+    from coin_prep_fee_pricing import prep_batch_constraints
+    from coin_prep_fee_runtime import _confirmed_after
+
+    targets, floors = _live_reserve_fuel_wallet(live_reads)
+    snapshot = _collect(live_reads)["snapshot"]
+    assert not any(c.protected for c in snapshot.coins)
+    funded = prepare_fee_inventory(snapshot, targets, floors)
+    assert funded["principal_funded"] is True
+    assert funded["fee_funding_mojos"] == (
+        115_186_000_000_000 - 6_395_000_000_000 - 90_632_240_000_000
+    )
+    fee_funding = funded["fee_funding_mojos"]
+    coins, fee, spent_fees = list(snapshot.coins), 50_000_000, 0
+    for number in range(10):
+        funded = prepare_fee_inventory(CoinSnapshot(tuple(coins)), targets, floors)
+        plan = plan_batch(
+            funded["snapshot"], targets, prep_batch_constraints(floors, fee)
+        )
+        assert isinstance(plan, BatchPlan), plan
+        if plan.transaction_required is False:
+            break
+        assert len(plan.source_coin_ids) <= 50
+        coins = _confirmed_after(list(funded["snapshot"].coins), plan, f"live-{number}")
+        spent_fees += plan.fee_mojos
+        after = prepare_fee_inventory(CoinSnapshot(tuple(coins)), targets, floors)
+        # Value outside prepared targets never drops below the floor.
+        for asset in ("xch", "cat"):
+            unprepared = sum(
+                c.amount_mojos
+                for c in after["snapshot"].coins
+                if c.asset == asset and not c.purpose
+            )
+            assert unprepared >= floors[asset], (number, asset)
+    else:
+        pytest.fail("live-shape prep rounds did not converge")
+    assert len(plan.reused_target_ids) == len(targets)
+    assert 0 < spent_fees <= fee_funding

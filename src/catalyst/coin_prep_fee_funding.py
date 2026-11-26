@@ -12,9 +12,11 @@ def _integer(value, minimum=0):
 
 
 def prepare_fee_inventory(snapshot, targets, reserve_floors):
-    """Retain all target principal and the greater of physical/declared reserves.
+    """Retain all target principal and the configured reserve floors by value.
 
-    Reconciliation-protected inputs do not fund reserves or fees. Classifying
+    Protected (reconciliation-claimed) inputs fund nothing. Coins merely
+    designated 'reserve' in the database are top-up fuel, not a reserve, and
+    arrive here as ordinary sources. Classifying
     exact denominations writes no designation and assigns each target once,
     using the same amount/purpose/tier/ordinal order as the execution worker.
     """
@@ -62,13 +64,11 @@ def prepare_fee_inventory(snapshot, targets, reserve_floors):
         cohort.sort(
             key=lambda target: (target.purpose, target.tier_rank, target.ordinal)
         )
-    total, physical_reserve = {"xch": 0, "cat": 0}, {"xch": 0, "cat": 0}
+    total = {"xch": 0, "cat": 0}
     classified, reused = [], 0
     for coin in sorted(snapshot.coins, key=lambda coin: (coin.asset, coin.coin_id)):
-        if coin.selectable and (not coin.protected or coin.purpose == "reserve"):
+        if coin.selectable and not coin.protected:
             total[coin.asset] += coin.amount_mojos
-        if coin.selectable and coin.protected and coin.purpose == "reserve":
-            physical_reserve[coin.asset] += coin.amount_mojos
         cohort = cohorts.get((coin.asset, coin.amount_mojos), [])
         if coin.selectable and not coin.protected and cohort:
             coin = replace(coin, purpose=cohort.pop(0).purpose)
@@ -78,14 +78,10 @@ def prepare_fee_inventory(snapshot, targets, reserve_floors):
             coin = replace(coin, purpose="")
         classified.append(coin)
     if not all(
-        _integer(value)
-        for values in (principal, total, physical_reserve)
-        for value in values.values()
+        _integer(value) for values in (principal, total) for value in values.values()
     ):
         raise ValueError("FEE_INVENTORY_INVALID")
-    retained = {
-        asset: max(reserve_floors[asset], physical_reserve[asset]) for asset in total
-    }
+    retained = {asset: reserve_floors[asset] for asset in total}
     return {
         "snapshot": CoinSnapshot(tuple(classified)),
         "retained_principal_mojos": principal,

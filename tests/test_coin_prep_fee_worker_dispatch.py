@@ -342,7 +342,7 @@ def test_quote_expired_while_entering_dispatch_fence_cannot_reach_adapter(
     assert active_worker["adapter_attempts"] == []
 
 
-def test_root_designated_reserve_at_dispatch_fence_cannot_reach_adapter(
+def test_root_designated_reserve_at_dispatch_fence_does_not_block_dispatch(
     active_worker, monkeypatch
 ):
     original = active_worker["module"].begin_wallet_effect_dispatch
@@ -355,9 +355,10 @@ def test_root_designated_reserve_at_dispatch_fence_cannot_reach_adapter(
     monkeypatch.setattr(
         active_worker["module"], "begin_wallet_effect_dispatch", reserve_before_fence
     )
-    with pytest.raises(ValueError, match="FEE_EFFECT_NOT_DISPATCHABLE"):
+    # Top-up fuel designation is not protection: dispatch reaches the adapter.
+    with pytest.raises(RuntimeError, match="external adapter observation unavailable"):
         _submit(active_worker)
-    assert active_worker["adapter_attempts"] == []
+    assert len(active_worker["adapter_attempts"]) == 1
 
 
 def test_superseded_approval_at_dispatch_fence_cannot_reach_adapter(

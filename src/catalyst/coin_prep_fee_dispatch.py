@@ -45,12 +45,9 @@ def _verify_current_inventory(context, saved_snapshot, plan, operation_id, claim
         for coin_id in json.loads(claim[key])
     }
     original = {coin.coin_id: coin for coin in saved_snapshot.coins}
-    reserves = {
-        row["coin_id"].removeprefix("0x")
-        for asset in ("xch", "cat")
-        for row in database.get_reserve_coins(asset)
-    }
-    if own_ids & reserves or any(
+    # A DB 'reserve' designation is top-up fuel, not protection; the floors
+    # are enforced by value. Only protected or vanished roots stop dispatch.
+    if any(
         coin_id not in original
         or original[coin_id].protected
         or not original[coin_id].selectable

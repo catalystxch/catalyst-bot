@@ -1542,7 +1542,7 @@ def check_tier_size_drift_standalone(
     return findings
 
 
-def reclassify_tier_spare_coins() -> Dict[str, int]:
+def reclassify_tier_spare_coins(*, promote_reserve: bool = True) -> Dict[str, int]:
     """Re-stamp every existing tier_spare coin against the CURRENT tier
     sizes from cfg.
 
@@ -1562,6 +1562,10 @@ def reclassify_tier_spare_coins() -> Dict[str, int]:
     Returns a counter dict (``reclassified``, ``to_dust``, ``unchanged``,
     ``errors``) so callers can log churn. Module-level so the coin-prep
     subprocess can call it directly without instantiating CoinManager.
+
+    ``promote_reserve=False`` leaves reserve-sized coins where they are. The
+    pre-prep pass uses it: fee-approved prep spends them by value anyway, and
+    promoting them to 'reserve' only turns ordinary sources into top-up fuel.
     """
     from coin_classifier import classify_coin, CoinDesignation, CoinFit
     from database import get_coins_by_designation, set_coin_designation
@@ -1621,6 +1625,9 @@ def reclassify_tier_spare_coins() -> Dict[str, int]:
                 new_designation = "dust"
                 new_tier = None
             elif cls.designation == CoinDesignation.RESERVE:
+                if not promote_reserve:
+                    moved["unchanged"] += 1
+                    continue
                 new_designation = "reserve"
                 new_tier = None
             elif cls.best_tier and cls.fit in (CoinFit.EXACT, CoinFit.OVERSIZE_FIT):

@@ -263,16 +263,13 @@ def read_fee_wallet_snapshot() -> dict:
     reconciliation = set(database.get_coin_reconciliation_protected_ids(ids))
     coins = []
     for asset, rows in observed.items():
-        reserves = {_hex(row["coin_id"]) for row in database.get_reserve_coins(asset)}
+        # DB 'reserve' designations are top-up pool fuel that prep and the bot
+        # sweeps move spare coins into; they are ordinary sources here. The
+        # user's reserve is the configured floor, kept unspent by value.
+        # Reconciliation claims (offers/wallet effects) stay untouchable.
         for row in rows:
-            protected = row["coin_id"] in reserves or row["coin_id"] in reconciliation
-            purpose = (
-                "protected"
-                if row["coin_id"] in reconciliation
-                else "reserve"
-                if row["coin_id"] in reserves
-                else ""
-            )
+            protected = row["coin_id"] in reconciliation
+            purpose = "protected" if protected else ""
             coins.append(
                 SelectableCoin(
                     asset, row["coin_id"], row["amount_mojos"], purpose, True, protected

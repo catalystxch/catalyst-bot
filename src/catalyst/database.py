@@ -22137,6 +22137,8 @@ def _recheck_held_prep_fee_locked(conn, operation_id, claim_token, generation, c
         is not None
     ):
         raise ValueError("FEE_EFFECT_NOT_DISPATCHABLE")
+    # A DB 'reserve' designation is top-up fuel that fee-approved prep may
+    # spend; the reserve floors are enforced by value in plan and funding.
     claim = conn.execute(
         "SELECT claim.* FROM wallet_effect_claims AS claim "
         "LEFT JOIN wallet_effect_claim_resolutions AS resolution ON resolution.claim_token=claim.claim_token "
@@ -22145,16 +22147,7 @@ def _recheck_held_prep_fee_locked(conn, operation_id, claim_token, generation, c
         "AND resolution.claim_token IS NULL AND dispatch.claim_token IS NULL",
         (claim_token, generation, operation_id),
     ).fetchone()
-    if (
-        claim is None
-        or conn.execute(
-            "SELECT 1 FROM wallet_effect_claim_coins AS effect_coin "
-            "JOIN coins AS coin ON coin.coin_id=effect_coin.coin_id "
-            "WHERE effect_coin.claim_token=? AND coin.designation='reserve' LIMIT 1",
-            (claim_token,),
-        ).fetchone()
-        is not None
-    ):
+    if claim is None:
         raise ValueError("FEE_EFFECT_NOT_DISPATCHABLE")
     contract = json.loads(operation["target_contract_json"])
     if (
@@ -22259,19 +22252,8 @@ def reserve_coin_prep_fee_for_dispatch(
         ).fetchone()
         if claim is None:
             raise ValueError("FEE_EFFECT_NOT_DISPATCHABLE")
-        # Reserve designations may change after service inventory checks. Do
-        # not use availability-filtered get_reserve_coins here: own claimed
-        # roots are intentionally unavailable to unrelated planners.
-        if (
-            conn.execute(
-                "SELECT 1 FROM wallet_effect_claim_coins AS effect_coin "
-                "JOIN coins AS coin ON coin.coin_id=effect_coin.coin_id "
-                "WHERE effect_coin.claim_token=? AND coin.designation='reserve' LIMIT 1",
-                (claim["claim_token"],),
-            ).fetchone()
-            is not None
-        ):
-            raise ValueError("FEE_EFFECT_NOT_DISPATCHABLE")
+        # A later 'reserve' designation of an own claimed root is top-up fuel,
+        # not protection: the approved plan already keeps the floors by value.
         target = json.loads(operation["target_contract_json"])
         exact_fee = target.get(
             "fee_mojos", target.get("external_fee", {}).get("fee_mojos")

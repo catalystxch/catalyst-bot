@@ -1290,10 +1290,13 @@ class CoinPrepConsolidationTests(unittest.TestCase):
             "wallet_balance": {"unconfirmed_wallet_balance": 10_000_000_000_000_000},
         }
         fake_coin_manager = types.ModuleType("coin_manager")
-        fake_coin_manager.reclassify_tier_spare_coins = lambda: {
-            "reclassified": 0,
-            "to_dust": 0,
-        }
+        reclassify_calls = []
+
+        def reclassify(**kwargs):
+            reclassify_calls.append(kwargs)
+            return {"reclassified": 0, "to_dust": 0}
+
+        fake_coin_manager.reclassify_tier_spare_coins = reclassify
         fake_coin_manager.check_tier_size_drift_standalone = lambda: []
 
         worker = self.coin_prep_worker.CoinPrepWorker.__new__(
@@ -1378,6 +1381,9 @@ class CoinPrepConsolidationTests(unittest.TestCase):
             patch.object(self.coin_prep_worker.time, "sleep", return_value=None),
         ):
             self.assertTrue(worker.run_full_preparation())
+        # Live 2026-11-26: the pre-prep pass promoted 19 oversized tier coins
+        # to 'reserve', starving the fee-approved prep. It must not promote.
+        self.assertEqual(reclassify_calls, [{"promote_reserve": False}])
 
 
 if __name__ == "__main__":

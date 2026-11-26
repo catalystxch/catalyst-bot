@@ -2262,16 +2262,9 @@ class CoinPrepWorker:
 
         from coin_prep_batch_plan import CoinSnapshot, SelectableCoin
 
-        reserve_protected = set()
-        if self._db_ready:
-            for wallet_type in ("xch", "cat"):
-                for coin in get_reserve_coins(wallet_type) or []:
-                    try:
-                        reserve_protected.add(
-                            self._canonical_coin_id(coin.get("coin_id"))
-                        )
-                    except (TypeError, ValueError):
-                        continue
+        # DB 'reserve' designations are top-up pool fuel, not a permanent
+        # reserve: the planner keeps the configured floors unspent by value.
+        # Only reconciliation-protected coins are withheld below.
         snapshot = []
         for asset, wallet_id in (
             ("xch", self.xch_wallet_id),
@@ -2321,21 +2314,16 @@ class CoinPrepWorker:
                     return None
                 if coin_id in reconciliation_protected:
                     continue
-                is_protected = coin_id in reserve_protected
                 cohort = cohorts.get(amount, [])
-                reusable = cohort.pop(0) if cohort and not is_protected else None
+                reusable = cohort.pop(0) if cohort else None
                 snapshot.append(
                     SelectableCoin(
                         asset=asset,
                         coin_id=coin_id,
                         amount_mojos=amount,
-                        purpose=(
-                            "reserve"
-                            if is_protected
-                            else (reusable.purpose if reusable else "")
-                        ),
+                        purpose=reusable.purpose if reusable else "",
                         selectable=True,
-                        protected=is_protected,
+                        protected=False,
                     )
                 )
         return CoinSnapshot(tuple(snapshot))
@@ -10424,7 +10412,10 @@ class CoinPrepWorker:
             try:
                 from coin_manager import reclassify_tier_spare_coins
 
-                _moved = reclassify_tier_spare_coins() or {}
+                # Never promote oversized coins to 'reserve' here: that is
+                # top-up fuel for the live bot, not a prep reserve, and the
+                # approved prep honours the configured floors by value.
+                _moved = reclassify_tier_spare_coins(promote_reserve=False) or {}
                 _changed = int(_moved.get("reclassified", 0)) + int(
                     _moved.get("to_dust", 0)
                 )
