@@ -11836,6 +11836,11 @@ class CoinManager:
                     ):
                         confirmed = True
                         break
+                    # A stop request must not wait out the whole confirmation
+                    # window (live 2026-11-26: topup_stop_zombie).  The effect
+                    # stays pending; the next cycle or startup recovery proves it.
+                    if self._topup_should_stop():
+                        break
                     if attempt < 30:
                         time.sleep(4)
                 if not confirmed:
@@ -12533,6 +12538,11 @@ class CoinManager:
                         owned_map=owned_map,
                     ):
                         confirmed = True
+                        break
+                    # A stop request must not wait out the whole confirmation
+                    # window (live 2026-11-26: topup_stop_zombie).  The effect
+                    # stays pending; the next cycle or startup recovery proves it.
+                    if self._topup_should_stop():
                         break
                     if attempt < 30:
                         time.sleep(4)

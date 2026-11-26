@@ -637,6 +637,94 @@ def test_top_up_purpose_repairs_stale_tier_designation(monkeypatch):
     assert designated == [((coin_id, "reserve", "none"), {"purpose": "top_up"})]
 
 
+def test_stop_request_ends_the_absorb_confirmation_wait(monkeypatch):
+    """Live 2026-11-26: Stop waited out a 2-minute confirmation (topup_stop_zombie)."""
+
+    output = "33" * 32
+    reserve_amount = 1_000
+    misfit_amount = 200
+    fee_mojos = 1
+    pre_owned = {SOURCE: reserve_amount, MISFIT: misfit_amount, TARGET: 50}
+    post_owned = {TARGET: 50, output: reserve_amount + misfit_amount - fee_mojos}
+    inventory = {
+        "reserve": [{"coin_id": "0x" + SOURCE, "coin": {"amount": reserve_amount}}],
+        "small": [{"coin_id": "0x" + MISFIT, "coin": {"amount": misfit_amount}}],
+        "inner": [],
+        "mid": [],
+        "outer": [],
+        "extreme": [],
+    }
+    captured = {}
+    confirmations = []
+    receipt = coin_manager._PreparedWalletEffectReceipt(
+        result={
+            "success": True,
+            "transaction_id": "0xabsorbtx",
+            "coin_spends": [{}, {}],
+        },
+        operation={"operation_id": "coin-prep:" + "c" * 64},
+        dispatch_outcome="SUBMITTED",
+    )
+
+    def claimed_effect(*args, **kwargs):
+        captured["args"] = args
+        captured["kwargs"] = kwargs
+        return receipt
+
+    manager = coin_manager.CoinManager.__new__(coin_manager.CoinManager)
+    manager._recent_absorb_submissions = {}
+    monkeypatch.setattr(coin_manager, "get_wallet_type", lambda: "sage")
+    monkeypatch.setattr(
+        coin_manager,
+        "_get_free_coins_rpc",
+        lambda _wallet_id: {
+            "confirmed_records": inventory["reserve"] + inventory["small"]
+        },
+    )
+    monkeypatch.setattr(coin_manager, "_run_claimed_wallet_effect", claimed_effect)
+    monkeypatch.setattr(manager, "_get_coin_prep_headroom_multiplier", lambda: 1)
+    monkeypatch.setattr(manager, "_tx_fee_mojos", lambda: fee_mojos)
+    monkeypatch.setattr(
+        manager, "_filter_out_protected_coin_ids", lambda coin_ids: coin_ids
+    )
+    monkeypatch.setattr(
+        coin_manager, "get_coin_reconciliation_protected_ids", lambda _ids: []
+    )
+    owned_views = iter([pre_owned] + [post_owned] * 40)
+    monkeypatch.setattr(
+        manager,
+        "_get_owned_coin_amount_map",
+        lambda *_args, **_kwargs: next(owned_views),
+    )
+    monkeypatch.setattr(
+        manager,
+        "_confirm_runtime_topup_prep",
+        lambda actual_receipt, *, owned_map: (
+            confirmations.append((actual_receipt, owned_map)) and False
+        ),
+    )
+    monkeypatch.setattr(manager, "_record_topup_pool_refund", lambda *_a, **_k: None)
+    monkeypatch.setattr(coin_manager.time, "sleep", lambda *_a, **_k: None)
+
+    manager._topup_stop_requested = True
+
+    submitted = manager._absorb_misfits_to_reserve(
+        "XCH",
+        1,
+        inventory,
+        {
+            "inner": 500,
+            "mid": 250,
+            "outer": 125,
+            "extreme": 60,
+        },
+        is_cat=False,
+    )
+
+    assert submitted == coin_manager._TOPUP_PENDING
+    assert len(confirmations) == 1
+
+
 def test_runtime_absorb_journals_and_confirms_exact_combined_output(monkeypatch):
     """A submitted live reserve absorption must resolve its own safety latch."""
 
