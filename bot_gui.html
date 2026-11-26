@@ -18859,6 +18859,8 @@
                     if (bar) bar.style.width = Math.min(Math.max(progress, 0), 100) + '%';
                     const pct = document.getElementById('cpProgressPct');
                     if (pct) pct.textContent = Math.round(progress) + '%';
+                    const stoppedReason = coinPrepStoppedReason(status);
+                    if (stoppedReason) showCoinPrepStopped(stoppedReason);
                     if (!coinPrepPollInterval) {
                         coinPrepPollInterval = setInterval(pollCoinPrepProgress, 1500);
                     }
@@ -36912,6 +36914,29 @@ function closeCtgErrorModal() {
             }
         }
         
+        // A worker that stopped with an error while no transaction is pending
+        // is not "paused": say why, so a retry is an informed choice.
+        function coinPrepStoppedReason(status) {
+            if (!status || status.running === true) return '';
+            if (String(status.phase || '') !== 'error') return '';
+            const reason = String(status.error || '').trim();
+            if (!reason) return '';
+            const approval = status.fee_approval || {};
+            if (Number(approval.unresolved_operation_count || 0) > 0 || approval.pending_operation) return '';
+            return reason;
+        }
+
+        function showCoinPrepStopped(reason) {
+            setCoinPrepFeeText('cpProgressTitle', 'Coin Prep Stopped');
+            const message = document.getElementById('cpProgressMessage');
+            if (message) {
+                message.style.display = '';
+                message.textContent = `Coin Prep stopped before finishing: ${reason}. No transaction is pending. `
+                    + 'Review the fee budget for a fresh estimate before retrying; no work restarts automatically.';
+            }
+            setCoinPrepFeeText('cpProgressPct', 'Stopped');
+        }
+
         async function pollCoinPrepProgress() {
             try {
                 const response = await apiFetch(`${API_URL}/coin-prep/status`);
@@ -36936,6 +36961,8 @@ function closeCtgErrorModal() {
                         : 'Waiting for authoritative recovery evidence. Submitted transactions may still confirm; no overlapping preparation will start.');
                     document.getElementById('coinPrepCancelBtn').style.display = 'none';
                     document.getElementById('cpProgressDoneFallback').style.display = 'none';
+                    const stoppedReason = recovery.canReview ? coinPrepStoppedReason(status) : '';
+                    if (stoppedReason) showCoinPrepStopped(stoppedReason);
                     // Worker percentages/errors cannot declare journal-held effects complete.
                     return;
                 }

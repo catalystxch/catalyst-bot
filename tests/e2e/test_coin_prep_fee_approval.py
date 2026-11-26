@@ -903,6 +903,51 @@ def test_restart_restores_pending_fee_accounting_without_duplicate_preview_or_la
     expect(page.locator("#coinPrepCancelBtn")).to_be_hidden()
 
 
+def test_worker_error_with_nothing_pending_shows_the_reason_not_paused(page):
+    """Live 2026-11-26: prep stopped with FEE_PREP_PRINCIPAL_UNFUNDED before
+    any transaction, but the view said "Paused Safely ... ready to resume" at
+    a frozen 5% and never showed why."""
+    _open_gui(page)
+    status = _paused_recovery_status()
+    status["error"] = "FEE_PREP_PRINCIPAL_UNFUNDED"
+    status["message"] = "Error: FEE_PREP_PRINCIPAL_UNFUNDED"
+    status["progress"] = 0.05
+    status["fee_approval"].update(
+        {
+            "state": "approved",
+            "held_fee_mojos": "0",
+            "spent_fee_mojos": "0",
+            "unresolved_operation_count": 0,
+            "pending_operation": None,
+        }
+    )
+    result = page.evaluate(
+        """async status => {
+            window.apiFetch = async path => {
+                if (!String(path).includes('/coin-prep/status')) {
+                    throw new Error(`Unexpected request: ${path}`);
+                }
+                return new Response(JSON.stringify(status), {status: 200});
+            };
+            settingsReviewed = true;
+            coinPrepStatus = 'none';
+            bot_state.running = false;
+            await restoreCoinPrepReadiness();
+            await pollCoinPrepProgress();
+            if (coinPrepPollInterval) clearInterval(coinPrepPollInterval);
+            coinPrepPollInterval = null;
+            return true;
+        }""",
+        status,
+    )
+    assert result is True
+    expect(page.locator("#cpProgressTitle")).to_have_text("Coin Prep Stopped")
+    expect(page.locator("#cpProgressMessage")).to_contain_text(
+        "FEE_PREP_PRINCIPAL_UNFUNDED"
+    )
+    expect(page.locator("#cpProgressPct")).to_have_text("Stopped")
+
+
 def test_running_session_keeps_fee_recovery_modal_hidden_until_bot_stops(page):
     _open_gui(page)
     status = _paused_recovery_status()
