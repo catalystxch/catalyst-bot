@@ -7146,10 +7146,12 @@ class CoinManager:
             # the next). With COIN_MAX_SIZE_RATIO capping selection, these
             # coins sit idle indefinitely. Fold them back into the reserve so
             # their value is recaptured for the next targeted split cycle.
+            absorb_deferral = self._absorb_deferred_for_active_requote()
             if (
                 cfg.TIER_ENABLED
                 and offer_deficit_total <= 0
                 and spare_deficit_total <= 0
+                and absorb_deferral is None
             ):
                 _xch_absorbed = (
                     self._absorb_misfits_to_reserve(
@@ -7221,6 +7223,14 @@ class CoinManager:
                         "XCH tier splits this cycle (CAT splits deferred)",
                     )
 
+            elif cfg.TIER_ENABLED and absorb_deferral is not None:
+                log_event(
+                    "info",
+                    "topup_absorb_deferred_for_requote",
+                    "Skipping misfit absorption while "
+                    f"{absorb_deferral}; it would hold the wallet-effect gate "
+                    "and delay live requotes for a block.",
+                )
             elif cfg.TIER_ENABLED and offer_deficit_total > 0:
                 log_event(
                     "info",
@@ -9585,6 +9595,38 @@ class CoinManager:
                 "catches up with chain state; checking the next refill path.",
             )
         return kept
+
+    def _absorb_deferred_for_active_requote(self) -> Optional[str]:
+        """Why misfit absorption should wait, or None when it may run.
+
+        Absorption is optional housekeeping, but every wallet effect holds the
+        single unresolved-effect gate until its block lands.  While Close the
+        Gap is moving the inner tier, or a requote is still retiring replaced
+        offers, that gate is needed for live quotes (live 2026-11-26: a
+        0.0015 XCH dust merge held a Close the Gap requote for minutes).
+        """
+
+        asset_id = str(getattr(cfg, "CAT_ASSET_ID", "") or "")
+        if not asset_id:
+            return None
+        try:
+            import close_gap
+
+            if close_gap.load_state(asset_id).state == "running":
+                return "Close the Gap is running"
+        except Exception:
+            pass
+        try:
+            from database import get_pending_refresh_lineage_parent_ids
+
+            for side in ("buy", "sell"):
+                if get_pending_refresh_lineage_parent_ids(
+                    asset_id=asset_id, side=side, limit=1
+                ):
+                    return f"a {side} requote is still replacing offers"
+        except Exception:
+            pass
+        return None
 
     def _resolve_late_runtime_topups(self) -> bool:
         """Retry exact confirmation of submitted runtime top-ups.
