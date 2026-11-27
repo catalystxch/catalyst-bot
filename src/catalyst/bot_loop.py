@@ -3822,6 +3822,25 @@ class BotLoop:
         return moved_bps >= step_bps
 
     @staticmethod
+    def _close_gap_live_off_target(best, target) -> bool:
+        """Is the best live inner offer at least one requote step off target?
+
+        No live inner offer is not "off target": filling an empty tier is the
+        refill and top-up's job, not a requote's.
+        """
+        try:
+            if best is None or target is None:
+                return False
+            goal = Decimal(str(target))
+            live = Decimal(str(best))
+            step_bps = Decimal(str(getattr(cfg, "CLOSE_GAP_REQUOTE_STEP_BPS", 50)))
+            if not goal.is_finite() or goal <= 0 or not live.is_finite():
+                return False
+            return abs(live - goal) / goal * Decimal("10000") >= step_bps
+        except (ArithmeticError, TypeError, ValueError):
+            return False
+
+    @staticmethod
     def _close_gap_cooled_down(state, side: str, now: float) -> bool:
         try:
             cooldown = float(getattr(cfg, "REQUOTE_COOLDOWN_SECS", 60) or 0)
@@ -4315,7 +4334,16 @@ class BotLoop:
             ):
                 if self._close_gap_live_at_target(live.get(side), target, side):
                     healed[side] = str(target)
-                elif self._close_gap_side_due(new, side, target, edge, now):
+                elif self._close_gap_side_due(
+                    new, side, target, edge, now
+                ) or (
+                    # last_priced can claim the target while the live inner
+                    # offers sit elsewhere (live 2026-11-27 15:53: holding,
+                    # buy recorded at target but live 4% below it, never due
+                    # again). The live best price a full step off is due.
+                    self._close_gap_live_off_target(last.get(side), target)
+                    and self._close_gap_cooled_down(new, side, now)
+                ):
                     sides.append(side)
             if healed != (new.last_priced or {}):
                 new = _dataclass_replace(new, last_priced=healed)

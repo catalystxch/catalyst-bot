@@ -1143,6 +1143,37 @@ def test_a_straggler_at_the_old_price_keeps_the_side_due(monkeypatch):
     assert result["requote_sides"] == ["sell"]
 
 
+def test_live_inner_off_target_is_due_even_when_last_priced_matches(monkeypatch):
+    # Live 2026-11-27 15:53-16:38: holding, last_priced recorded the buy
+    # target, but the live inner buys sat 4% below it (a requote blocked by
+    # the safety gate before a restart). Measured only against last_priced,
+    # the buy side was never due again and the gap never closed.
+    _store(monkeypatch)
+    _cfg(monkeypatch)
+    buy, sell = _targets("1")
+    _save("holding", active=1000.0, priced={"buy": str(buy), "sell": str(sell)})
+    _live_inner(monkeypatch, [buy * D("0.96")], [sell])
+    loop = _loop(monkeypatch)
+
+    result = loop._close_gap_cycle(_confidence(), now=NOW)
+
+    assert result["requote_sides"] == ["buy"]
+    assert result["targets"]["buy"] == buy
+
+
+def test_live_inner_within_one_step_of_target_is_not_requoted(monkeypatch):
+    _store(monkeypatch)
+    _cfg(monkeypatch)
+    buy, sell = _targets("1")
+    _save("holding", active=1000.0, priced={"buy": str(buy), "sell": str(sell)})
+    _live_inner(monkeypatch, [buy * D("0.998")], [sell])
+    loop = _loop(monkeypatch)
+
+    result = loop._close_gap_cycle(_confidence(), now=NOW)
+
+    assert result["requote_sides"] == []
+
+
 def _ladder_cfg(monkeypatch):
     monkeypatch.setattr(bot_loop.cfg, "MAX_ACTIVE_BUY_OFFERS", 24, raising=False)
     monkeypatch.setattr(bot_loop.cfg, "MAX_ACTIVE_SELL_OFFERS", 24, raising=False)
