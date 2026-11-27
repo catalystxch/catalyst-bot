@@ -62,9 +62,7 @@ def manager(monkeypatch):
         # Fill change that arrived after the merge: must not block the proof.
         "0x" + UNRELATED: 555,
     }
-    monkeypatch.setattr(
-        m, "_get_owned_coin_amount_map", lambda *a, **k: dict(m.owned)
-    )
+    monkeypatch.setattr(m, "_get_owned_coin_amount_map", lambda *a, **k: dict(m.owned))
 
     def confirm(receipt, *, owned_map):
         m.confirm_calls.append((receipt.operation["operation_id"], owned_map))
@@ -127,3 +125,33 @@ def test_nothing_pending_lets_the_cycle_run(manager, monkeypatch):
 
     assert manager._resolve_late_runtime_topups() is True
     assert manager.confirm_calls == []
+
+
+def test_replacement_split_this_process_submitted_is_resolved(manager, monkeypatch):
+    # Live 2026-11-27 13:23: runtime top-up splits are journaled with purpose
+    # "replacement"; the late pass skipped them and the bot stayed read-only.
+    operation = _operation(purpose="replacement")
+    operation["operation_kind"] = "split"
+    _pending(monkeypatch, operation)
+    monkeypatch.setattr(coin_manager, "_RUNTIME_TOPUP_OPERATION_IDS", {OP_ID})
+
+    assert manager._resolve_late_runtime_topups() is True
+    [(op_id, _owned)] = manager.confirm_calls
+    assert op_id == OP_ID
+    assert "topup_late_confirmation_resolved" in manager.events
+
+
+def test_prepared_runtime_topup_is_remembered(monkeypatch):
+    monkeypatch.setattr(coin_manager, "_RUNTIME_TOPUP_OPERATION_IDS", set())
+    coin_manager._remember_runtime_topup_operation(OP_ID)
+    coin_manager._remember_runtime_topup_operation(None)
+
+    assert coin_manager._is_runtime_topup_operation(OP_ID) is True
+    assert coin_manager._RUNTIME_TOPUP_OPERATION_IDS == {OP_ID}
+
+
+def test_narrowing_drops_unrelated_new_coins(manager):
+    narrowed = manager._narrow_runtime_topup_owned_map(_operation(), manager.owned)
+
+    assert "0x" + UNRELATED not in narrowed
+    assert narrowed["0x" + OUTPUT] == 1759

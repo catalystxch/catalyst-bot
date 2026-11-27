@@ -558,6 +558,87 @@ class CoinManagerTopupFailClosedTests(unittest.TestCase):
 
         self.assertTrue(result)
 
+    def test_owned_but_unproven_split_waits_instead_of_failing(self):
+        manager = self._make_manager()
+        # Live 2026-11-27 13:23: outputs owned, tx confirmed, but the exact
+        # settled proof is not yet available.  Reporting failure sent the
+        # caller into a pool-rebuild consolidation on top of the split.
+
+        # Scenario: sage_topup_split returns a tx result; Sage confirms the tx
+        # but the outputs are owned (in owned_map) before they become selectable.
+        # The method should accept tx-confirmed + owned outputs as sufficient.
+        with (
+            patch(
+                "wallet.sage_topup_split",
+                return_value={"transaction_id": "def456"},
+            ),
+            patch.object(
+                coin_manager,
+                "get_next_address",
+                return_value={"success": True, "address": "xch1testaddress"},
+            ),
+            patch.object(coin_manager, "get_wallet_type", return_value="sage"),
+            patch.object(
+                manager,
+                "_get_owned_coin_amount_map",
+                side_effect=[
+                    {"0xsource": 600},  # pre-snapshot
+                    {"0xsource": 600},  # iteration 1 — tx pending, no new coins
+                    {
+                        "0xchange": 200,
+                        "0xa": 100,
+                        "0xb": 100,
+                        "0xc": 100,
+                        "0xd": 100,
+                    },  # iteration 2 — coins owned (tx confirmed)
+                ],
+            ),
+            patch.object(
+                manager,
+                "_get_strict_selectable_coin_id_set",
+                side_effect=[
+                    set(),  # iteration 1 — nothing selectable yet
+                    set(),  # iteration 2 — coins owned but not yet selectable (key assertion)
+                ],
+            ),
+            patch.object(
+                manager,
+                "_get_transaction_confirmation_state",
+                side_effect=[
+                    {
+                        "known": False,
+                        "confirmed": False,
+                        "confirmed_count": 0,
+                        "total": 1,
+                        "height": 0,
+                    },
+                    {
+                        "known": True,
+                        "confirmed": True,
+                        "confirmed_count": 1,
+                        "total": 1,
+                        "height": 123,
+                    },
+                ],
+            ),
+            patch.object(
+                manager, "_confirm_runtime_topup_prep", return_value=False
+            ),
+            patch.object(coin_manager, "log_event"),
+            patch.object(coin_manager.time, "sleep", return_value=None),
+        ):
+            result = manager._two_step_split(
+                name="XCH-mid",
+                wallet_id=1,
+                source_coin_id="0xsource",
+                pool_amount_mojos=400,
+                num_to_create=4,
+                trading_size_mojos=100,
+                is_cat=False,
+            )
+
+        self.assertEqual(result, coin_manager._TOPUP_PENDING)
+
     def test_sage_topup_split_passes_fee_coin_to_create_transaction(self):
         import wallet_sage
 

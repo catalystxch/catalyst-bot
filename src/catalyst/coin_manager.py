@@ -112,6 +112,29 @@ _fast_reconcile_lock: threading.Lock = threading.Lock()
 _TOPUP_PENDING = "pending"
 _TOPUP_STALE_SOURCE = "stale_source"
 _WALLET_EFFECT_DENIED = object()
+
+# Coin-prep operation ids this process journaled for its own live top-ups.
+# Runtime top-up splits are journaled with purpose ``replacement`` or
+# ``fee_reserve`` (the same purposes the Coin Prep worker uses), so purpose
+# alone cannot tell the late-confirmation pass which ones it owns.  Live
+# 2026-11-27 13:23: a 2-output XCH-extreme split landed just after the
+# in-line wait, was skipped as "not a runtime top-up", and held every cancel
+# and requote read-only.  Restart recovery owns ids from earlier processes.
+_RUNTIME_TOPUP_OPERATION_IDS: set = set()
+_RUNTIME_TOPUP_OPERATION_IDS_LOCK = threading.Lock()
+
+
+def _remember_runtime_topup_operation(operation_id: object) -> None:
+    if type(operation_id) is str and operation_id:
+        with _RUNTIME_TOPUP_OPERATION_IDS_LOCK:
+            _RUNTIME_TOPUP_OPERATION_IDS.add(operation_id)
+
+
+def _is_runtime_topup_operation(operation_id: object) -> bool:
+    with _RUNTIME_TOPUP_OPERATION_IDS_LOCK:
+        return operation_id in _RUNTIME_TOPUP_OPERATION_IDS
+
+
 _WALLET_EFFECT_SINGLE_SOURCE_CONTRACTS = frozenset(
     {
         "coin_manager.split_sage",
@@ -399,6 +422,7 @@ def _run_claimed_wallet_effect(
                 effect_claim_generation=claim["generation"],
             )
             prepared_operation = dict(prepared["operation"])
+            _remember_runtime_topup_operation(prepared_operation.get("operation_id"))
         except Exception as exc:
             retain_wallet_effect_claim_for_reconciliation(
                 claim["claim_token"],
@@ -9685,13 +9709,14 @@ class CoinManager:
                 operation = database.get_coin_prep_operation_for_observation(
                     operation_id
                 )
-                if operation.get("purpose") != "top_up":
+                if operation.get(
+                    "purpose"
+                ) != "top_up" and not _is_runtime_topup_operation(operation_id):
                     # Not a runtime top-up: leave it to its own recovery
                     # owner, but still do not stack new effects on top.
                     all_resolved = False
                     continue
                 target = json.loads(operation["target_contract_json"])
-                prepared = json.loads(operation["prepared_evidence_json"])
                 wallet_type = str(target.get("wallet_type") or "")
                 wallet_id = (
                     cfg.CAT_WALLET_ID if wallet_type == "cat" else cfg.WALLET_ID_XCH
@@ -9704,19 +9729,7 @@ class CoinManager:
                     )
                     or {}
                 )
-                pre_ids = {
-                    self._canonical_runtime_topup_coin_id(value)
-                    for value in prepared["pre_view_coin_ids"]
-                }
-                output_amounts = {
-                    int(output["amount_mojos"]) for output in target["outputs"]
-                }
-                narrowed = {
-                    coin_id: amount
-                    for coin_id, amount in owned_map.items()
-                    if self._canonical_runtime_topup_coin_id(coin_id) in pre_ids
-                    or amount in output_amounts
-                }
+                narrowed = self._narrow_runtime_topup_owned_map(operation, owned_map)
                 receipt = SimpleNamespace(operation=operation)
                 if narrowed and self._confirm_runtime_topup_prep(
                     receipt, owned_map=narrowed
@@ -9749,6 +9762,38 @@ class CoinManager:
                     data={"operation_id": operation_id[:28]},
                 )
         return all_resolved
+
+    def _narrow_runtime_topup_owned_map(
+        self, operation: dict, owned_map: Dict[str, int]
+    ) -> Dict[str, int]:
+        """Keep the operation's pre-view coins plus coins sized like an output.
+
+        Unrelated coins that arrive while a top-up confirms (fill change,
+        cancel returns, deposits) are not part of the effect and must not make
+        an otherwise exact post-view fail.  Ambiguous duplicates still reach
+        the exact proof and fail closed there.
+        """
+
+        try:
+            target = json.loads(operation["target_contract_json"])
+            prepared = json.loads(operation["prepared_evidence_json"])
+            pre_ids = {
+                self._canonical_runtime_topup_coin_id(value)
+                for value in prepared["pre_view_coin_ids"]
+            }
+            output_amounts = {
+                int(output["amount_mojos"]) for output in target["outputs"]
+            }
+        except (KeyError, TypeError, ValueError):
+            # Unparseable journal: hand over the full view and let the exact
+            # proof fail closed on it.
+            return dict(owned_map or {})
+        return {
+            coin_id: amount
+            for coin_id, amount in (owned_map or {}).items()
+            if self._canonical_runtime_topup_coin_id(coin_id) in pre_ids
+            or amount in output_amounts
+        }
 
     def _remember_absorbed_output_coins(self, receipt, owned_map) -> None:
         """Mark coins created by a misfit absorption as internal, not deposits."""
@@ -10708,9 +10753,14 @@ class CoinManager:
                 )
                 if not self._confirm_runtime_topup_prep(
                     prep_receipt,
-                    owned_map=owned_map,
+                    owned_map=self._narrow_runtime_topup_owned_map(
+                        prep_receipt.operation, owned_map
+                    ),
                 ):
-                    return False
+                    # The outputs exist but are not yet proven settled.  The
+                    # effect is submitted, so never report it as failed: that
+                    # sends the caller into consolidation on top of it.
+                    return _TOPUP_PENDING
                 return True
 
             # A submitted effect may itself trip the safety latch and request
@@ -10777,9 +10827,14 @@ class CoinManager:
             )
             if not self._confirm_runtime_topup_prep(
                 prep_receipt,
-                owned_map=owned_map,
+                owned_map=self._narrow_runtime_topup_owned_map(
+                    prep_receipt.operation, owned_map
+                ),
             ):
-                return False
+                # Submitted and owned but not yet proven settled: wait for the
+                # late-confirmation pass instead of falling through to a
+                # second wallet effect (live 2026-11-27 13:23).
+                return _TOPUP_PENDING
             return True
 
         if not tx_ids and not weak_submit_onchain_confirmed:
