@@ -4268,8 +4268,11 @@ class BotLoop:
         last = self._close_gap_live_inner()
         unlimited = {"buy": buy, "sell": sell}
         limited = []
-        # Only while steering: paused or off, nothing is requoted here.
-        if new.state in ("running", "holding"):
+        # Paused too: Close the Gap requotes nothing while paused, but an
+        # ordinary drift requote still prices the unfilled inner offers at
+        # these targets (simulated 2026-11-27: +1062 bps in one requote with
+        # the 500 bps cap skipped).
+        if new.state in ("running", "holding", "paused"):
             try:
                 buy, sell, limited = close_gap.limit_risky_step(
                     buy,

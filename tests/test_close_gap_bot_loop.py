@@ -1174,6 +1174,26 @@ def test_live_inner_within_one_step_of_target_is_not_requoted(monkeypatch):
     assert result["requote_sides"] == []
 
 
+def test_paused_targets_keep_the_one_step_cap(monkeypatch):
+    # Simulated 2026-11-27: Close the Gap requotes nothing while paused, but
+    # an ordinary drift requote prices the unfilled inner offers at the
+    # paused targets. Uncapped, one requote moved the inner buy +1062 bps.
+    _store(monkeypatch)
+    _cfg(monkeypatch)
+    monkeypatch.setattr(bot_loop.cfg, "CLOSE_GAP_MAX_STEP_BPS", D("500"), raising=False)
+    buy, sell = _targets("0.5")
+    _save("paused", priced={"buy": str(buy), "sell": str(sell)})
+    live_buy = buy * D("0.8")
+    _live_inner(monkeypatch, [live_buy], [sell])
+    loop = _loop(monkeypatch)
+
+    result = loop._close_gap_cycle(_confidence(), now=NOW)
+
+    assert result["requote_sides"] == []
+    assert result["targets"]["buy"] == live_buy * D("1.05")
+    assert result["targets"]["sell"] == sell
+
+
 def _ladder_cfg(monkeypatch):
     monkeypatch.setattr(bot_loop.cfg, "MAX_ACTIVE_BUY_OFFERS", 24, raising=False)
     monkeypatch.setattr(bot_loop.cfg, "MAX_ACTIVE_SELL_OFFERS", 24, raising=False)
