@@ -10566,6 +10566,7 @@ class OfferManager:
             return 0
 
         durable_ids = set()
+        due: List[Tuple[_CanonicalOfferCancelIntent, int]] = []
         now = time.time()
         for candidate in candidates:
             try:
@@ -10634,6 +10635,11 @@ class OfferManager:
                 retry_after = self._cancel_retry_backoff_seconds * (2 ** (attempt - 1))
             if now < failed_timestamp + retry_after:
                 continue
+            due.append((intent, attempt))
+
+        if len(due) == 1:
+            intent, attempt = due[0]
+            trade_id = intent.trade_id
             if not self._begin_cancel_settlement(intent.operation_id):
                 return -1
             try:
@@ -10661,6 +10667,47 @@ class OfferManager:
                     return -1
             finally:
                 self._end_cancel_settlement(intent.operation_id)
+        elif due:
+            # Retry every due failure as ONE native Sage cohort (one wallet
+            # transaction) instead of one cancel per cycle, each of which
+            # froze all repricing until its own on-chain confirmation (live
+            # 2026-11-27 08:45-08:58: four retries held the ladder ~13 min).
+            due_trade_ids = sorted(intent.trade_id for intent, _attempt in due)
+            due_attempts = {intent.trade_id: attempt for intent, attempt in due}
+            settlement_operation = min(intent.operation_id for intent, _a in due)
+            if not self._begin_cancel_settlement(settlement_operation):
+                return -1
+            try:
+                results = self.cancel_offers(
+                    due_trade_ids,
+                    reason="retry_failed_cancel",
+                    force_storm=True,
+                    _retry_failed_attempts=due_attempts,
+                )
+            finally:
+                self._end_cancel_settlement(settlement_operation)
+            outcomes = [
+                result.get("outcome") if type(result) is dict else None
+                for result in (results.get(tid) for tid in due_trade_ids)
+            ]
+            if any(outcome is None or outcome == CANCEL_UNKNOWN for outcome in outcomes):
+                return -1
+            if CANCEL_SUBMITTED_UNCONFIRMED in outcomes:
+                # The cohort's blockers settle together through the bulk
+                # manifest proof path (one confirmation for all members).
+                if self.reconcile_submitted_cancels_only(wait=wait) != 0:
+                    log_event(
+                        "warning",
+                        "cancel_retry_confirmation_pending",
+                        "A submitted cancel still requires exact authoritative "
+                        "confirmation; no further wallet mutation will run this cycle",
+                        data={
+                            "operation_ids": sorted(
+                                intent.operation_id for intent, _a in due
+                            )
+                        },
+                    )
+                    return -1
 
         for trade_id in set(self._pending_cancel_retries) - durable_ids:
             self._pending_cancel_retries.pop(trade_id, None)
