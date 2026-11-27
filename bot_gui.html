@@ -1987,6 +1987,12 @@
             line-height: 1.58;
             color: var(--text-secondary);
         }
+        .dashboard-startup-recheck-btn {
+            margin-top: 8px;
+        }
+        .dashboard-startup-recheck-btn[hidden] {
+            display: none;
+        }
         .dashboard-startup-step.is-ready {
             border-color: rgba(16,185,129,0.28);
             background: rgba(16,185,129,0.09);
@@ -9173,6 +9179,7 @@
                                     <div>
                                         <div class="dashboard-startup-step-title">Start</div>
                                         <div class="dashboard-startup-step-detail" id="startupStepStartDetail">Complete the steps above to enable Start Bot.</div>
+                                        <button type="button" class="btn btn-secondary btn-sm dashboard-startup-recheck-btn" id="startupSafetyRecheckBtn" data-action="recheck-start-safety" hidden>↻ Re-check now</button>
                                     </div>
                                 </div>
                                 <div class="dashboard-startup-cta" id="startupReadyCta">
@@ -19128,8 +19135,76 @@
                 && Object.prototype.hasOwnProperty.call(SAFETY_DIAGNOSTICS_REASONS, reason);
             return known
                 ? `Start blocked by safety: ${SAFETY_DIAGNOSTICS_REASONS[reason]} (${reason}).`
-                : 'Start blocked: waiting for a fresh runtime safety check. Review Safety Diagnostics if this persists.';
+                : 'Start blocked: the runtime safety check is out of date. It re-checks automatically, or press Re-check now. Review Safety Diagnostics if this persists.';
         }
+
+        let _startSafetyRecheckPromise = null;
+        let _startSafetyLastAutoRecheckMs = 0;
+        const START_SAFETY_AUTO_RECHECK_MIN_GAP_MS = 5000;
+        const START_SAFETY_STATUS_WAIT_MS = 30000;
+
+        // Pull a fresh /status (which carries the live runtime-safety
+        // snapshot) so an expired readiness window recovers immediately
+        // instead of waiting for the next 20s poll. Read-only: the backend
+        // stays the safety authority and Start still re-checks server-side.
+        // Resolves to the resulting getStartSafetyState().
+        function recheckStartSafety({ auto = false } = {}) {
+            if (_startSafetyRecheckPromise) return _startSafetyRecheckPromise;
+            if (bot_state && bot_state.running) return Promise.resolve(getStartSafetyState());
+            if (auto) {
+                const now = Date.now();
+                if (now - _startSafetyLastAutoRecheckMs < START_SAFETY_AUTO_RECHECK_MIN_GAP_MS) {
+                    return Promise.resolve(getStartSafetyState());
+                }
+                _startSafetyLastAutoRecheckMs = now;
+            }
+            const btn = document.getElementById('startupSafetyRecheckBtn');
+            if (btn) {
+                btn.disabled = true;
+                btn.textContent = 'Checking…';
+            }
+            _startSafetyRecheckPromise = (async () => {
+                try {
+                    // A periodic poll may already be in flight (fetchStatus
+                    // then returns immediately); wait for it to land first.
+                    const deadline = Date.now() + START_SAFETY_STATUS_WAIT_MS;
+                    while (_statusRequestInFlight && Date.now() < deadline) {
+                        await new Promise(r => setTimeout(r, 200));
+                    }
+                    if (!getStartSafetyState().allowed) {
+                        await fetchStatus();
+                    }
+                } catch (error) {
+                    debugWarn('[START SAFETY] Re-check failed:', error);
+                } finally {
+                    _startSafetyRecheckPromise = null;
+                    if (btn) {
+                        btn.disabled = false;
+                        btn.textContent = '↻ Re-check now';
+                    }
+                    updateStartupChecklist(bot_state);
+                    updateResumeOverview();
+                }
+                return getStartSafetyState();
+            })();
+            return _startSafetyRecheckPromise;
+        }
+
+        document.addEventListener('click', (event) => {
+            const target = event.target && event.target.closest
+                ? event.target.closest('[data-action="recheck-start-safety"]')
+                : null;
+            if (!target) return;
+            event.preventDefault();
+            recheckStartSafety();
+        });
+
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState !== 'visible') return;
+            if (bot_state && !bot_state.running && !getStartSafetyState().allowed) {
+                recheckStartSafety({ auto: true });
+            }
+        });
 
         function getBootstrapCampaignStartBlock() {
             const campaign = (typeof _bootstrapActiveCampaign !== 'undefined')
@@ -19491,7 +19566,15 @@
                 _startSafetyExpiryTimer = setTimeout(() => {
                     updateStartupChecklist(bot_state);
                     updateResumeOverview();
+                    // Self-heal: fetch a fresh snapshot rather than sitting
+                    // blocked until the next periodic poll lands.
+                    recheckStartSafety({ auto: true });
                 }, Math.max(1, expiresAt - Date.now() + 1));
+            }
+            const recheckBtn = document.getElementById('startupSafetyRecheckBtn');
+            if (recheckBtn) {
+                recheckBtn.hidden = startSafety.allowed || !!data?.running
+                    || !!getBootstrapCampaignStartBlock();
             }
             const startReady = !!(data && data.running)
                 || (
@@ -32428,7 +32511,13 @@
                 showToast('Session recovery is unverified. Reload to retry before starting.', 'warning');
                 return;
             }
-            const safety = getStartSafetyState();
+            let safety = getStartSafetyState();
+            if (!safety.allowed && !getBootstrapCampaignStartBlock()) {
+                // Usually just a lapsed 30s readiness window between polls:
+                // fetch a fresh check and carry on if it passes.
+                showToast('Running a fresh safety check before starting…', 'info');
+                safety = await recheckStartSafety();
+            }
             if (!safety.allowed) {
                 updateStartupChecklist(bot_state);
                 showToast(safety.message, 'warning');
