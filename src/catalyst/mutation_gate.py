@@ -90,6 +90,12 @@ _ALLOWED_REASON_CODES = frozenset(
         "WORKER_DELEGATION_INVALID",
         "WORKER_PARENT_LEASE_INVALID",
         "WALLET_BACKEND_UNSUPPORTED",
+        # Set by the wallet-effect claim resolution a moment before the
+        # coin-prep outcome re-labels the same latch. Sanitising them to
+        # MUTATION_GATE_SAFETY_STOP hid the coin-prep deferral and stopped
+        # the bot mid top-up (live 2026-11-27 09:06:00).
+        "WALLET_EFFECT_SUBMITTED_UNRECONCILED",
+        "WALLET_EFFECT_UNKNOWN_UNRECONCILED",
         "WALLET_IDENTITY_BINDING_INVALID",
         "WALLET_IDENTITY_MALFORMED",
         "WALLET_IDENTITY_MISMATCH",
@@ -124,6 +130,8 @@ _REASON_DESCRIPTIONS = {
     "WORKER_DELEGATION_INVALID": "Worker mutation delegation is invalid",
     "WORKER_PARENT_LEASE_INVALID": "Worker parent lease is no longer valid",
     "WALLET_BACKEND_UNSUPPORTED": "Wallet backend cannot prove mutation identity",
+    "WALLET_EFFECT_SUBMITTED_UNRECONCILED": "A coin wallet effect was submitted and is awaiting confirmation",
+    "WALLET_EFFECT_UNKNOWN_UNRECONCILED": "A coin wallet effect outcome requires reconciliation",
     "WALLET_IDENTITY_BINDING_INVALID": "Expected wallet identity binding is invalid",
     "WALLET_IDENTITY_MALFORMED": "Wallet returned malformed identity evidence",
     "WALLET_IDENTITY_MISMATCH": "Active wallet identity does not match the expected binding",

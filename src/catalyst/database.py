@@ -26771,16 +26771,24 @@ def get_submitted_coin_prep_awaiting_confirmation() -> List[Dict[str, Any]]:
         get_connection()
         .execute(
             """
-            SELECT prep.operation_id, prep.outcome, prep.finalized_at,
+            SELECT prep.operation_id, prep.outcome,
+                   COALESCE(prep.finalized_at, res.resolved_at) AS finalized_at,
                    prep.effect_claim_token AS claim_token,
-                   json_extract(prep.outcome_evidence_json, '$.dispatch_outcome')
-                       AS dispatch_outcome,
+                   COALESCE(
+                       json_extract(prep.outcome_evidence_json, '$.dispatch_outcome'),
+                       CASE WHEN prep.outcome='PREPARED' THEN res.outcome END
+                   ) AS dispatch_outcome,
                    (SELECT COUNT(*) FROM wallet_effect_dispatches AS d
                      WHERE d.claim_token=prep.effect_claim_token) AS dispatch_count,
-                   (SELECT r.outcome FROM wallet_effect_claim_resolutions AS r
-                     WHERE r.claim_token=prep.effect_claim_token) AS resolution_outcome
+                   res.outcome AS resolution_outcome
               FROM coin_prep_operations AS prep
+              LEFT JOIN wallet_effect_claim_resolutions AS res
+                ON res.claim_token=prep.effect_claim_token
              WHERE prep.outcome='SUBMITTED_UNKNOWN'
+                -- The claim resolution commits just before the coin-prep
+                -- outcome (two transactions); include that instant so a
+                -- reader between them still sees a submitted split.
+                OR (prep.outcome='PREPARED' AND res.outcome='SUBMITTED')
             """
         )
         .fetchall()
