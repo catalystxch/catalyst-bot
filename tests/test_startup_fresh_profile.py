@@ -372,3 +372,50 @@ def test_set_aside_refuses_when_a_live_catalyst_owns_the_folder(monkeypatch, tmp
         is None
     )
     assert (profile / "bot.db").read_bytes() == b"in use"
+
+
+class _BrokenConsole:
+    """Mimics a detached windowed build whose stdout handle is invalid."""
+
+    def write(self, _text):
+        raise OSError(22, "Invalid argument")
+
+    def flush(self):
+        raise OSError(22, "Invalid argument")
+
+
+def test_fresh_request_survives_a_broken_console(monkeypatch, tmp_path):
+    import read_only_diagnostics
+
+    desktop_app = _import_desktop_app(monkeypatch)
+    backup = str(tmp_path / "Catalyst-backup-x")
+    monkeypatch.setattr(
+        desktop_app,
+        "_set_aside_profile_for_fresh_start",
+        lambda _data_dir, _pid: backup,
+    )
+    monkeypatch.setattr(
+        read_only_diagnostics, "_data_directory", lambda: tmp_path / "Catalyst"
+    )
+    monkeypatch.setenv(desktop_app._FRESH_PROFILE_FROM_PID_ENV, "77")
+    monkeypatch.setenv(desktop_app._FRESH_PROFILE_DIR_ENV, str(tmp_path / "Catalyst"))
+    monkeypatch.setattr(sys, "stdout", _BrokenConsole())
+
+    desktop_app._consume_fresh_profile_request()  # must not raise
+
+
+def test_fresh_start_callback_hands_over_despite_a_broken_console(monkeypatch):
+    desktop_app = _import_desktop_app(monkeypatch)
+    events = []
+    monkeypatch.setattr(
+        desktop_app.subprocess, "Popen", lambda *a, **k: events.append("popen")
+    )
+    monkeypatch.setattr(desktop_app.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(
+        desktop_app.os, "_exit", lambda code: events.append(("exit", code))
+    )
+    monkeypatch.setattr(sys, "stdout", _BrokenConsole())
+
+    desktop_app._start_fresh_profile_from_diagnostics()
+
+    assert events == ["popen", ("exit", 0)]

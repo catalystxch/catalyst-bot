@@ -1437,6 +1437,29 @@ def run_read_only_diagnostics_mode(
 _RESTARTED_FROM_DIAGNOSTICS_ENV = "CATALYST_RESTARTED_FROM_DIAGNOSTICS"
 
 
+def _console(message: str) -> None:
+    """Print a status line, ignoring a missing or broken console.
+
+    A packaged windowed build relaunched as a detached process has no valid
+    standard handles, so print() raises OSError (Errno 22). Status lines
+    must never stop a restart or a fresh start.
+    """
+
+    try:
+        from super_log import slog
+
+        slog("STARTUP", message.strip())
+    except Exception:
+        # The structured log may not be initialised this early; the
+        # console echo below is then the only record.
+        pass
+    try:
+        print(message, flush=True)
+    except (OSError, ValueError, AttributeError):
+        # No usable console (detached windowed build): slog above has it.
+        pass
+
+
 def _process_command_line(pid: int) -> str:
     """Best-effort command line of a local process (empty when unknown)."""
 
@@ -1537,9 +1560,7 @@ def _restart_catalyst_from_diagnostics() -> None:
             and owner_pid != os.getpid()
             and _process_is_catalyst(owner_pid)
         ):
-            print(
-                f"  Closing the running CATalyst (process {owner_pid})...", flush=True
-            )
+            _console(f"  Closing the running CATalyst (process {owner_pid})...")
             _terminate_process_tree(owner_pid)
         env = dict(os.environ)
         env[_RESTARTED_FROM_DIAGNOSTICS_ENV] = "1"
@@ -1556,9 +1577,9 @@ def _restart_catalyst_from_diagnostics() -> None:
         else:
             kwargs["start_new_session"] = True
         subprocess.Popen(_relaunch_command(), **kwargs)
-        print("  Restarting CATalyst...", flush=True)
+        _console("  Restarting CATalyst...")
     except Exception as exc:
-        print(f"  CATalyst restart failed: {exc}", flush=True)
+        _console(f"  CATalyst restart failed: {exc}")
         return
     # Give the HTTP response time to reach the page, then hand over.
     time.sleep(1.0)
@@ -1597,9 +1618,9 @@ def _start_fresh_profile_from_diagnostics() -> None:
         else:
             kwargs["start_new_session"] = True
         subprocess.Popen(_relaunch_command(), **kwargs)
-        print("  Starting CATalyst with a fresh profile...", flush=True)
+        _console("  Starting CATalyst with a fresh profile...")
     except Exception as exc:
-        print(f"  CATalyst fresh start failed: {exc}", flush=True)
+        _console(f"  CATalyst fresh start failed: {exc}")
         return
     time.sleep(1.0)
     os._exit(0)
@@ -2616,7 +2637,7 @@ def _consume_fresh_profile_request() -> None:
         return
     backup = _set_aside_profile_for_fresh_start(data_dir, pid)
     if backup:
-        print(f"  Previous profile kept at: {backup}", flush=True)
+        _console(f"  Previous profile kept at: {backup}")
 
 
 def _diagnostics_status_from_authorization(authorization) -> dict:
