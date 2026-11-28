@@ -1446,8 +1446,17 @@ def _console(message: str) -> None:
     """
 
     try:
+        from super_log import slog
+
+        slog("STARTUP", message.strip())
+    except Exception:
+        # The structured log may not be initialised this early; the
+        # console echo below is then the only record.
+        pass
+    try:
         print(message, flush=True)
     except (OSError, ValueError, AttributeError):
+        # No usable console (detached windowed build): slog above has it.
         pass
 
 
