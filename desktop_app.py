@@ -1577,13 +1577,13 @@ def _start_fresh_profile_from_diagnostics() -> None:
 
     import subprocess
 
-    import read_only_diagnostics
+    from read_only_diagnostics import _data_directory
 
     try:
         env = dict(os.environ)
         env[_RESTARTED_FROM_DIAGNOSTICS_ENV] = "1"
         env[_FRESH_PROFILE_FROM_PID_ENV] = str(os.getpid())
-        env[_FRESH_PROFILE_DIR_ENV] = str(read_only_diagnostics._data_directory())
+        env[_FRESH_PROFILE_DIR_ENV] = str(_data_directory())
         kwargs = {
             "cwd": os.getcwd(),
             "env": env,
@@ -2470,6 +2470,7 @@ def _authorize_desktop_startup() -> bool:
             if isinstance(exc, UnsupportedSchemaError):
                 reason_code = "DATABASE_SCHEMA_UNSUPPORTED"
         except Exception:
+            # database itself failed to import: keep the generic reason.
             pass
         _startup_diagnostics_status = _diagnostics_status_from_authorization(
             {
@@ -2506,6 +2507,7 @@ def _record_startup_exception(exc: BaseException) -> None:
                 "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
             )
     except Exception:
+        # Reporting must never block the safety page; slog below may still work.
         pass
     try:
         from super_log import slog
@@ -2517,6 +2519,7 @@ def _record_startup_exception(exc: BaseException) -> None:
             level="error",
         )
     except Exception:
+        # Logging is best effort here; crash.log above is the main record.
         pass
 
 
@@ -2559,18 +2562,39 @@ def _set_aside_profile_for_fresh_start(
         time.sleep(0.25)
     if not os.path.isdir(data_dir):
         return None
-    while True:
-        backup = _fresh_profile_backup_path(data_dir)
-        try:
-            os.rename(data_dir, backup)
-            return backup
-        except OSError:
-            # Windows keeps a folder locked for a moment after its last
-            # handle closes (antivirus, search indexer). Retry until the
-            # deadline, then give up without touching anything.
-            if time.monotonic() >= deadline:
+    import pathlib
+
+    from read_only_diagnostics import acquire_startup_arbiter, read_safety_status
+
+    # Hold the same startup arbiter every CATalyst takes before it opens
+    # its data, so no other copy can start using the folder mid-rename.
+    arbiter = acquire_startup_arbiter(
+        data_dir=data_dir,
+        wait_seconds=max(0.0, deadline - time.monotonic()),
+    )
+    if not arbiter.acquired:
+        return None
+    try:
+        database = pathlib.Path(data_dir) / "bot.db"
+        if database.exists():
+            lease = read_safety_status(database).get("lease") or {}
+            if lease.get("active") is True and lease.get("owner_alive") is True:
+                # Another CATalyst owns this folder now; leave it alone.
                 return None
-            time.sleep(0.5)
+        while True:
+            backup = _fresh_profile_backup_path(data_dir)
+            try:
+                os.rename(data_dir, backup)
+                return backup
+            except OSError:
+                # Windows keeps a folder locked for a moment after its last
+                # handle closes (antivirus, search indexer). Retry until the
+                # deadline, then give up without touching anything.
+                if time.monotonic() >= deadline:
+                    return None
+                time.sleep(0.5)
+    finally:
+        arbiter.release()
 
 
 def _consume_fresh_profile_request() -> None:
@@ -2584,12 +2608,10 @@ def _consume_fresh_profile_request() -> None:
         pid = int(old_pid)
     except ValueError:
         return
-    import read_only_diagnostics
+    from read_only_diagnostics import _data_directory
 
     # Only ever move the folder this process would itself open.
-    expected = os.path.normcase(
-        os.path.normpath(str(read_only_diagnostics._data_directory()))
-    )
+    expected = os.path.normcase(os.path.normpath(str(_data_directory())))
     if os.path.normcase(os.path.normpath(data_dir)) != expected:
         return
     backup = _set_aside_profile_for_fresh_start(data_dir, pid)

@@ -323,3 +323,52 @@ def test_fresh_request_only_moves_the_folder_this_process_would_open(
     desktop_app._consume_fresh_profile_request()
     assert calls == [(str(tmp_path / "Catalyst"), 77)]
     assert desktop_app._FRESH_PROFILE_FROM_PID_ENV not in os.environ
+
+
+def test_set_aside_refuses_while_another_startup_holds_the_arbiter(
+    monkeypatch, tmp_path
+):
+    import mutation_gate
+    import read_only_diagnostics
+
+    desktop_app = _import_desktop_app(monkeypatch)
+    monkeypatch.setattr(mutation_gate, "pid_liveness", lambda _pid, _host: False)
+    profile = tmp_path / "Catalyst"
+    profile.mkdir()
+
+    held = read_only_diagnostics.acquire_startup_arbiter(data_dir=profile)
+    assert held.acquired
+    try:
+        assert (
+            desktop_app._set_aside_profile_for_fresh_start(
+                str(profile), 12345, timeout_seconds=0.5
+            )
+            is None
+        )
+    finally:
+        held.release()
+    assert profile.is_dir()
+
+
+def test_set_aside_refuses_when_a_live_catalyst_owns_the_folder(monkeypatch, tmp_path):
+    import mutation_gate
+    import read_only_diagnostics
+
+    desktop_app = _import_desktop_app(monkeypatch)
+    monkeypatch.setattr(mutation_gate, "pid_liveness", lambda _pid, _host: False)
+    monkeypatch.setattr(
+        read_only_diagnostics,
+        "read_safety_status",
+        lambda _db: {"lease": {"active": True, "owner_alive": True}},
+    )
+    profile = tmp_path / "Catalyst"
+    profile.mkdir()
+    (profile / "bot.db").write_bytes(b"in use")
+
+    assert (
+        desktop_app._set_aside_profile_for_fresh_start(
+            str(profile), 12345, timeout_seconds=0.5
+        )
+        is None
+    )
+    assert (profile / "bot.db").read_bytes() == b"in use"
