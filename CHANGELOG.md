@@ -30,6 +30,15 @@ Thin-market mode: build and keep a ladder on any token, however thin or new.
 - Fixed offers created before a restart being impossible to replace.
 - Dashboard, guidance and Market Intelligence now describe what thin-market
   mode is actually doing.
+- Added Close the Gap for the Dexie-only bot. It moves only the inner tier
+  towards the middle of the outside Dexie book over a chosen duration.
+- A fill on an inner offer pauses that offer; the filled slot refills at the
+  normal edge. The ladder holds at the end of the duration and resumes after a
+  restart.
+- Min/max price rails and a minimum inner spread are hard limits.
+- New settings `CLOSE_GAP_MIN_SPREAD_BPS` (default 100) and
+  `CLOSE_GAP_REQUOTE_STEP_BPS` (default 50). Controlled from the Live Controls
+  panel.
 
 ## v1.3.5 - 2026-08-25
 

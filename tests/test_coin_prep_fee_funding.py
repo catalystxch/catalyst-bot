@@ -46,21 +46,22 @@ def test_fee_coin_face_value_and_trade_principal_are_not_available_for_fee_spend
     assert result["reused_target_count"] == 1
 
 
-def test_existing_physical_reserve_overlaps_the_floor_instead_of_being_charged_twice():
-    result = _prepare(
-        [
-            _coin(1, 30, purpose="reserve", protected=True),
-            _coin(2, 70),
-            _coin(3, 20, "cat"),
-        ]
-    )
-    assert result["fee_funding_mojos"] == 20
+def test_reserve_floor_is_retained_by_value_not_by_designated_coins():
+    """Live 2026-11-26: 19 oversized coins designated 'reserve' (top-up fuel)
+    were retained on top of the floor, so a funded recipe became unfunded.
+    The floor is kept by value; designated coins are ordinary sources."""
+    result = _prepare([_coin(1, 30), _coin(2, 70), _coin(3, 20, "cat")])
+    # 100 total - 20 floor - 50 principal.
+    assert result["fee_funding_mojos"] == 30
+    assert result["retained_principal_mojos"] == {"xch": 50, "cat": 20}
     assert result["principal_funded"] is True
-    reserved = next(
-        coin for coin in result["snapshot"].coins if coin.coin_id == f"{1:064x}"
-    )
-    assert reserved.protected is True
-    assert reserved.purpose == "reserve"
+    assert all(coin.protected is False for coin in result["snapshot"].coins)
+
+
+def test_floor_still_withholds_value_from_principal_and_fees():
+    result = _prepare([_coin(1, 60), _coin(2, 20, "cat")])
+    assert result["principal_funded"] is False
+    assert result["fee_funding_mojos"] == 0
 
 
 def test_reconciliation_protected_coins_cannot_fund_the_floor_or_fees():
@@ -102,14 +103,15 @@ def test_exact_selectable_unprotected_cohorts_are_reused_without_rebuilding():
 def test_protected_or_unselectable_denomination_matches_do_not_satisfy_targets():
     result = _prepare(
         [
-            _coin(1, 40, purpose="reserve", protected=True),
+            _coin(1, 40, purpose="protected", protected=True),
             _coin(2, 10, selectable=False),
             _coin(3, 20, "cat"),
             _coin(4, 100),
         ]
     )
     assert result["reused_target_count"] == 1
-    assert result["fee_funding_mojos"] == 50
+    # Protected and unselectable coins fund nothing: 100 - 20 floor - 50.
+    assert result["fee_funding_mojos"] == 30
 
 
 def test_same_amount_with_different_target_roles_is_assigned_once_per_coin():

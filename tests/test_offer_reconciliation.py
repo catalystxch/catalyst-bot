@@ -1075,7 +1075,7 @@ def _grouped_cancel_contradiction_case(
     return context, evidence
 
 
-@pytest.mark.parametrize("sibling_status", [1, 4, 5])
+@pytest.mark.parametrize("sibling_status", [1, 4])
 def test_grouped_cancel_conflicts_with_non_cancelled_sibling_status(sibling_status):
     context, evidence = _grouped_cancel_contradiction_case(
         sibling_status=sibling_status
@@ -1085,6 +1085,42 @@ def test_grouped_cancel_conflicts_with_non_cancelled_sibling_status(sibling_stat
 
     assert result["classification"] == CONFLICT
     assert result["reason_code"] == "CANCEL_COHORT_MEMBER_CONTRADICTION"
+
+
+@pytest.mark.parametrize("sibling_status", [5, "expired"])
+def test_grouped_cancel_accepts_expired_sibling_spent_by_the_same_bundle(
+    sibling_status,
+):
+    """Sage labels an offer ``expired`` when its cancel lands after expiry.
+
+    The sibling's coin is spent and returned by this exact bundle, which is
+    the same proof the post-expiry rule accepts for the target member, so it
+    is not a contradiction (live 2026-11-26: two members stayed blocked).
+    """
+
+    context, evidence = _grouped_cancel_contradiction_case(
+        sibling_status=sibling_status
+    )
+
+    result = _classify(evidence, cancel_context=context)
+
+    assert result["classification"] == CANCELLED_PROVEN
+    assert result["reason_code"] == "EXACT_CANCEL_RETURN_PROOF"
+
+
+def test_grouped_cancel_expired_sibling_still_requires_its_coin_spent():
+    context, evidence = _grouped_cancel_contradiction_case(sibling_status=5)
+    transaction = evidence["transaction_history"]["records"][0]
+    transaction["spent"] = [
+        row for row in transaction["spent"] if row["coin_id"] != OTHER_COIN
+    ]
+    transaction["created"] = [
+        row for row in transaction["created"] if row["coin_id"] != OTHER_RETURN
+    ]
+
+    result = _classify(evidence, cancel_context=context)
+
+    assert result["classification"] != CANCELLED_PROVEN
 
 
 def test_grouped_cancel_conflicts_with_sibling_summary_not_bound_to_task4_facts():
@@ -11274,3 +11310,275 @@ def test_authoritative_terminal_record_exposes_exact_journal_identity(
         "terminal_state": "filled",
     }
     assert terminal["event_id"] == "reconcile:intent-task9:attempt:1:finalized"
+
+
+_POOL = "6" * 64
+_DUST = "7" * 64
+_MERGED = "9" * 64
+
+
+def _same_block_cancel_evidence(*, merged_amount=5020, return_amount=990):
+    """Cancel of a 1000-mojo buy offer and an unrelated pool combine confirmed
+    in one block; Sage reports both as one transaction (live 2026-11-20)."""
+    spent = [
+        {"coin_id": COIN, "asset_id": "xch", "amount": 1000, "address_kind": "own"},
+        {"coin_id": _POOL, "asset_id": "xch", "amount": 5000, "address_kind": "own"},
+        {"coin_id": _DUST, "asset_id": "xch", "amount": 30, "address_kind": "own"},
+    ]
+    created = [
+        {
+            "coin_id": RETURN,
+            "asset_id": "xch",
+            "amount": return_amount,
+            "address_kind": "own",
+        },
+        {
+            "coin_id": _MERGED,
+            "asset_id": "xch",
+            "amount": merged_amount,
+            "address_kind": "own",
+        },
+    ]
+    return _evidence(
+        offers=[_offer(status=3)],
+        transactions=[_transaction(spent=spent, created=created)],
+        coins={
+            COIN: _coin(
+                COIN,
+                asset_id="xch",
+                amount=1000,
+                spent_height=42,
+                transaction_id=TX,
+                offer_id=TRADE,
+            ),
+            _POOL: _coin(
+                _POOL, asset_id="xch", amount=5000, spent_height=42, transaction_id=TX
+            ),
+            _DUST: _coin(
+                _DUST, asset_id="xch", amount=30, spent_height=42, transaction_id=TX
+            ),
+            RETURN: _coin(
+                RETURN,
+                asset_id="xch",
+                amount=return_amount,
+                created_height=42,
+                transaction_id=TX,
+            ),
+            _MERGED: _coin(
+                _MERGED,
+                asset_id="xch",
+                amount=merged_amount,
+                created_height=42,
+                transaction_id=TX,
+            ),
+        },
+    )
+
+
+def test_cancel_with_unrelated_same_block_spend_is_proven():
+    result = _classify(
+        _same_block_cancel_evidence(),
+        cancel_context=_cancel_context(),
+    )
+    assert result["classification"] == CANCELLED_PROVEN
+    assert result["fee_mojos"] == 10  # only the cancel's own fee
+    assert result["coin_rebindings"] == [
+        {
+            "input_coin_id": COIN,
+            "return_coin_id": RETURN,
+            "asset_id": "xch",
+            "amount": 990,
+        }
+    ]
+
+
+def test_ambiguous_same_block_returns_stay_unproven():
+    # Two outputs both sit just below the offer input: no exact pairing.
+    result = _classify(
+        _same_block_cancel_evidence(merged_amount=995),
+        cancel_context=_cancel_context(),
+    )
+    assert result["classification"] != CANCELLED_PROVEN
+
+
+def test_same_block_return_beyond_the_fee_bound_stays_unproven(monkeypatch):
+    import offer_reconciliation
+
+    monkeypatch.setattr(offer_reconciliation, "_MAX_CANCEL_FEE_MOJOS", 5)
+    result = _classify(
+        _same_block_cancel_evidence(return_amount=990),
+        cancel_context=_cancel_context(),
+    )
+    assert result["classification"] != CANCELLED_PROVEN
+
+
+def test_unrelated_same_block_coins_are_never_bound_to_the_cancel():
+    # Listing the unrelated coins as the cancel's own auxiliary inputs would
+    # not match the Task 8 claim; that framing must not prove.
+    result = _classify(
+        _same_block_cancel_evidence(),
+        cancel_context=_cancel_context(auxiliary_coin_ids=[_DUST, _POOL]),
+    )
+    assert result["classification"] != CANCELLED_PROVEN
+
+
+_OTHER_OFFER_COIN = "a" * 63 + "b"
+_CAT_RECEIPT = "c" * 63 + "d"
+_OTHER_TRADE = "e" * 63 + "f"
+
+
+def test_cancel_proven_when_another_offer_fills_in_the_same_block(monkeypatch):
+    """Live 2026-11-20 19:23: a buy cancel shared its block with a fill of a
+    different buy offer (XCH in, CAT receipt out)."""
+    import offer_reconciliation
+
+    monkeypatch.setattr(offer_reconciliation, "_MAX_CANCEL_FEE_MOJOS", 50)
+    spent = [
+        {"coin_id": COIN, "asset_id": "xch", "amount": 1000, "address_kind": "own"},
+        {
+            "coin_id": _OTHER_OFFER_COIN,
+            "asset_id": "xch",
+            "amount": 1100,
+            "address_kind": "own",
+        },
+    ]
+    created = [
+        {"coin_id": RETURN, "asset_id": "xch", "amount": 990, "address_kind": "own"},
+        {
+            "coin_id": _CAT_RECEIPT,
+            "asset_id": ASSET,
+            "amount": 7,
+            "address_kind": "own",
+        },
+        {"coin_id": _MERGED, "asset_id": "xch", "amount": 100, "address_kind": "own"},
+    ]
+    other = _offer(
+        status=4, trade_id=_OTHER_TRADE, selected_coin_ids=[_OTHER_OFFER_COIN]
+    )
+    evidence = _evidence(
+        offers=[_offer(status=3), other],
+        transactions=[_transaction(spent=spent, created=created)],
+        coins={
+            COIN: _coin(
+                COIN,
+                asset_id="xch",
+                amount=1000,
+                spent_height=42,
+                transaction_id=TX,
+                offer_id=TRADE,
+            ),
+            _OTHER_OFFER_COIN: _coin(
+                _OTHER_OFFER_COIN,
+                asset_id="xch",
+                amount=1100,
+                spent_height=42,
+                transaction_id=TX,
+                offer_id=_OTHER_TRADE,
+            ),
+            RETURN: _coin(
+                RETURN, asset_id="xch", amount=990, created_height=42, transaction_id=TX
+            ),
+            _CAT_RECEIPT: _coin(
+                _CAT_RECEIPT,
+                asset_id=ASSET,
+                amount=7,
+                created_height=42,
+                transaction_id=TX,
+            ),
+            _MERGED: _coin(
+                _MERGED,
+                asset_id="xch",
+                amount=100,
+                created_height=42,
+                transaction_id=TX,
+            ),
+        },
+    )
+    result = _classify(evidence, cancel_context=_cancel_context())
+    assert result["classification"] == CANCELLED_PROVEN
+    assert result["fee_mojos"] == 10
+
+
+def test_unrelated_input_linked_to_this_offer_is_refused():
+    spent = [
+        {"coin_id": COIN, "asset_id": "xch", "amount": 1000, "address_kind": "own"},
+        {
+            "coin_id": _OTHER_OFFER_COIN,
+            "asset_id": "xch",
+            "amount": 1100,
+            "address_kind": "own",
+        },
+    ]
+    created = [
+        {"coin_id": RETURN, "asset_id": "xch", "amount": 990, "address_kind": "own"},
+    ]
+    evidence = _evidence(
+        offers=[_offer(status=3)],
+        transactions=[_transaction(spent=spent, created=created)],
+        coins={
+            COIN: _coin(
+                COIN,
+                asset_id="xch",
+                amount=1000,
+                spent_height=42,
+                transaction_id=TX,
+                offer_id=TRADE,
+            ),
+            _OTHER_OFFER_COIN: _coin(
+                _OTHER_OFFER_COIN,
+                asset_id="xch",
+                amount=1100,
+                spent_height=42,
+                transaction_id=TX,
+                offer_id=TRADE,
+            ),
+            RETURN: _coin(
+                RETURN, asset_id="xch", amount=990, created_height=42, transaction_id=TX
+            ),
+        },
+    )
+    result = _classify(evidence, cancel_context=_cancel_context())
+    assert result["classification"] != CANCELLED_PROVEN
+
+
+def test_same_block_ephemeral_coins_do_not_break_the_flow_parse():
+    # Live 2026-11-23 23:33 (block 9616719): Sage listed 0-3 mojo coins as
+    # both spent and created; the 0-mojo entry left None in the flows and the
+    # cancel proof stayed UNKNOWN for every poll.
+    import offer_reconciliation
+
+    ephemeral = [
+        {"coin_id": "a" * 64, "asset_id": None, "amount": 0, "address_kind": "own"},
+        {"coin_id": "b" * 64, "asset_id": None, "amount": 1, "address_kind": "own"},
+    ]
+    row = {
+        "transaction_id": TX,
+        "confirmed_height": 42,
+        "spent": [
+            {"coin_id": COIN, "asset_id": None, "amount": 1000, "address_kind": "own"},
+            *ephemeral,
+        ],
+        "created": [
+            {"coin_id": RETURN, "asset_id": None, "amount": 990, "address_kind": "own"},
+            *ephemeral,
+        ],
+    }
+
+    normalized = offer_reconciliation._normalized_transaction_row(row)
+
+    assert [flow["coin_id"] for flow in normalized["spent"]] == [COIN]
+    assert [flow["coin_id"] for flow in normalized["created"]] == [RETURN]
+
+
+def test_a_coin_only_spent_is_not_treated_as_ephemeral():
+    import offer_reconciliation
+
+    spent = [{"coin_id": COIN, "amount": 1000}]
+    created = [{"coin_id": COIN, "amount": 999}, {"coin_id": RETURN, "amount": 1}]
+
+    kept_spent, kept_created = offer_reconciliation._drop_ephemeral_flows(
+        spent, created
+    )
+
+    assert kept_spent == spent
+    assert kept_created == created

@@ -420,7 +420,7 @@ class ProbeAnchorTests(unittest.TestCase):
     def test_submitted_cancel_retry_keeps_bot_alive_for_next_proof_poll(self):
         loop = bot_loop.BotLoop()
         loop._running = True
-        loop.offer_manager.retry_failed_cancels = lambda: -1
+        loop.offer_manager.retry_failed_cancels = lambda **_kw: -1
         events = []
         stop_calls = []
 
@@ -838,6 +838,46 @@ class ProbeAnchorTests(unittest.TestCase):
         self.assertEqual(targets["buy"], 4)
         self.assertEqual(targets["sell"], 2)
 
+    def test_suspended_refresh_slots_do_not_drop_the_target_below_live_offers(self):
+        # Live 2026-11-25 18:47: six mid sell refresh children could not find
+        # a coin and their slots were suspended while the six offers they
+        # replace stayed live, so the target fell to 18 under a full 24-offer
+        # book and the watchdog warned about a count mismatch.
+        loop = bot_loop.BotLoop()
+        loop.coin_manager._tier_spares = {
+            "xch": {"inner": 0, "mid": 0, "outer": 0, "extreme": 0},
+            "cat": {"inner": 0, "mid": 0, "outer": 0, "extreme": 0},
+        }
+        loop.offer_manager.get_suspended_slot_count = lambda side: (
+            2 if side == "sell" else 0
+        )
+        full = fake_config.cfg.MAX_ACTIVE_SELL_OFFERS
+
+        for adaptive in (True, False):
+            with patch.object(fake_config.cfg, "ADAPTIVE_LADDER_TARGETS", adaptive):
+                targets = loop._get_adaptive_offer_targets(
+                    Decimal("1.10"),
+                    current_buy_count=fake_config.cfg.MAX_ACTIVE_BUY_OFFERS,
+                    current_sell_count=full,
+                )
+            self.assertEqual(targets["sell"], full)
+
+    def test_suspended_empty_slots_still_lower_the_target(self):
+        loop = bot_loop.BotLoop()
+        loop.offer_manager.get_suspended_slot_count = lambda side: (
+            2 if side == "sell" else 0
+        )
+        full = fake_config.cfg.MAX_ACTIVE_SELL_OFFERS
+
+        with patch.object(fake_config.cfg, "ADAPTIVE_LADDER_TARGETS", False):
+            targets = loop._get_adaptive_offer_targets(
+                Decimal("1.10"),
+                current_buy_count=fake_config.cfg.MAX_ACTIVE_BUY_OFFERS,
+                current_sell_count=full - 2,
+            )
+
+        self.assertEqual(targets["sell"], full - 2)
+
     def test_adaptive_target_allows_regrowth_only_for_available_spares(self):
         loop = bot_loop.BotLoop()
         loop.coin_manager._tier_spares = {
@@ -962,7 +1002,7 @@ class ProbeAnchorTests(unittest.TestCase):
             if call.args[1] == "db_only_offer_unproven"
         ]
         self.assertEqual(len(parked_events), 1)
-        self.assertEqual(parked_events[0].args[0], "warning")
+        self.assertEqual(parked_events[0].args[0], "info")
 
     def test_wallet_missing_elapsed_offer_retires_only_after_authoritative_proof(self):
         loop = bot_loop.BotLoop()

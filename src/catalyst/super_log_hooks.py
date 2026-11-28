@@ -86,10 +86,9 @@ def _wrap_method(
             elif isinstance(result, tuple) and len(result) <= 4:
                 result_info["result"] = str(result)[:80]
 
-            # 3-tier: TRACE → INFO (>slow_ms) → WARN (>5×slow_ms)
-            if elapsed_ms > slow_ms * 5:
-                lvl = "warn"
-            elif elapsed_ms > slow_ms:
+            # TRACE → INFO (>slow_ms). A timing is never an operator
+            # warning: nothing a user can do fixes a slow call.
+            if elapsed_ms > slow_ms:
                 lvl = "info"
             else:
                 lvl = "trace"
@@ -97,6 +96,15 @@ def _wrap_method(
             return result
         except Exception as e:
             elapsed_ms = (time.time() - start) * 1000
+            if type(e).__name__ == "MutationBlocked":
+                # A safety-gate refusal is an expected wait, not an error.
+                slog(
+                    category,
+                    f"<<< {method_name} deferred by the safety gate: {e}",
+                    {"time_ms": f"{elapsed_ms:.1f}", "thread": thread},
+                    level="info",
+                )
+                raise
             slog(
                 category,
                 f"!!! {method_name} ERROR: {e}",
@@ -146,10 +154,9 @@ def _wrap_function(
             elif isinstance(result, bool):
                 result_info["result"] = str(result)
 
-            # 3-tier: TRACE → INFO (>slow_ms) → WARN (>5×slow_ms)
-            if elapsed_ms > slow_ms * 5:
-                lvl = "warn"
-            elif elapsed_ms > slow_ms:
+            # TRACE → INFO (>slow_ms). A timing is never an operator
+            # warning: nothing a user can do fixes a slow call.
+            if elapsed_ms > slow_ms:
                 lvl = "info"
             else:
                 lvl = "trace"
@@ -157,6 +164,15 @@ def _wrap_function(
             return result
         except Exception as e:
             elapsed_ms = (time.time() - start) * 1000
+            if type(e).__name__ == "MutationBlocked":
+                # A safety-gate refusal is an expected wait, not an error.
+                slog(
+                    category,
+                    f"<<< {func_name} deferred by the safety gate: {e}",
+                    {"time_ms": f"{elapsed_ms:.1f}", "thread": thread},
+                    level="info",
+                )
+                raise
             slog(
                 category,
                 f"!!! {func_name} ERROR: {e}",

@@ -1469,7 +1469,7 @@ def api_bot_state():
 def _runtime_safety_for_status():
     """Observe the mutation gate without wallet RPC or changing its authority."""
     try:
-        return api_server.get_public_stability_status()
+        status = api_server.get_public_stability_status()
     except Exception:
         # A diagnostics read failure must not hide balances or advertise readiness.
         return {
@@ -1477,6 +1477,19 @@ def _runtime_safety_for_status():
             "reason_code": "DURABLE_STATE_UNAVAILABLE",
             "recovery": {"freshness": {"valid": False}},
         }
+    try:
+        settlement = api_server.startup_settlement_status()
+    except Exception:
+        settlement = None
+    if isinstance(settlement, dict) and settlement.get("active") is True:
+        status = dict(status)
+        status["startup_settlement"] = {
+            "active": True,
+            "reason_code": settlement.get("reason_code"),
+            "pending_actions": settlement.get("pending_actions", 0),
+            "last_checked_at": settlement.get("last_checked_at"),
+        }
+    return status
 
 
 @bp.route("/api/status")

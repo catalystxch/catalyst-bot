@@ -450,3 +450,62 @@ def test_exact_journal_evidence_settles_once(
             cancellation=False,
         )
         assert database.get_fee_approval(second["approval_id"])["held_fee_mojos"] == 180
+
+
+def _no_effect_evidence(claim, identity):
+    return {
+        "effect_claim_token": claim["claim_token"],
+        "effect_claim_generation": claim["generation"],
+        "reason_code": "AUTHORITATIVE_NO_EFFECT_CONFIRMED",
+        "dispatch_outcome": "RELEASED_NO_EFFECT",
+        "effect_attempted": False,
+        "source_coin_ids": ["1" * 64],
+        "fee_coin_ids": ["2" * 64],
+        "authoritative_view": {
+            "fresh": True,
+            "complete": True,
+            "wallet_identity": identity,
+            "observed_at": "2026-08-21T12:00:01.000000Z",
+            "expires_at": "2026-08-21T12:00:16.000000Z",
+            "selectable_coin_ids": ["1" * 64, "2" * 64],
+            "pending_transaction_ids": [],
+        },
+        "expected_wallet_identity": identity,
+    }
+
+
+def test_never_dispatched_prepared_effect_accepts_no_effect_proof(
+    isolated_database, monkeypatch
+):
+    """Live 2026-11-20: a top-up refused before dispatch stayed PREPARED with
+    its claim retained, and no-effect proof was rejected on every restart."""
+    operation_id, claim, identity, _, _ = _prepared(monkeypatch)
+    operation = database.record_coin_prep_operation_outcome(
+        operation_id,
+        outcome="FAILED",
+        evidence_json=_no_effect_evidence(claim, identity),
+    )["operation"]
+    assert operation["outcome"] == "FAILED"
+
+
+def test_dispatched_but_unresolved_prepared_effect_is_still_refused(
+    isolated_database, monkeypatch
+):
+    operation_id, claim, identity, _, approval = _prepared(monkeypatch)
+    database.begin_wallet_effect_dispatch(
+        claim["claim_token"],
+        claim["generation"],
+        operation_id=operation_id,
+        source_coin_ids=["1" * 64],
+        fee_coin_ids=["2" * 64],
+        prep_fee_context={
+            "approval_id": approval["approval_id"],
+            "quote": approval["dispatch_quote"],
+        },
+    )
+    with pytest.raises(ValueError, match="differs from submitted wallet claim"):
+        database.record_coin_prep_operation_outcome(
+            operation_id,
+            outcome="FAILED",
+            evidence_json=_no_effect_evidence(claim, identity),
+        )

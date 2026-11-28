@@ -17,6 +17,7 @@ from decimal import Decimal, InvalidOperation
 from functools import lru_cache
 from typing import Any, Callable
 
+from sage_cancel_contract import batch_fee_coin_ids
 from offer_registry import (
     EvidenceSource,
     OfferEvidence,
@@ -55,6 +56,14 @@ _FILLED_STATUSES = frozenset(
 _CANCELLED_STATUSES = frozenset({3, "cancelled", "canceled"})
 _EXPIRED_STATUSES = frozenset({5, "expired"})
 _TERMINAL_STATUSES = _FILLED_STATUSES | _CANCELLED_STATUSES | _EXPIRED_STATUSES
+# Peer statuses consistent with one exact grouped cancel bundle.  Sage keeps
+# the terminal label ``expired`` when a cancel is submitted after the offer's
+# time bound, even though the bundle spends and returns its coin (the
+# post-expiry proof below accepts exactly that for the target member).  An
+# expired peer therefore does not contradict the bundle; its own coin must
+# still be spent by this exact transaction, which ``_cancel_proof`` requires
+# for every member.  Active or filled peers still contradict it.
+_BUNDLE_CANCELLED_STATUSES = _CANCELLED_STATUSES | _EXPIRED_STATUSES
 _MAX_EVIDENCE_AGE_SECONDS = 300
 _MAX_SOURCE_SKEW_SECONDS = 60
 _MAX_HISTORY_RECORDS = 4096
@@ -1218,7 +1227,7 @@ def _cancel_proof(
             return None
         if (
             trade_id != intent["sage_trade_id"]
-            and _status(matching[0].get("status")) not in _CANCELLED_STATUSES
+            and _status(matching[0].get("status")) not in _BUNDLE_CANCELLED_STATUSES
         ):
             return {"_conflict_reason": "CANCEL_COHORT_MEMBER_CONTRADICTION"}
         member_intent = {
@@ -1250,9 +1259,16 @@ def _cancel_proof(
     if any(flow is None for flow in spent) or any(flow is None for flow in created):
         return None
     spent_by_id = {flow[0]: flow for flow in spent if flow}
-    if len(spent_by_id) != len(spent) or set(spent_by_id) != (
+    # Sage groups confirmed spends by block height, so an unrelated wallet
+    # spend confirmed in the same block (live 2026-11-20: a top-up combine)
+    # appears as extra inputs. They are set aside, never attributed to the
+    # cancel, and only when the cancel itself claimed no auxiliary coins.
+    unrelated = set(spent_by_id) - (expected_offer_inputs | set(auxiliary))
+    if len(spent_by_id) != len(spent) or not (
         expected_offer_inputs | set(auxiliary)
-    ):
+    ).issubset(spent_by_id):
+        return None
+    if unrelated and auxiliary:
         return None
     for member in members:
         selected = {_hex_id(value) for value in member["selected_coin_ids"]}
@@ -1275,6 +1291,24 @@ def _cancel_proof(
             return {"_conflict_reason": "CANCEL_COHORT_MEMBER_CONTRADICTION"}
         if coin_id in auxiliary and (flow[1] != "xch" or offer_id):
             return None
+        # An unrelated same-block spend may be another offer being filled
+        # (live 2026-11-20 19:23), so it may hold any asset and be linked to
+        # a different offer, but never to one of this cancel's offers.
+        if coin_id in unrelated and offer_id:
+            # Only a coin of a different offer that Sage reports filled is an
+            # unrelated spend; a cancelled peer belongs to a bulk cancel.
+            linked = [
+                row
+                for row in offers
+                if _hex_id(_first_present(row, "trade_id", "offer_id"))
+                == _hex_id(offer_id)
+            ]
+            if (
+                offer_id in set(expected_trade_by_coin.values())
+                or len(linked) != 1
+                or _status(linked[0].get("status")) not in _FILLED_STATUSES
+            ):
+                return None
     available = {flow[0]: flow for flow in created if flow}
     if len(available) != len(created):
         return None
@@ -1292,7 +1326,7 @@ def _cancel_proof(
         cancelled_trade_ids = {
             _hex_id(_first_present(row, "trade_id", "offer_id"))
             for row in offers
-            if _status(row.get("status")) in _CANCELLED_STATUSES
+            if _status(row.get("status")) in _BUNDLE_CANCELLED_STATUSES
         }
         for member in members:
             selected = [_hex_id(value) for value in member["selected_coin_ids"]]
@@ -1369,6 +1403,7 @@ def _cancel_proof(
         else:
             return None
     fee = 0
+    unrelated_same_block_spend = bool(unrelated)
     if unmatched_xch_inputs:
         if len(unmatched_xch_inputs) != 1 or auxiliary:
             return None
@@ -1376,6 +1411,16 @@ def _cancel_proof(
         xch_returns = sorted(
             (coin_id, flow) for coin_id, flow in available.items() if flow[1] == "xch"
         )
+        if unrelated:
+            # With an unrelated same-block spend, the fee-reduced return is
+            # still exact when exactly one own XCH output sits just below the
+            # offer input, within the fee bound; the rest must balance alone.
+            xch_returns = [
+                (coin_id, flow)
+                for coin_id, flow in xch_returns
+                if input_flow[2] - _MAX_CANCEL_FEE_MOJOS <= flow[2] < input_flow[2]
+                and flow[3] == "own"
+            ]
         if len(xch_returns) != 1 or xch_returns[0][1][2] >= input_flow[2]:
             return None
         return_id, return_flow = xch_returns[0]
@@ -1389,7 +1434,14 @@ def _cancel_proof(
                 "amount": return_flow[2],
             }
         )
-    remaining_spent = [spent_by_id[coin_id] for coin_id in auxiliary]
+    if unrelated:
+        # The unrelated spend's own inputs and outputs (fills receive CAT,
+        # combines pay fees) are not this cancel's flows; nothing of theirs
+        # is balanced against or charged to the cancel.
+        remaining_spent = []
+        available = {}
+    else:
+        remaining_spent = [spent_by_id[coin_id] for coin_id in auxiliary]
     if Counter(
         (flow[1], flow[2]) for flow in remaining_spent if flow[1] != "xch"
     ) != Counter((flow[1], flow[2]) for flow in available.values() if flow[1] != "xch"):
@@ -1402,7 +1454,10 @@ def _cancel_proof(
         return None
     if xch_out > xch_in:
         return None
-    fee += xch_in - xch_out
+    if not unrelated_same_block_spend:
+        # Only this cancel's own inputs fund its fee; an unrelated spend's fee
+        # in the same block is not attributed to the cancel.
+        fee += xch_in - xch_out
     for flow in created:
         record = coins.get(flow[0])
         if record is None or not _coin_matches_flow(record, flow, tx, spent=False):
@@ -1420,6 +1475,12 @@ def _cancel_proof(
             if row["input_coin_id"] in target_ids
         ],
     }
+
+
+# Upper bound on a cancel's network fee when its return must be told apart
+# from an unrelated same-block spend (0.01 XCH; the manual cancel fee is
+# about 0.0000131 XCH).
+_MAX_CANCEL_FEE_MOJOS = 10_000_000_000
 
 
 def _selected_inputs_are_exactly_owned_and_linked(
@@ -2161,6 +2222,31 @@ def _normalized_transaction_flow(entry: Any) -> dict[str, Any] | None:
     return normalized
 
 
+def _ephemeral_flow_key(entry: Any) -> tuple[str, str] | None:
+    if type(entry) is not dict:
+        return None
+    coin_id = _hex_id(_first_present(entry, "coin_id", "name", "id"))
+    if not coin_id:
+        return None
+    return coin_id, str(entry.get("amount"))
+
+
+def _drop_ephemeral_flows(
+    raw_spent: list[Any], raw_created: list[Any]
+) -> tuple[list[Any], list[Any]]:
+    """Remove coins listed identically as both spent and created in one row."""
+
+    spent_keys = {_ephemeral_flow_key(entry) for entry in raw_spent}
+    created_keys = {_ephemeral_flow_key(entry) for entry in raw_created}
+    ephemeral = (spent_keys & created_keys) - {None}
+    if not ephemeral:
+        return raw_spent, raw_created
+    return (
+        [e for e in raw_spent if _ephemeral_flow_key(e) not in ephemeral],
+        [e for e in raw_created if _ephemeral_flow_key(e) not in ephemeral],
+    )
+
+
 def _normalized_transaction_row(row: dict[str, Any]) -> dict[str, Any]:
     if type(row) is not dict:
         raise ValueError("transaction row must be an exact object")
@@ -2208,6 +2294,12 @@ def _normalized_transaction_row(row: dict[str, Any]) -> dict[str, Any]:
             timestamp = None
     else:
         timestamp = None
+    if type(raw_spent) is list and type(raw_created) is list:
+        # Live 2026-11-23 23:33 (block 9616719): Sage listed coins created
+        # and spent inside the same block (0-3 mojo) in both flows. They
+        # change nothing, but a 0-mojo entry broke the flow parse and every
+        # cancel proof for that block stayed UNKNOWN.
+        raw_spent, raw_created = _drop_ephemeral_flows(raw_spent, raw_created)
     spent = (
         [_normalized_transaction_flow(entry) for entry in raw_spent]
         if type(raw_spent) is list
@@ -3643,39 +3735,46 @@ def _derive_single_cancel_context(
         }
         if not selected.issubset(spent_ids):
             continue
-        auxiliary_coin_ids = sorted(spent_ids - selected)
-        context = {
-            "cohort_id": cohort_id,
-            "manifest_sha256": manifest_sha256,
-            "members": [
-                {
-                    "intent_id": context_intent_id,
-                    "trade_id": exact_intent["sage_trade_id"],
-                    "member_id": member_id,
-                    "prepared_event_id": prepared["event_id"],
-                    "selected_coin_ids": sorted(selected),
-                    "request_timestamp": prepared["request_timestamp"],
-                    "transaction_timestamp": transaction["timestamp"],
-                    "asset_id": exact_intent["asset_id"],
-                    "side": exact_intent["side"],
-                    "offered_amount_atomic": str(exact_intent["offered_amount"]),
-                    "requested_amount_atomic": str(exact_intent["requested_amount"]),
-                    "offer_text_sha256": exact_intent["offer_text_sha256"],
-                    "transaction_id": _hex_id(transaction.get("transaction_id"))
-                    or None,
-                    "spend_identity": transaction.get("spend_identity"),
-                }
-            ],
-            "auxiliary_coin_ids": auxiliary_coin_ids,
-        }
-        proof = _classify_terminal_evidence(
-            intent,
-            evidence,
-            cancel_context=context,
-            now=observed_at,
-        )
-        if proof.get("classification") == CANCELLED_PROVEN:
-            contexts.append(context)
+        # Prefer the cancel's own spend with every extra input as auxiliary;
+        # otherwise try with none, so an unrelated same-block spend is set
+        # aside instead of being bound to the cancel (it would not match the
+        # Task 8 claim, which names no such coins).
+        for auxiliary_coin_ids in (sorted(spent_ids - selected), []):
+            context = {
+                "cohort_id": cohort_id,
+                "manifest_sha256": manifest_sha256,
+                "members": [
+                    {
+                        "intent_id": context_intent_id,
+                        "trade_id": exact_intent["sage_trade_id"],
+                        "member_id": member_id,
+                        "prepared_event_id": prepared["event_id"],
+                        "selected_coin_ids": sorted(selected),
+                        "request_timestamp": prepared["request_timestamp"],
+                        "transaction_timestamp": transaction["timestamp"],
+                        "asset_id": exact_intent["asset_id"],
+                        "side": exact_intent["side"],
+                        "offered_amount_atomic": str(exact_intent["offered_amount"]),
+                        "requested_amount_atomic": str(
+                            exact_intent["requested_amount"]
+                        ),
+                        "offer_text_sha256": exact_intent["offer_text_sha256"],
+                        "transaction_id": _hex_id(transaction.get("transaction_id"))
+                        or None,
+                        "spend_identity": transaction.get("spend_identity"),
+                    }
+                ],
+                "auxiliary_coin_ids": auxiliary_coin_ids,
+            }
+            proof = _classify_terminal_evidence(
+                intent,
+                evidence,
+                cancel_context=context,
+                now=observed_at,
+            )
+            if proof.get("classification") == CANCELLED_PROVEN:
+                contexts.append(context)
+                break
     return contexts[0] if len(contexts) == 1 else None
 
 
@@ -3965,10 +4064,8 @@ def _derive_sage_bulk_cancel_context(
             or isinstance(wallet_effect.get("fee_mojos"), bool)
             or wallet_effect["fee_mojos"] < 0
             or type(wallet_effect.get("batch")) is not dict
-            or set(wallet_effect["batch"])
-            != {"protocol", "trade_ids", "source_coin_ids", "fee_coin_id"}
-            or wallet_effect["batch"].get("protocol")
-            != "sage_native_cancel_offers_zero_plus_fee_v1"
+            # Exact v1 (one fee coin) or v2 (several fee coins) key set.
+            or batch_fee_coin_ids(wallet_effect["batch"], strict=False) is None
         ):
             return None
         if shared_wallet_effect is None:
@@ -4023,20 +4120,24 @@ def _derive_sage_bulk_cancel_context(
     batch = shared_wallet_effect["batch"]
     trade_ids = [member["trade_id"] for member in exact_manifest["members"]]
     source_coin_ids = batch.get("source_coin_ids")
-    fee_coin_id = _hex_id(batch.get("fee_coin_id"))
+    fee_coin_ids = [
+        _hex_id(value) for value in batch_fee_coin_ids(batch, strict=False) or []
+    ]
     if (
         batch.get("trade_ids") != trade_ids
         or type(source_coin_ids) is not list
         or len(source_coin_ids) != len(trade_ids)
         or len({_hex_id(value) for value in source_coin_ids}) != len(source_coin_ids)
-        or not fee_coin_id
+        or not fee_coin_ids
+        or not all(fee_coin_ids)
+        or len(set(fee_coin_ids)) != len(fee_coin_ids)
     ):
         return None
     for durable, source_coin_id in zip(durable_members, source_coin_ids):
         selected = [_hex_id(value) for value in durable["selected_coin_ids"]]
         if selected != [_hex_id(source_coin_id)] or not selected[0]:
             return None
-    if fee_coin_id in {_hex_id(value) for value in source_coin_ids}:
+    if set(fee_coin_ids).intersection(_hex_id(value) for value in source_coin_ids):
         return None
 
     transaction_source = evidence.get("transaction_history")
@@ -4049,10 +4150,36 @@ def _derive_sage_bulk_cancel_context(
         return None
     expected_spent_ids = {
         *(_hex_id(value) for value in source_coin_ids),
-        *([fee_coin_id] if shared_wallet_effect["fee_mojos"] > 0 else []),
+        *(fee_coin_ids if shared_wallet_effect["fee_mojos"] > 0 else []),
     }
     contexts: list[dict[str, Any]] = []
-    representative = durable_members[0]["intent"]
+    # Authoritative evidence is loaded for one intent and scoped to its own
+    # selected coins, so the proof must be classified for that same intent.
+    # Once an earlier manifest member is reconciled it is no longer the one
+    # the caller loads evidence for; classifying it here returned
+    # EVIDENCE_SCOPE_MISMATCH and left the remaining member blocked forever
+    # (live 2026-11-21 16:48-19:00, 2-offer cohort, one member settled).
+    scope_coin_ids = (
+        evidence["transaction_history"].get("scope_selected_coin_ids")
+        if type(evidence.get("transaction_history")) is dict
+        else None
+    )
+    representative = None
+    if type(scope_coin_ids) is list:
+        scope_set = {_hex_id(value) for value in scope_coin_ids}
+        for durable in durable_members:
+            if {_hex_id(value) for value in durable["selected_coin_ids"]} == scope_set:
+                representative = durable["intent"]
+                break
+    if representative is None:
+        representative = next(
+            (
+                durable["intent"]
+                for durable in durable_members
+                if durable["manifest"]["operation_id"] in blocker_ids
+            ),
+            durable_members[0]["intent"],
+        )
     for row in transactions:
         transaction = _exact_confirmed_transaction(row)
         if transaction is None:
@@ -4120,7 +4247,7 @@ def _derive_sage_bulk_cancel_context(
             "manifest_sha256": exact_manifest["manifest_sha256"],
             "members": members,
             "auxiliary_coin_ids": (
-                [fee_coin_id] if shared_wallet_effect["fee_mojos"] > 0 else []
+                list(fee_coin_ids) if shared_wallet_effect["fee_mojos"] > 0 else []
             ),
         }
         proof = _classify_terminal_evidence(

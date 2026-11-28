@@ -342,6 +342,74 @@ def test_claimed_publication_is_retained_as_restart_blocker(isolated_database):
     assert snapshot["publication_issues"] == ["publication-task10"]
 
 
+def test_terminal_publication_history_beyond_row_cap_does_not_block_restart(
+    isolated_database,
+):
+    """Live 2026-11-26: 4214 outbox rows (36 live) bricked startup."""
+    database.enqueue_publication_outbox(
+        publication_id="publication-template",
+        idempotency_key=f"mainnet:{'8' * 64}:template",
+        network="mainnet",
+        offer_fingerprint="8" * 64,
+        publication_epoch="template",
+        publisher="dexie",
+        payload_json={"offer": "redacted"},
+        queued_at=AT,
+    )
+    conn = database.get_connection()
+    conn.execute(
+        "UPDATE publication_outbox SET state='succeeded', succeeded_at=?, "
+        "updated_at=? WHERE publication_id='publication-template'",
+        (AT, AT),
+    )
+    template = dict(
+        conn.execute(
+            "SELECT * FROM publication_outbox WHERE publication_id='publication-template'"
+        ).fetchone()
+    )
+    columns = list(template)
+    rows = []
+    for index in range(database._MAX_STARTUP_RECOVERY_ROWS + 10):
+        row = dict(template)
+        row["publication_id"] = f"publication-done-{index}"
+        row["idempotency_key"] = f"mainnet:{'8' * 64}:done-{index}"
+        row["publication_epoch"] = f"done-{index}"
+        rows.append(tuple(row[column] for column in columns))
+    conn.executemany(
+        f"INSERT INTO publication_outbox ({','.join(columns)}) "
+        f"VALUES ({','.join('?' for _ in columns)})",
+        rows,
+    )
+    conn.commit()
+    database.enqueue_publication_outbox(
+        publication_id="publication-live",
+        idempotency_key=f"mainnet:{'9' * 64}:live",
+        network="mainnet",
+        offer_fingerprint="9" * 64,
+        publication_epoch="live",
+        publisher="splash",
+        payload_json={"offer": "redacted"},
+        queued_at=AT,
+    )
+    conn.execute(
+        "UPDATE publication_outbox SET state='claimed', claim_owner_run_id=?, "
+        "claim_expires_at=?, updated_at=? WHERE publication_id='publication-live'",
+        (
+            "prior-run",
+            (NOW + timedelta(minutes=5))
+            .isoformat(timespec="microseconds")
+            .replace("+00:00", "Z"),
+            AT,
+        ),
+    )
+    conn.commit()
+
+    snapshot = database.get_stability_startup_recovery_snapshot()
+
+    assert snapshot["publication_issues"] == ["publication-live"]
+    assert snapshot["blocker_counts"]["publication_claims"] == 1
+
+
 def test_contradictory_history_is_counted_without_inventing_terminality(
     isolated_database,
 ):

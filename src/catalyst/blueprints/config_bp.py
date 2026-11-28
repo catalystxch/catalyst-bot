@@ -357,9 +357,42 @@ def _with_coherent_trade_bounds(data: dict, current_cfg) -> dict:
 
 @bp.route("/api/config")
 def api_config_get():
-    """Get all configuration (excludes secrets)."""
+    """Get all configuration (excludes secrets).
+
+    Setup saves made while the bot runs are written to .env only and apply
+    on the next restart. They are returned here in place of the running
+    values, listed in ``pending_restart_keys``, so the Setup form shows what
+    was saved: reloading the form from the running values and saving again
+    silently overwrote the pending changes (live 2026-11-28 07:09).
+    """
     cfg = api_server.cfg
-    return jsonify(cfg.to_dict())
+    result = cfg.to_dict()
+    pending_reader = getattr(cfg, "pending_restart_values", None)
+    pending = pending_reader() if callable(pending_reader) else {}
+    if not isinstance(pending, dict):
+        pending = {}
+    for key, raw in pending.items():
+        result[key] = _coerce_like(result.get(key), raw)
+    result["pending_restart_keys"] = sorted(pending)
+    return jsonify(result)
+
+
+def _coerce_like(current, raw: str):
+    """Give a pending .env string the JSON type the running value has."""
+    text = str(raw).strip().strip("'\"")
+    if isinstance(current, bool):
+        return text.lower() in ("true", "1", "yes", "on")
+    if isinstance(current, int):
+        try:
+            return int(text)
+        except ValueError:
+            return text
+    if isinstance(current, float):
+        try:
+            return float(text)
+        except ValueError:
+            return text
+    return text
 
 
 @bp.route("/api/fees/status")
@@ -845,6 +878,12 @@ def api_settings_validate():
             return None
         return str(raw).strip().lower() in {"1", "true", "yes", "on"}
 
+    # Thin-market quotes are anchored inside the outside Dexie book, so a
+    # wide configured spread does not push offers out of the market there.
+    thin_market = _bool_value("THIN_MARKET_MODE", "thin_market_mode")
+    if thin_market is None:
+        thin_market = bool(getattr(cfg, "THIN_MARKET_MODE", False))
+
     if "SPREAD_BPS" in data:
         try:
             spread = float(data["SPREAD_BPS"])
@@ -852,7 +891,7 @@ def api_settings_validate():
                 warnings.append(
                     "Spread below 0.1% is very tight — high risk of adverse selection"
                 )
-            if spread > 2000:
+            if spread > 2000 and not thin_market:
                 warnings.append("Spread above 20% — offers unlikely to fill")
         except ValueError:
             errors.append("SPREAD_BPS must be a number")
@@ -943,7 +982,7 @@ def api_settings_validate():
             warnings.append(
                 "Base spread below 2% is very aggressive for live market making"
             )
-        elif base_spread > Decimal("1500"):
+        elif base_spread > Decimal("1500") and not thin_market:
             warnings.append("Base spread above 15% is very wide and can stall fills")
 
     if min_edge is not None and min_edge < 0:

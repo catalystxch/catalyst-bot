@@ -82,7 +82,9 @@ def _complete_plan(target_count):
     )
 
 
-def test_direct_snapshot_labels_database_reserve_for_floor_accounting(monkeypatch):
+def test_direct_snapshot_treats_database_reserve_as_an_ordinary_source(
+    monkeypatch,
+):
     worker = _worker()
     reserve_id = "a" * 64
     source_id = "b" * 64
@@ -108,9 +110,10 @@ def test_direct_snapshot_labels_database_reserve_for_floor_accounting(monkeypatc
 
     snapshot = worker._direct_batch_snapshot((target,))
 
+    # 'reserve' is top-up fuel, not protection; floors are kept by value.
     reserve = next(item for item in snapshot.coins if item.coin_id == reserve_id)
-    assert reserve.protected is True
-    assert reserve.purpose == "reserve"
+    assert reserve.protected is False
+    assert reserve.purpose == ""
 
 
 def test_direct_snapshot_excludes_durably_protected_wallet_effect_coin(monkeypatch):

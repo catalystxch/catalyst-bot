@@ -98,21 +98,43 @@ def project_standard_cost(
     cat_inputs,
     xch_outputs,
     native_ephemeral_outputs=0,
+    cat_outputs=None,
+    cat_ephemeral_outputs=0,
 ):
     """Execute a conservative, disclosed profile, never a flat fee guess.
 
     This envelope covers the standard delegated-condition shape represented
     here, not arbitrary delegated programs, extra memos or wallet extensions.
     Such changes require a new profile or an exact unsigned cost.
+
+    Without ``cat_outputs`` every CAT input returns one CAT output (the
+    cancellation profile, unchanged). An explicit ``cat_outputs`` prices a CAT
+    split: the CAT inputs create that many max-width CAT outputs, of which
+    ``cat_ephemeral_outputs`` pass through a same-bundle intermediate CAT
+    spend (repeated denominations would otherwise share one coin ID).
     """
-    counts = (xch_inputs, cat_inputs, xch_outputs, native_ephemeral_outputs)
+    explicit_cat_outputs = cat_outputs is not None
+    if not explicit_cat_outputs:
+        cat_outputs = cat_inputs
+    counts = (
+        xch_inputs,
+        cat_inputs,
+        xch_outputs,
+        native_ephemeral_outputs,
+        cat_outputs,
+        cat_ephemeral_outputs,
+    )
     if (
         any(type(value) is not int for value in counts)
         or not 1 <= xch_inputs <= 50
         or not 0 <= cat_inputs <= 50
         or not 1 <= xch_outputs <= 128
-        or xch_outputs + cat_inputs > 128
+        or xch_outputs + cat_outputs > 128
         or not 0 <= native_ephemeral_outputs <= xch_outputs
+        or (explicit_cat_outputs and not (cat_inputs >= 1 and cat_outputs >= 1))
+        or not 0
+        <= cat_ephemeral_outputs
+        <= (cat_outputs if explicit_cat_outputs else 0)
     ):
         raise ValueError("FEE_PROJECTION_PROFILE_INVALID")
     try:
@@ -142,6 +164,13 @@ def project_standard_cost(
         for parent in cat_parents
     ]
     roots = native_coins + cat_coins
+    split = None
+    if explicit_cat_outputs:
+        split = _cat_split_profile(
+            cat_puzzle, cat_coins, cat_outputs, cat_ephemeral_outputs
+        )
+        # Intermediate CAT coins join the all-input concurrent-spend mesh.
+        roots += split["ephemerals"]
 
     def mesh(coin):
         return [[64, other.name()] for other in roots if other != coin]
@@ -177,8 +206,14 @@ def project_standard_cost(
     for index, coin in enumerate(ephemerals):
         solution = Program.to([[], (1, mesh(coin) + [outputs[index]]), []])
         spends.append(CoinSpend(coin, native_puzzle, solution).to_json_dict())
+    if split is not None:
+        spends += _cat_split_spends(
+            cat_puzzle, inner, cat_parents, cat_coins, split, mesh
+        )
     subtotal = 0
     for index, (parent, coin) in enumerate(zip(cat_parents, cat_coins)):
+        if split is not None:
+            break
         conditions = mesh(coin)
         if index == cat_inputs - 1:
             conditions += [
@@ -215,8 +250,72 @@ def project_standard_cost(
         "cost_kind": "projected",
         "dispatch_authorized": False,
         "input_count_max": xch_inputs + cat_inputs,
-        "ephemeral_spend_count_max": native_ephemeral_outputs,
-        "output_count_max": xch_outputs + cat_inputs,
+        "ephemeral_spend_count_max": native_ephemeral_outputs + cat_ephemeral_outputs,
+        "output_count_max": xch_outputs + cat_outputs,
         "assumptions": list(_ASSUMPTIONS)
-        + (["native_output_ephemeral_spends"] if native_ephemeral_outputs else []),
+        + (["native_output_ephemeral_spends"] if native_ephemeral_outputs else [])
+        + (["explicit_cat_split_outputs"] if explicit_cat_outputs else [])
+        + (["cat_output_ephemeral_spends"] if cat_ephemeral_outputs else []),
     }
+
+
+def _cat_split_profile(cat_puzzle, cat_coins, cat_outputs, ephemeral_count):
+    """Max-width split amounts conserving the CAT inputs exactly."""
+    total = sum(coin.amount for coin in cat_coins)
+    amounts = [total // cat_outputs - i for i in range(cat_outputs - 1)]
+    amounts.append(total - sum(amounts))
+    last = cat_coins[-1]
+    return {
+        "amounts": amounts,
+        "ephemerals": [
+            Coin(last.name(), cat_puzzle.get_tree_hash(), amounts[i])
+            for i in range(ephemeral_count)
+        ],
+    }
+
+
+def _cat_split_spends(cat_puzzle, inner, cat_parents, cat_coins, split, mesh):
+    """Linked CAT ring whose last root creates every split output.
+
+    Intermediate CAT coins are ring members with their own lineage proof. They
+    sit before the last root, so their ring subtotals keep maximum width too.
+    """
+    inner_hash = inner.get_tree_hash()
+    hint = [_tag("projected-hint")]
+    amounts, ephemerals = split["amounts"], split["ephemerals"]
+    finals = [
+        [51, _tag(f"projected-cat-output:{i}"), amount, hint]
+        for i, amount in enumerate(amounts)
+    ]
+    last, last_parent = cat_coins[-1], cat_parents[-1]
+    members = [
+        (coin, parent.parent_coin_info, parent.amount, [])
+        for parent, coin in zip(cat_parents[:-1], cat_coins[:-1])
+    ]
+    members += [
+        (coin, last.parent_coin_info, last.amount, [finals[i]])
+        for i, coin in enumerate(ephemerals)
+    ]
+    created = [
+        [51, inner_hash, amount, hint] if i < len(ephemerals) else finals[i]
+        for i, amount in enumerate(amounts)
+    ]
+    members.append((last, last_parent.parent_coin_info, last_parent.amount, created))
+    spends, subtotal = [], 0
+    for index, (coin, lineage_parent, lineage_amount, conditions) in enumerate(members):
+        previous = members[(index - 1) % len(members)][0]
+        next_coin = members[(index + 1) % len(members)][0]
+        solution = Program.to(
+            [
+                [[], (1, mesh(coin) + conditions), []],
+                [lineage_parent, inner_hash, lineage_amount],
+                previous.name(),
+                [coin.parent_coin_info, coin.puzzle_hash, coin.amount],
+                [next_coin.parent_coin_info, inner_hash, next_coin.amount],
+                subtotal,
+                0,
+            ]
+        )
+        spends.append(CoinSpend(coin, cat_puzzle, solution).to_json_dict())
+        subtotal += coin.amount - sum(item[2] for item in conditions)
+    return spends

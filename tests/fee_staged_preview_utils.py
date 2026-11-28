@@ -32,6 +32,19 @@ def prepare_unsigned_wallet(state, monkeypatch):
         fee = sum(int(a["amount"]) for a in actions if a["type"] == "fee")
         spends, summaries = [], []
         assigned_assets = set()
+        # Several CAT roots form one linked ring; the first carries the sends.
+        ring = [coin for coin, _puzzle, asset in selected if asset is not None]
+        cat_sent = sum(
+            int(a["amount"])
+            for a in actions
+            if a["type"] == "send" and a["id"]["type"] != "xch"
+        )
+        deltas = [
+            coin.amount - (cat_sent if index == 0 else 0)
+            for index, coin in enumerate(ring)
+        ]
+        subtotals = [sum(deltas[:index]) for index in range(len(ring))]
+        offset = min(subtotals, default=0)
         for coin, puzzle, asset in selected:
             first_for_asset = asset not in assigned_assets
             assigned_assets.add(asset)
@@ -110,19 +123,15 @@ def prepare_unsigned_wallet(state, monkeypatch):
             solution = (
                 inner_solution
                 if asset is None
-                else [
+                else _ring_solution(
                     inner_solution,
-                    [
-                        cat_parent.parent_coin_info,
-                        native.get_tree_hash(),
-                        cat_parent.amount,
-                    ],
-                    coin.name(),
-                    [coin.parent_coin_info, coin.puzzle_hash, coin.amount],
-                    [coin.parent_coin_info, native.get_tree_hash(), coin.amount],
-                    0,
-                    0,
-                ]
+                    coin,
+                    ring,
+                    subtotals,
+                    offset,
+                    state.get("cat_parents", {}).get(coin.name().hex(), cat_parent),
+                    native.get_tree_hash(),
+                )
             )
             spends.append(CoinSpend(coin, puzzle, Program.to(solution)))
             spends += ephemeral_spends
@@ -141,9 +150,39 @@ def prepare_unsigned_wallet(state, monkeypatch):
         }
 
     monkeypatch.setattr(wallet, "build_transaction_rpc", build)
+    state["add_cat_roots"] = lambda amounts: _add_cat_roots(state, cat, amounts)
     monkeypatch.setattr(
         wallet,
         "submit_built_transaction_rpc",
         lambda *_a, **_k: pytest.fail("preview attempted submission"),
     )
     return state
+
+
+def _ring_solution(inner_solution, coin, ring, subtotals, offset, parent, inner_hash):
+    index = ring.index(coin)
+    previous = ring[(index - 1) % len(ring)]
+    next_coin = ring[(index + 1) % len(ring)]
+    return [
+        inner_solution,
+        [parent.parent_coin_info, inner_hash, parent.amount],
+        previous.name(),
+        [coin.parent_coin_info, coin.puzzle_hash, coin.amount],
+        [next_coin.parent_coin_info, inner_hash, next_coin.amount],
+        subtotals[index] - offset,
+        0,
+    ]
+
+
+def _add_cat_roots(state, cat, amounts):
+    """Replace the CAT inventory with distinct executable CAT roots."""
+    state["cat"] = []
+    parents = state.setdefault("cat_parents", {})
+    for index, amount in enumerate(amounts):
+        parent = Coin((index + 1).to_bytes(4, "big") * 8, cat.get_tree_hash(), amount)
+        coin = Coin(parent.name(), cat.get_tree_hash(), amount)
+        row = _coin(20_000 + index, str(amount))
+        row["coin_id"] = coin.name().hex()
+        state["cat"].append(row)
+        state["unsigned_roots"][coin.name().hex()] = (coin, cat, ASSET)
+        parents[coin.name().hex()] = parent

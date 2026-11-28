@@ -383,13 +383,53 @@ def test_release_clears_matching_local_fence_after_external_durable_resolution(
         resolved_at=clock(),
     )
     assert durable["resolved"] is True
+    # Diagnostics never change process state, so the fence still shows there.
+    assert gate.read_only_status().allowed is False
+
+    # The owner's own check sees the latch resolved with no blocker left and
+    # drops the mirrored fence (offer reconciliation resolves latches without
+    # calling release_resolved; live 2026-11-25 the fence otherwise stuck).
+    assert gate.status().allowed is True
+
+
+def test_a_mirrored_fence_clears_once_reconciliation_resolves_the_latch(
+    isolated_gate_database,
+):
+    """Live 2026-11-25 15:12: reconciliation resolved the durable latch and
+    the journal was clear, but the process fence refused every cycle."""
+    _path, clock = isolated_gate_database
+    gate = _gate(clock)
+    assert gate.acquire()["acquired"] is True
+    operation_id = "cancel:" + "5" * 64
+    _append_event(operation_id, blocks=True, suffix="unknown")
+    gate.trip("CANCEL_SUBMITTED_UNCONFIRMED", [operation_id])
     assert gate.status().allowed is False
 
-    released = gate.release_resolved(1, [operation_id])
+    # Still blocked while the latch and journal hold the unresolved cancel.
+    assert gate.status().allowed is False
 
-    assert released["released"] is True
-    assert released["reason"] == "released"
+    _append_event(operation_id, blocks=False, suffix="reconciled")
+    assert database.resolve_runtime_safety_latch(
+        expected_generation=1,
+        resolved_operation_ids=[operation_id],
+        resolved_at=clock(),
+    )["resolved"]
+
     assert gate.status().allowed is True
+
+
+def test_a_terminal_process_fence_is_not_cleared_by_a_resolved_latch(
+    isolated_gate_database, monkeypatch
+):
+    _path, clock = isolated_gate_database
+    gate = _gate(clock)
+    assert gate.acquire()["acquired"] is True
+    gate._set_local_block("HEARTBEAT_FAILED", latch_generation=1)
+
+    status = gate.status()
+
+    assert status.allowed is False
+    assert status.reason_code == "HEARTBEAT_FAILED"
 
 
 def test_read_only_status_does_not_install_a_transient_durable_latch_fence(
@@ -7746,8 +7786,11 @@ def test_desktop_rechecks_authority_after_coin_prep_recovery_attempt(monkeypatch
     ]
 
 
-def test_desktop_coin_prep_recovery_recheck_remains_fail_closed(monkeypatch):
-    """An unresolved fresh decision must still route startup to diagnostics."""
+def test_desktop_coin_prep_recovery_recheck_opens_app_to_settle(monkeypatch):
+    """An unresolved fresh decision opens the app with mutations still blocked.
+
+    Operator request 2026-11-19: an unconfirmed action must not stop CATalyst
+    opening; it opens and keeps confirming in the background."""
 
     import api_server
     import read_only_diagnostics
@@ -7796,8 +7839,9 @@ def test_desktop_coin_prep_recovery_recheck_remains_fail_closed(monkeypatch):
         ),
     )
 
-    assert desktop_app._authorize_desktop_startup() is False
-    assert desktop_app._startup_diagnostics_status["reason_code"] == (
+    assert desktop_app._authorize_desktop_startup() is True
+    assert desktop_app._startup_diagnostics_status is None
+    assert desktop_app._startup_settlement_authorization["reason_code"] == (
         "COIN_PREP_RECOVERY_REQUIRED"
     )
     assert events == [
@@ -8235,6 +8279,162 @@ def test_desktop_retries_startup_after_persisted_reconciliation_conflict(
         "reconciliation_recovery",
         "authorize",
     ]
+
+
+def test_desktop_retries_startup_after_registry_denied_lineage_latch(monkeypatch):
+    """Live 2026-11-18: a proof pass denied by a lineage bug re-labelled the
+    latch INVALID_LINEAGE; after the fix, restart must rerun the proof pass
+    and then retire the dead predecessor's expired lease in the same start."""
+    import api_server
+
+    desktop_app = _import_desktop_app_without_rewrapping_pytest_streams(monkeypatch)
+    events = []
+    authorizations = iter(
+        [
+            {
+                "allowed": False,
+                "reason_code": "INVALID_LINEAGE",
+                "failed_check": "unresolved_operations",
+            },
+            {
+                "allowed": False,
+                "reason_code": "LEASE_OWNED_BY_OTHER",
+                "failed_check": "lease",
+            },
+            {"allowed": True, "reason_code": "", "failed_check": None},
+        ]
+    )
+    retirements = iter(
+        [
+            {"retired": False, "reason": "safety_latch_not_resolved"},
+            {"retired": True},
+        ]
+    )
+    monkeypatch.setattr(database, "init_database", lambda: events.append("database"))
+    monkeypatch.setattr(
+        desktop_app,
+        "_retire_expired_dead_startup_lease",
+        lambda: events.append("retire_lease") or next(retirements),
+    )
+    monkeypatch.setattr(
+        api_server,
+        "initialize_mutation_runtime",
+        lambda: events.append("authorize") or next(authorizations),
+    )
+    monkeypatch.setattr(
+        api_server,
+        "recover_legacy_startup_reservations",
+        lambda: (
+            events.append("reconciliation_recovery")
+            or {"examined": 1, "recovered": 1, "remaining": 0}
+        ),
+    )
+
+    result = desktop_app._initialize_startup_ownership()
+
+    assert result["allowed"] is True
+    assert events == [
+        "database",
+        "retire_lease",
+        "authorize",
+        "reconciliation_recovery",
+        "authorize",
+        "retire_lease",
+        "authorize",
+    ]
+
+
+def test_desktop_resolves_latch_behind_dead_predecessor_lease(monkeypatch):
+    """Live 2026-11-18 22:20: a hard-killed bot left a submitted cancel and
+    its lease; startup reported only the lease, skipped the proof pass, and
+    the lease could not retire behind the tripped latch."""
+    import api_server
+
+    desktop_app = _import_desktop_app_without_rewrapping_pytest_streams(monkeypatch)
+    events = []
+    authorizations = iter(
+        [
+            {
+                "allowed": False,
+                "reason_code": "LEASE_OWNED_BY_OTHER",
+                "failed_check": "lease",
+            },
+            {"allowed": True, "reason_code": "", "failed_check": None},
+        ]
+    )
+    retirements = iter(
+        [
+            {"retired": False, "reason": "safety_latch_not_resolved"},
+            {"retired": False, "reason": "safety_latch_not_resolved"},
+            {"retired": True},
+        ]
+    )
+    monkeypatch.setattr(database, "init_database", lambda: events.append("database"))
+    monkeypatch.setattr(
+        desktop_app,
+        "_retire_expired_dead_startup_lease",
+        lambda: events.append("retire_lease") or next(retirements),
+    )
+    monkeypatch.setattr(desktop_app, "_startup_lease_owner_proven_dead", lambda: True)
+    monkeypatch.setattr(
+        api_server,
+        "initialize_mutation_runtime",
+        lambda: events.append("authorize") or next(authorizations),
+    )
+    monkeypatch.setattr(
+        api_server,
+        "recover_legacy_startup_reservations",
+        lambda: (
+            events.append("proof_pass")
+            or {"examined": 1, "recovered": 1, "remaining": 0}
+        ),
+    )
+
+    result = desktop_app._initialize_startup_ownership()
+
+    assert result["allowed"] is True
+    assert events == [
+        "database",
+        "retire_lease",
+        "authorize",
+        "retire_lease",
+        "proof_pass",
+        "retire_lease",
+        "authorize",
+    ]
+
+
+def test_desktop_skips_proof_pass_when_lease_owner_may_be_alive(monkeypatch):
+    import api_server
+
+    desktop_app = _import_desktop_app_without_rewrapping_pytest_streams(monkeypatch)
+    events = []
+    monkeypatch.setattr(database, "init_database", lambda: None)
+    monkeypatch.setattr(
+        desktop_app,
+        "_retire_expired_dead_startup_lease",
+        lambda: {"retired": False, "reason": "safety_latch_not_resolved"},
+    )
+    monkeypatch.setattr(desktop_app, "_startup_lease_owner_proven_dead", lambda: False)
+    monkeypatch.setattr(
+        api_server,
+        "initialize_mutation_runtime",
+        lambda: {
+            "allowed": False,
+            "reason_code": "LEASE_OWNED_BY_OTHER",
+            "failed_check": "lease",
+        },
+    )
+    monkeypatch.setattr(
+        api_server,
+        "recover_legacy_startup_reservations",
+        lambda: events.append("proof_pass") or {},
+    )
+
+    result = desktop_app._initialize_startup_ownership()
+
+    assert result["allowed"] is False
+    assert events == []
 
 
 def test_desktop_retries_startup_after_exact_sage_bulk_peer_rejection(
@@ -8907,7 +9107,7 @@ def test_diagnostics_preflight_allows_brief_dead_owner_lease_to_reach_recovery(
     assert read_only_diagnostics.preflight_requires_diagnostics(path) is False
 
 
-def test_diagnostics_preflight_keeps_long_dead_owner_lease_fail_closed(
+def test_diagnostics_preflight_opens_app_for_long_dead_owner_lease(
     isolated_gate_database, monkeypatch
 ):
     path, clock = isolated_gate_database
@@ -8931,7 +9131,9 @@ def test_diagnostics_preflight_keeps_long_dead_owner_lease_fail_closed(
         lambda pid, host: False,
     )
 
-    assert read_only_diagnostics.preflight_requires_diagnostics(path) is True
+    # A proven-dead owner is not a running CATalyst; the normal lease check
+    # keeps mutations blocked until the lease expires and is retired.
+    assert read_only_diagnostics.preflight_requires_diagnostics(path) is False
 
 
 def test_diagnostics_preflight_allows_valid_legacy_database_migration(tmp_path: Path):
@@ -9523,6 +9725,7 @@ def test_diagnostics_server_never_constructs_bot_or_acquires_lease(monkeypatch):
                 "reservation": reservation,
                 "ready_callback": None,
                 "lifetime_seconds": 300,
+                "restart_callback": desktop_app._restart_catalyst_from_diagnostics,
             },
         )
     ]
@@ -9682,3 +9885,130 @@ def test_standalone_port_reservation_uses_atomic_bidirectional_selector(monkeypa
     assert api_server._configured_flask_port() == 5123
     assert api_server._reserve_standalone_server_port(65535) is reservation
     assert calls == [(65535, {"include_preferred": True})]
+
+
+def test_release_clears_a_fence_installed_at_an_older_unobserved_generation(
+    isolated_gate_database,
+):
+    """Live 2026-11-24 12:32: the durable latch was resolved but the process
+    fence stayed, tagged with an older generation, and refused every offer.
+
+    The fence was installed at generation 1. Generation 1 was resolved
+    elsewhere and a later cancel re-tripped the latch before this gate looked
+    again. Releasing the newer generation must also clear the older fence.
+    """
+    _path, clock = isolated_gate_database
+    gate = _gate(clock)
+    assert gate.acquire()["acquired"] is True
+    first, second = "cancel:" + "1" * 64, "cancel:" + "2" * 64
+    _append_event(first, blocks=True, suffix="unknown")
+    gate.trip("CANCEL_SUBMITTED_UNCONFIRMED", [first])
+    _append_event(first, blocks=False, suffix="reconciled")
+    assert database.resolve_runtime_safety_latch(
+        expected_generation=1, resolved_operation_ids=[first], resolved_at=clock()
+    )["resolved"]
+    _append_event(second, blocks=True, suffix="unknown")
+    database.trip_runtime_safety_latch(
+        reason_code="CANCEL_SUBMITTED_UNCONFIRMED",
+        blocking_operation_ids=[second],
+        wallet_fingerprint_hash=WALLET_HASH,
+        network="mainnet",
+        tripped_at=clock(),
+    )
+    generation = int(database.get_runtime_safety_latch()["generation"])
+    assert generation > 1
+    _append_event(second, blocks=False, suffix="reconciled")
+
+    released = gate.release_resolved(generation, [second])
+
+    assert released["released"] is True
+    assert gate.status().allowed is True
+
+
+def _hold_coin_prep_permit(gate, permit="coin-prep-permit"):
+    """Mirror a top-up split whose wallet adapter call is still in flight."""
+
+    with gate._lock:
+        gate._active_mutations[permit] = "wallet-effect:coin-prep:" + "a" * 64
+        gate._active_wallet_mutations.add(permit)
+        gate._active_mutations["cancel-permit"] = "wallet:cancel_offer"
+        gate._active_wallet_mutations.add("cancel-permit")
+    return permit
+
+
+def test_wallet_effect_wait_returns_once_the_coin_prep_permit_exits(
+    isolated_gate_database,
+):
+    _path, clock = isolated_gate_database
+    gate = _gate(clock)
+    permit = _hold_coin_prep_permit(gate)
+
+    assert gate.active_wallet_effect_operations() == [
+        "wallet-effect:coin-prep:" + "a" * 64
+    ]
+    assert gate.wait_for_wallet_effects_to_settle(0.05) is False
+
+    threading.Timer(0.1, gate.exit_mutation, args=(permit,)).start()
+    assert gate.wait_for_wallet_effects_to_settle(5.0) is True
+    # The offer path's own cancel permit is not a wallet effect.
+    assert gate.active_wallet_effect_operations() == []
+
+
+def test_offer_prepare_defers_without_tripping_while_coin_prep_is_live(
+    isolated_gate_database, monkeypatch
+):
+    """Live 2026-11-26 19:41: a trim cancel journaled mid top-up split stopped the bot."""
+
+    _path, clock = isolated_gate_database
+    gate = _gate(clock)
+    _hold_coin_prep_permit(gate)
+    monkeypatch.setattr(mutation_gate, "current_runtime", lambda: gate)
+    ran = []
+
+    with pytest.raises(mutation_gate.MutationBlocked) as blocked:
+        with mutation_gate.offer_operation_admission(
+            "wallet:cancel_offer", timeout_seconds=0.05
+        ):
+            ran.append(True)
+
+    assert blocked.value.reason_code == "UNRESOLVED_OPERATIONS"
+    assert ran == []
+    assert database.get_runtime_safety_latch()["state"] == "resolved"
+    assert gate._local_reason_code == ""
+
+
+def test_coin_prep_claim_waits_for_an_offer_prepare_in_progress(
+    isolated_gate_database, monkeypatch
+):
+    _path, clock = isolated_gate_database
+    gate = _gate(clock)
+    monkeypatch.setattr(mutation_gate, "current_runtime", lambda: gate)
+    entered = []
+
+    def fake_enter(operation):
+        entered.append(operation)
+        raise mutation_gate.MutationBlocked("UNRESOLVED_OPERATIONS", operation)
+
+    monkeypatch.setattr(mutation_gate, "enter_wallet_mutation", fake_enter)
+    holding = threading.Event()
+    release = threading.Event()
+
+    def offer_prepare():
+        with mutation_gate.offer_operation_admission("wallet:cancel_offer"):
+            holding.set()
+            release.wait(5.0)
+
+    offer = threading.Thread(target=offer_prepare)
+    offer.start()
+    assert holding.wait(5.0)
+    claim = threading.Thread(
+        target=database._acquire_wallet_effect_process_authority,
+        args=("coin-prep:" + "b" * 64,),
+    )
+    claim.start()
+    time.sleep(0.2)
+    assert entered == []  # the split cannot start while the cancel journals
+    release.set()
+    offer.join(5.0)
+    claim.join(5.0)
+    assert entered == ["wallet-effect:coin-prep:" + "b" * 64]

@@ -13,6 +13,7 @@ import json
 import os
 import shutil
 import socket
+import secrets
 import sqlite3
 import sys
 import tempfile
@@ -495,8 +496,9 @@ def preflight_requires_diagnostics(path: Path | None = None) -> bool:
             expiry.astimezone(timezone.utc) - datetime.now(timezone.utc)
         ).total_seconds()
         owner_dead = _pid_liveness(row["owner_pid"], row["owner_host"]) is False
-        if remaining > 0:
-            return not (owner_dead and remaining <= _DEAD_OWNER_STARTUP_WAIT_SECONDS)
+        # A proven-dead owner is not "another CATalyst running": let normal
+        # startup open the app, where the lease check keeps mutations blocked
+        # until the dead lease expires and is retired by exact proof.
         return not owner_dead
     except Exception:
         return True
@@ -563,8 +565,8 @@ def read_safety_status(path: Path | None = None) -> dict[str, Any]:
             "FROM runtime_safety_latch WHERE singleton_id=1"
         ).fetchone()
         lease = conn.execute(
-            "SELECT lease_version,active,owner_run_id,owner_pid,expires_at "
-            "FROM runtime_mutation_lease WHERE singleton_id=1"
+            "SELECT lease_version,active,owner_run_id,owner_pid,owner_host,"
+            "expires_at FROM runtime_mutation_lease WHERE singleton_id=1"
         ).fetchone()
         blockers = conn.execute(
             """
@@ -585,6 +587,14 @@ def read_safety_status(path: Path | None = None) -> dict[str, Any]:
         blocker_ids = [item for item in blocker_ids if item][:32]
         state = str(latch["state"] or "")
         lease_active = bool(lease["active"])
+        owner_alive = None
+        if lease_active and lease["owner_pid"]:
+            try:
+                owner_alive = _pid_liveness(
+                    int(lease["owner_pid"]), str(lease["owner_host"] or "")
+                )
+            except Exception:
+                owner_alive = None
         if state == "tripped":
             raw_reason = str(latch["reason_code"] or "")
             reason = (
@@ -616,6 +626,7 @@ def read_safety_status(path: Path | None = None) -> dict[str, Any]:
                 "expires_at": _bounded_text(lease["expires_at"]),
                 "owner_run_id": _bounded_text(lease["owner_run_id"]),
                 "owner_pid": int(lease["owner_pid"]) if lease["owner_pid"] else None,
+                "owner_alive": owner_alive,
                 "owned_by_this_run": False,
             },
         }
@@ -723,28 +734,46 @@ _DIAGNOSTICS_HTML = b"""<!doctype html>
       margin: 24px 0; }
     dt { color: #8794ad; } dd { margin: 0; overflow-wrap: anywhere; }
     code { color: #dce6ff; }
+    .actions { display: flex; flex-wrap: wrap; gap: 10px; }
     button { border: 0; border-radius: 9px; padding: 11px 16px; cursor: pointer;
       color: #08111f; background: #78a9ff; font-weight: 700; }
+    button.secondary { background: #283248; color: #dce6ff; }
+    button:disabled { opacity: 0.6; cursor: default; }
+    #status { min-height: 1.4em; color: #f8df9b; }
     small { display: block; margin-top: 18px; color: #77839b; }
   </style>
 </head>
 <body>
   <main>
-    <h1>CATalyst could not start normally</h1>
-    <p class="safe">Trading remains blocked. No offer, coin-prep, or wallet action was started by this fallback window.</p>
+    <h1 id="title">CATalyst could not start normally</h1>
+    <p class="safe">Trading is paused. This window does not create, cancel, or change any offer or coin.</p>
     <p id="summary">Checking the local safety state...</p>
     <dl>
-      <dt>Safety reason</dt><dd><code id="reason">Checking...</code></dd>
-      <dt>Existing owner</dt><dd id="owner">Checking...</dd>
-      <dt>Next step</dt><dd id="action">Checking...</dd>
+      <dt>What happened</dt><dd id="owner">Checking...</dd>
+      <dt>What to do</dt><dd id="action">Checking...</dd>
+      <dt>Safety code</dt><dd><code id="reason">Checking...</code></dd>
     </dl>
-    <button type="button" id="retry">Check again</button>
+    <div class="actions">
+      <button type="button" id="restart" hidden>Restart CATalyst</button>
+      <button type="button" id="retry" class="secondary">Check again</button>
+    </div>
+    <p id="status" role="status"></p>
     <small>This page is served locally by CATalyst's read-only diagnostics mode.</small>
   </main>
   <script>
+    const RESTART_TOKEN = '__CATALYST_RESTART_TOKEN__';
+    const RESTART_ENABLED = RESTART_TOKEN.length > 0 && RESTART_TOKEN.indexOf('CATALYST_RESTART') === -1;
     const setText = (id, value) => {
       document.getElementById(id).textContent = value;
     };
+    const REASONS = {
+      UNRESOLVED_OPERATIONS: 'A wallet action from the last session is still waiting for confirmation.',
+      DATABASE_RECOVERY_REQUIRED: "CATalyst's data file needs repair before it can open.",
+      DATABASE_INTEGRITY_FAILED: "CATalyst's data file failed its integrity check.",
+      STARTUP_INITIALIZATION_FAILED: 'CATalyst hit an error while starting up.',
+      DURABLE_STATE_UNAVAILABLE: 'CATalyst could not read its safety records.',
+    };
+    let otherRunning = false;
     async function refresh() {
       try {
         const response = await fetch('/api/safety/status', {cache: 'no-store'});
@@ -753,13 +782,32 @@ _DIAGNOSTICS_HTML = b"""<!doctype html>
         const lease = safety.lease && typeof safety.lease === 'object' ? safety.lease : {};
         const reason = safety.reason_code || 'DURABLE_STATE_UNAVAILABLE';
         setText('reason', reason);
-        setText('owner', lease.active ? 'Another CATalyst process is active' : 'No active owner was proven');
-        setText('action', lease.active
-          ? 'Return to the existing CATalyst window or system tray icon.'
-          : 'Close this page, then restart CATalyst. If this repeats, include the reason above in a bug report.');
-        setText('summary', lease.active
-          ? 'CATalyst found another process that already owns the trading session.'
-          : 'CATalyst stopped before opening the trading interface because a startup safety check failed.');
+        otherRunning = lease.active === true && lease.owner_alive === true;
+        const staleOwner = lease.active === true && lease.owner_alive === false;
+        const restart = document.getElementById('restart');
+        if (otherRunning) {
+          const pid = lease.owner_pid ? ' (process ' + lease.owner_pid + ')' : '';
+          setText('title', 'CATalyst is already running');
+          setText('summary', 'Another copy of CATalyst' + pid + ' is open and controls your wallet. Only one copy can trade at a time, so this one did not start.');
+          setText('owner', 'CATalyst' + pid + ' is still running on this computer.');
+          setText('action', RESTART_ENABLED
+            ? 'Switch to the other CATalyst window, or close it and start fresh here.'
+            : 'Switch to the other CATalyst window or its system tray icon.');
+          restart.textContent = 'Close the other CATalyst and restart';
+        } else if (staleOwner) {
+          setText('title', 'CATalyst could not start normally');
+          setText('summary', 'The previous CATalyst session ended without shutting down cleanly.');
+          setText('owner', 'The previous CATalyst process has already closed.');
+          setText('action', 'Restart CATalyst. It clears the old session and checks any unfinished wallet actions.');
+          restart.textContent = 'Restart CATalyst';
+        } else {
+          setText('title', 'CATalyst could not start normally');
+          setText('summary', REASONS[reason] || 'A startup safety check failed before the trading screen could open.');
+          setText('owner', 'No other CATalyst is running.');
+          setText('action', 'Restart CATalyst. If this keeps happening, include the safety code in a bug report.');
+          restart.textContent = 'Restart CATalyst';
+        }
+        restart.hidden = !RESTART_ENABLED;
       } catch (_error) {
         setText('reason', 'DIAGNOSTICS_UNAVAILABLE');
         setText('owner', 'Unknown');
@@ -767,7 +815,28 @@ _DIAGNOSTICS_HTML = b"""<!doctype html>
         setText('summary', 'The local safety status could not be read.');
       }
     }
+    async function restartApp() {
+      const button = document.getElementById('restart');
+      if (otherRunning && !window.confirm('Close the other CATalyst? Its bot stops immediately; any unfinished wallet action is checked when CATalyst restarts.')) {
+        return;
+      }
+      button.disabled = true;
+      setText('status', otherRunning ? 'Closing the other CATalyst and restarting...' : 'Restarting CATalyst...');
+      try {
+        const response = await fetch('/api/diagnostics/restart', {
+          method: 'POST',
+          cache: 'no-store',
+          headers: {'X-Catalyst-Restart-Token': RESTART_TOKEN},
+        });
+        if (!response.ok) throw new Error('restart refused');
+        setText('status', 'CATalyst is restarting. It opens in a new window in a few seconds; you can close this one.');
+      } catch (_error) {
+        button.disabled = false;
+        setText('status', 'Restart failed. Close this window and start CATalyst again.');
+      }
+    }
     document.getElementById('retry').addEventListener('click', refresh);
+    document.getElementById('restart').addEventListener('click', restartApp);
     refresh();
   </script>
 </body>
@@ -775,7 +844,17 @@ _DIAGNOSTICS_HTML = b"""<!doctype html>
 """
 
 
-def _handler(database: Path, startup_denial: dict[str, Any] | None = None):
+def _handler(
+    database: Path,
+    startup_denial: dict[str, Any] | None = None,
+    restart_callback=None,
+):
+    restart_token = secrets.token_urlsafe(32) if callable(restart_callback) else ""
+    page = _DIAGNOSTICS_HTML.replace(
+        b"__CATALYST_RESTART_TOKEN__", restart_token.encode("ascii")
+    )
+    restart_started = threading.Event()
+
     class Handler(BaseHTTPRequestHandler):
         server_version = "CATalystDiagnostics"
         sys_version = ""
@@ -812,7 +891,7 @@ def _handler(database: Path, startup_denial: dict[str, Any] | None = None):
         def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
             request_path = self.path.partition("?")[0]
             if request_path in {"/", "/index.html"}:
-                self._html(200, _DIAGNOSTICS_HTML)
+                self._html(200, page)
                 return
             if request_path == "/api/safety/status":
                 safety = merge_startup_denial(
@@ -832,7 +911,44 @@ def _handler(database: Path, startup_denial: dict[str, Any] | None = None):
                 },
             )
 
+        def _restart_request_is_authentic(self) -> bool:
+            if not restart_token:
+                return False
+            supplied = self.headers.get("X-Catalyst-Restart-Token", "")
+            if not secrets.compare_digest(supplied, restart_token):
+                return False
+            port = self.server.server_address[1]
+            origin = self.headers.get("Origin")
+            allowed_origins = {
+                f"http://127.0.0.1:{port}",
+                f"http://localhost:{port}",
+            }
+            if origin is not None and origin not in allowed_origins:
+                return False
+            return str(self.client_address[0]) in {"127.0.0.1", "::1"}
+
         def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
+            # The only write is the operator's explicit restart request. It
+            # never touches offers or coins: it closes a CATalyst process and
+            # launches a fresh one whose normal startup recovery decides what
+            # may run.
+            request_path = self.path.partition("?")[0]
+            if (
+                self.command == "POST"
+                and request_path == "/api/diagnostics/restart"
+                and self._restart_request_is_authentic()
+            ):
+                if restart_started.is_set():
+                    self._json(409, {"success": False, "reason": "RESTART_IN_PROGRESS"})
+                    return
+                restart_started.set()
+                self._json(202, {"success": True, "status": "restarting"})
+                threading.Thread(
+                    target=restart_callback,
+                    name="DiagnosticsRestart",
+                    daemon=True,
+                ).start()
+                return
             self._locked()
 
         do_PUT = do_POST
@@ -862,6 +978,7 @@ def serve(
     ready_callback=None,
     lifetime_seconds: float | None = None,
     startup_denial: dict[str, Any] | None = None,
+    restart_callback=None,
 ) -> None:
     if reservation is None:
         if port is None:
@@ -869,7 +986,9 @@ def serve(
         reservation = reserve_loopback_port(port, search_limit=0)
     target = Path(path) if path is not None else database_path()
     try:
-        server = reservation.into_http_server(_handler(target, startup_denial))
+        server = reservation.into_http_server(
+            _handler(target, startup_denial, restart_callback)
+        )
     except BaseException:
         reservation.release()
         raise

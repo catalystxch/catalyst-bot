@@ -195,3 +195,41 @@ def test_reclassify_keeps_prepared_tier_assignment_within_headroom(monkeypatch):
 
     assert designations == []
     assert moved["unchanged"] == 1
+
+
+def test_pre_prep_reclassify_does_not_promote_oversized_coins_to_reserve(monkeypatch):
+    """Live 2026-11-26: old tier coins ~2.1x the new sizes became 'reserve'
+    before prep, which the fee path then withheld. Prep passes
+    promote_reserve=False; the bot loop keeps the default."""
+    monkeypatch.setattr(cfg, "TIER_ENABLED", True, raising=False)
+    monkeypatch.setattr(
+        coin_manager,
+        "get_tier_sizes_mojos_from_cfg",
+        lambda is_cat=False: {"inner": 1000, "mid": 500, "outer": 250},
+    )
+    monkeypatch.setattr(
+        database,
+        "get_coins_by_designation",
+        lambda wallet_type, designation, tier=None: [
+            {
+                "coin_id": f"0x{wallet_type}big",
+                "amount_mojos": 2000,
+                "assigned_tier": "inner",
+            }
+        ],
+    )
+    designations = []
+    monkeypatch.setattr(
+        database,
+        "set_coin_designation",
+        lambda coin_id, designation, assigned_tier=None: designations.append(
+            (coin_id, designation)
+        ),
+    )
+
+    moved = coin_manager.reclassify_tier_spare_coins(promote_reserve=False)
+
+    assert designations == []
+    assert moved["unchanged"] == 2 and moved["reclassified"] == 0
+    coin_manager.reclassify_tier_spare_coins()
+    assert designations == [("0xxchbig", "reserve"), ("0xcatbig", "reserve")]

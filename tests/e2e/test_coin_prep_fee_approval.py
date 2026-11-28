@@ -216,6 +216,32 @@ def test_fee_preview_age_advances_and_expired_quote_cannot_be_approved(page):
     assert result["maximum"] is None
 
 
+def test_wallet_check_hides_previous_runs_expired_fee_approval(page):
+    _open_gui(page)
+    preview = _preview()
+    result = page.evaluate(
+        """preview => {
+            const now = Math.floor(Date.now() / 1000);
+            preview.observed_at = now - 5000;
+            preview.expires_at = now - 4700;
+            renderCoinPrepFeePreview(preview);
+            const shownBefore = document.getElementById('cpFeePanel').style.display;
+            showCoinPrepConfirmLoading({});
+            return {
+                shownBefore,
+                shownDuringCheck: document.getElementById('cpFeePanel').style.display,
+                previewCleared: _coinPrepFeePreview === null,
+                timerCleared: _coinPrepFeeAgeTimer === null,
+            };
+        }""",
+        preview,
+    )
+    assert result["shownBefore"] != "none"
+    assert result["shownDuringCheck"] == "none"
+    assert result["previewCleared"] is True
+    assert result["timerCleared"] is True
+
+
 def test_fee_preview_is_read_only_and_renders_lossless_operator_evidence(page):
     _open_gui(page)
     preview = _preview()
@@ -529,7 +555,8 @@ def test_quote_expiring_during_history_choice_does_not_record_approval(page):
                 await refreshCoinPrepFeePreview({coin_multiplier: '1'});
                 await startCoinPrepFromModal();
                 return {calls: window.__feeCalls,
-                        disabled: document.getElementById('cpConfirmBtn').disabled};
+                        disabled: document.getElementById('cpConfirmBtn').disabled,
+                        label: document.getElementById('cpConfirmBtn').textContent};
             } finally {
                 Date.now = originalDateNow;
             }
@@ -538,6 +565,9 @@ def test_quote_expiring_during_history_choice_does_not_record_approval(page):
     )
     assert result["calls"] == ["/api/coin-prep/fee-preview"]
     assert result["disabled"] is True
+    # Nothing started: the button must not keep saying "Starting..." (live
+    # 2026-11-28 06:39 it stayed stuck there after the refusal).
+    assert "Starting" not in result["label"]
 
 
 def test_fee_endpoints_have_native_desktop_bridge_equivalence(page):
@@ -901,6 +931,51 @@ def test_restart_restores_pending_fee_accounting_without_duplicate_preview_or_la
     expect(page.locator("#cpProgressFeeRemaining")).to_have_text("0.000004000001 XCH")
     expect(page.locator("#cpProgressFeeProtected")).to_have_text("0.000004 XCH")
     expect(page.locator("#coinPrepCancelBtn")).to_be_hidden()
+
+
+def test_worker_error_with_nothing_pending_shows_the_reason_not_paused(page):
+    """Live 2026-11-26: prep stopped with FEE_PREP_PRINCIPAL_UNFUNDED before
+    any transaction, but the view said "Paused Safely ... ready to resume" at
+    a frozen 5% and never showed why."""
+    _open_gui(page)
+    status = _paused_recovery_status()
+    status["error"] = "FEE_PREP_PRINCIPAL_UNFUNDED"
+    status["message"] = "Error: FEE_PREP_PRINCIPAL_UNFUNDED"
+    status["progress"] = 0.05
+    status["fee_approval"].update(
+        {
+            "state": "approved",
+            "held_fee_mojos": "0",
+            "spent_fee_mojos": "0",
+            "unresolved_operation_count": 0,
+            "pending_operation": None,
+        }
+    )
+    result = page.evaluate(
+        """async status => {
+            window.apiFetch = async path => {
+                if (!String(path).includes('/coin-prep/status')) {
+                    throw new Error(`Unexpected request: ${path}`);
+                }
+                return new Response(JSON.stringify(status), {status: 200});
+            };
+            settingsReviewed = true;
+            coinPrepStatus = 'none';
+            bot_state.running = false;
+            await restoreCoinPrepReadiness();
+            await pollCoinPrepProgress();
+            if (coinPrepPollInterval) clearInterval(coinPrepPollInterval);
+            coinPrepPollInterval = null;
+            return true;
+        }""",
+        status,
+    )
+    assert result is True
+    expect(page.locator("#cpProgressTitle")).to_have_text("Coin Prep Stopped")
+    expect(page.locator("#cpProgressMessage")).to_contain_text(
+        "FEE_PREP_PRINCIPAL_UNFUNDED"
+    )
+    expect(page.locator("#cpProgressPct")).to_have_text("Stopped")
 
 
 def test_running_session_keeps_fee_recovery_modal_hidden_until_bot_stops(page):
@@ -1403,3 +1478,36 @@ def test_recovery_resolution_requires_deliberate_fresh_budget_review(
         call["method"] == "GET" or call["path"].endswith("/fee-preview")
         for call in calls
     ), calls
+
+
+def test_saving_with_live_offers_does_not_open_coin_prep(page):
+    # Live 2026-11-28 07:09: bot_state.offers holds buy/sell lists, not
+    # counts, so a running-bot save saw 0 offers and opened Coin Prep with a
+    # false "Re-preparation Required" (the 100 prepared coins were locked).
+    _open_gui(page)
+    result = page.evaluate(
+        """async () => {
+            bot_state = {
+                running: true,
+                offers: {buy: Array(50).fill({}), sell: Array(50).fill({}), history: []},
+            };
+            const calls = {loading: 0, check: 0};
+            window.showCoinPrepConfirmLoading = () => { calls.loading += 1; };
+            window.checkIfCoinPrepNeeded = () => { calls.check += 1; };
+            window.showStyledConfirm = async () => true;
+            window.apiFetch = async (path) => {
+                const p = String(path);
+                if (p.endsWith('/settings/validate')) {
+                    return new Response(JSON.stringify({valid: true, errors: [], warnings: []}), {status: 200});
+                }
+                if (p.endsWith('/config')) {
+                    return new Response(JSON.stringify({success: true}), {status: 200});
+                }
+                return new Response(JSON.stringify({}), {status: 200});
+            };
+            try { await saveConfig(); } catch (e) { calls.error = String(e); }
+            return calls;
+        }"""
+    )
+    assert result["loading"] == 0
+    assert result["check"] == 0

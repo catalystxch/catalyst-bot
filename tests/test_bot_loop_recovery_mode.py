@@ -586,14 +586,22 @@ class RecoveryModeTests(unittest.TestCase):
         self.assertFalse(reliable)
 
     def test_recovery_mode_enters_after_persistent_under_target(self):
+        """Live 2026-11-20: refilling after a sweep is routine, so the bot
+        reads as running with an info note and no Stop Bot button."""
         loop = bot_loop.BotLoop()
         loop._running = True
+        alerts = []
+        loop._emit_alert = lambda *a, **k: alerts.append((a, k))
 
         for _ in range(loop._recovery_under_target_cycles):
             loop._evaluate_recovery_mode(Decimal("1.0"), 27, 35)
 
         self.assertTrue(loop._recovery_state["active"])
-        self.assertEqual(loop._bot_state["status"], "recovering")
+        self.assertTrue(loop._recovery_state["refill_only"])
+        self.assertEqual(loop._bot_state["status"], "running")
+        args, kwargs = alerts[-1]
+        self.assertEqual(args[:3], ("bot_recovery", "info", "Refilling Offers"))
+        self.assertNotIn("action", kwargs)
         self.assertTrue(
             any(evt == "recovery_mode_enter" for _, evt, _, _ in self.logged)
         )
@@ -771,3 +779,22 @@ class RecoveryModeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_stale_wallet_recovery_still_reads_recovering_without_stop_button():
+    loop = bot_loop.BotLoop()
+    loop._running = True
+    alerts = []
+    loop._emit_alert = lambda *a, **k: alerts.append((a, k))
+    loop._wallet_sync_stale_cycle = True
+
+    for _ in range(
+        max(loop._recovery_wallet_stale_cycles, loop._recovery_under_target_cycles)
+    ):
+        loop._evaluate_recovery_mode(Decimal("1.0"), 27, 35)
+
+    assert loop._recovery_state["active"]
+    assert loop._bot_state["status"] == "recovering"
+    args, kwargs = alerts[-1]
+    assert args[:3] == ("bot_recovery", "warning", "Bot Recovering")
+    assert "action" not in kwargs and len(args) == 4

@@ -279,6 +279,46 @@ class TestStartupPhase2SessionMode(_TempDB):
         )
         self.assertEqual(self._fill_count(), 1)
 
+    def _fresh_start_keeping_fills(self):
+        return self.client.post(
+            "/api/session/fresh-start",
+            json={"keep_fill_history": True},
+            headers={"X-Bot-Local-Token": self.token},
+            environ_base=_LOOPBACK,
+        )
+
+    def test_fresh_start_keeping_fill_history_succeeds_with_fills(self):
+        """The UI's Start Fresh keeps durable fills and still starts a run."""
+        self._seed_fill()
+        response = self._fresh_start_keeping_fills()
+        self.assertEqual(response.status_code, 200)
+        body = response.get_json()
+        self.assertTrue(body.get("success"))
+        self.assertTrue(body.get("fill_history_kept"))
+        self.assertEqual(body.get("fills_cleared"), 0)
+        self.assertEqual(self._fill_count(), 1)
+        self.assertTrue(api_server._fresh_start_is_set())
+
+    def test_fresh_start_keeping_fills_keeps_position_baseline(self):
+        """Kept fills mean the position baseline must not be zeroed."""
+        self._seed_fill()
+        bot = MagicMock()
+        bot.is_running.return_value = False
+        with patch("api_server.bot", bot):
+            response = self._fresh_start_keeping_fills()
+        self.assertEqual(response.status_code, 200)
+        bot.risk_manager.reset_position.assert_not_called()
+
+    def test_fresh_start_rejects_malformed_body(self):
+        response = self.client.post(
+            "/api/session/fresh-start",
+            json={"keep_fill_history": "yes"},
+            headers={"X-Bot-Local-Token": self.token},
+            environ_base=_LOOPBACK,
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertFalse(api_server._fresh_start_is_set())
+
     def test_fresh_start_sets_session_flag(self):
         """After fresh-start, the flag prevents re-showing the resume modal."""
         self._fresh_start()

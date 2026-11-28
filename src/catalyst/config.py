@@ -184,6 +184,27 @@ def _decimal(key: str, default: str = "0") -> Decimal:
         return Decimal(default)
 
 
+def _clamped_decimal(key: str, default: str, low: str, high: str) -> Decimal:
+    """Load a Decimal and clamp it to [low, high], warning when clamped."""
+    value = _decimal(key, default)
+    lo, hi = Decimal(low), Decimal(high)
+    clamped = value if value.is_finite() else Decimal(default)
+    clamped = min(hi, max(lo, clamped))
+    if clamped != value:
+        try:
+            from super_log import slog
+
+            slog(
+                "CONFIG",
+                f"{key}={value} is outside {lo}..{hi}; using {clamped}",
+                {"key": key, "value": str(value), "used": str(clamped)},
+                level="warning",
+            )
+        except Exception:
+            pass
+    return clamped
+
+
 def _safe_url(key: str, default: str) -> str:
     """Load a URL from env and validate its scheme (http/https only)."""
     val = _str(key, default)
@@ -200,6 +221,24 @@ def _bool(key: str, default: bool = False) -> bool:
     if not val:
         return default
     return val in ("true", "1", "yes", "on")
+
+
+# Wallet credentials and paths never leave the process through the API.
+_TO_DICT_EXCLUDED = frozenset(
+    {
+        "CHIA_WALLET_CERT",
+        "CHIA_WALLET_KEY",
+        "WALLET_FINGERPRINT",
+        "SPACESCAN_API_KEY",
+        "SAGE_CERT_PATH",
+        "SAGE_KEY_PATH",
+        "SAGE_FINGERPRINT",
+        "SAGE_EXE_PATH",
+        "SAGE_DATA_DIR",
+        "FULL_NODE_CERT_PATH",
+        "FULL_NODE_KEY_PATH",
+    }
+)
 
 
 class Config:
@@ -251,6 +290,27 @@ class Config:
         """Return whether disk-only Setup saves need a bot restart/reload."""
         with self._lock:
             return bool(self._pending_restart_changes)
+
+    def pending_restart_values(self) -> dict:
+        """Disk values of Setup saves that wait for the next bot restart.
+
+        ``{env_key: raw .env string}`` for every key saved through
+        ``update_persisted`` since the last reload; secrets are never
+        included.
+        """
+        with self._lock:
+            keys = set(getattr(self, "_pending_restart_keys", set()) or set())
+            if not keys:
+                return {}
+            try:
+                disk_values = dotenv_values(_ENV_PATH)
+            except Exception:
+                return {}
+        return {
+            key: str(disk_values[key])
+            for key in sorted(keys)
+            if key not in _TO_DICT_EXCLUDED and disk_values.get(key) is not None
+        }
 
     def sage_connection_settings(self) -> tuple[str, str, str, str]:
         """Return the typed Sage RPC and TLS settings used by its adapter."""
@@ -368,6 +428,22 @@ class Config:
         # buy this far below the inner buy.
         self.THIN_MARKET_LADDER_DEPTH_BPS = _decimal(
             "THIN_MARKET_LADDER_DEPTH_BPS", "1000"
+        )
+        # Close the Gap: the narrowest total spread (bps) the inner slots may
+        # reach, and how far a target must move (bps) before it is requoted.
+        # Clamped: a floor <= 0 lets buy meet sell, and a step <= 0 would
+        # requote the inner tier on every cooldown.
+        self.CLOSE_GAP_MIN_SPREAD_BPS = _clamped_decimal(
+            "CLOSE_GAP_MIN_SPREAD_BPS", "100", "10", "5000"
+        )
+        self.CLOSE_GAP_REQUOTE_STEP_BPS = _clamped_decimal(
+            "CLOSE_GAP_REQUOTE_STEP_BPS", "50", "10", "1000"
+        )
+        # Largest single move of a Close the Gap target toward giving value
+        # away (sell down, buy up) per requote; bigger moves are followed in
+        # steps so a bad market reading cannot reprice the book in one go.
+        self.CLOSE_GAP_MAX_STEP_BPS = _clamped_decimal(
+            "CLOSE_GAP_MAX_STEP_BPS", "500", "50", "5000"
         )
         # Operator's starting price (XCH per CAT) for a token with no usable
         # outside book and no price history. 0 = not set.
@@ -1087,6 +1163,9 @@ class Config:
         "THIN_MARKET_MODE",
         "THIN_MARKET_EDGE_STEP_BPS",
         "THIN_MARKET_LADDER_DEPTH_BPS",
+        "CLOSE_GAP_MIN_SPREAD_BPS",
+        "CLOSE_GAP_REQUOTE_STEP_BPS",
+        "CLOSE_GAP_MAX_STEP_BPS",
         "MANUAL_REFERENCE_PRICE",
         "MINIMUM_PROFIT_XCH",
         "EXPECTED_CANCEL_REQUOTES",
@@ -1664,7 +1743,9 @@ class Config:
                 f"SPREAD_BPS={spread} is very low (<10 bps) — nearly zero spread, "
                 f"risk of loss on every round-trip"
             )
-        elif spread > Decimal("5000"):
+        elif spread > Decimal("5000") and not getattr(self, "THIN_MARKET_MODE", False):
+            # Thin-market mode anchors to the outside bid/ask, so a wide
+            # SPREAD_BPS there is expected, not a mistake.
             warnings.append(
                 f"SPREAD_BPS={spread} is very high (>5000 bps) — offers will be "
                 f"far from market price and unlikely to fill"
@@ -1710,7 +1791,10 @@ class Config:
                 f"REQUOTE_BPS={requote} is zero or negative — requoting is effectively "
                 f"disabled (offers will never refresh based on price drift)"
             )
-        elif requote > Decimal("2000"):
+        elif requote > Decimal("2000") and requote >= self.SPREAD_BPS:
+            # A wide requote threshold inside a wider spread is fine (Smart
+            # Settings derives it from the spread); it only risks stale fills
+            # when the price can move past our offers before we requote.
             warnings.append(
                 f"REQUOTE_BPS={requote} is very high (>2000 bps) — requotes will only "
                 f"fire after a 20%+ price move; stale offers may fill at bad prices"
@@ -1822,19 +1906,7 @@ class Config:
 
         Excludes sensitive wallet credentials.
         """
-        excluded = {
-            "CHIA_WALLET_CERT",
-            "CHIA_WALLET_KEY",
-            "WALLET_FINGERPRINT",
-            "SPACESCAN_API_KEY",
-            "SAGE_CERT_PATH",
-            "SAGE_KEY_PATH",
-            "SAGE_FINGERPRINT",
-            "SAGE_EXE_PATH",
-            "SAGE_DATA_DIR",
-            "FULL_NODE_CERT_PATH",
-            "FULL_NODE_KEY_PATH",
-        }
+        excluded = _TO_DICT_EXCLUDED
         result = {}
         for key, value in self.__dict__.items():
             if key.startswith("_") or key in excluded:

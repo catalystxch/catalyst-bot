@@ -5893,10 +5893,15 @@ def cancel_offers_batch(
     *,
     source_coin_ids: Optional[list] = None,
     fee_coin_id: Optional[str] = None,
+    fee_coin_ids: Optional[list] = None,
     _validated_unsigned: Optional[dict] = None,
     _identity_recheck=None,
 ):
     """Cancel multiple Sage offers in one native ``cancel_offers`` transaction.
+
+    The explicit fee is paid either from one ``fee_coin_id`` or, when no
+    single fee-pool coin covers it, from several ``fee_coin_ids`` that are
+    selected together into the same fee spend.  Supplying both is refused.
 
     Sage v0.13 exposes ``offer_ids`` as a single RPC effect.  CATalyst builds,
     signs, and submits that one aggregate bundle itself so the exact transaction
@@ -5953,7 +5958,7 @@ def cancel_offers_batch(
         )
     )
     normalized_source_ids = None
-    normalized_fee_coin_id = None
+    normalized_fee_coin_ids = None
     if source_coin_ids is not None:
         if type(source_coin_ids) is not list:
             return _for_every_member(_unsigned_refusal())
@@ -5967,18 +5972,32 @@ def cancel_offers_batch(
             )
         ):
             return _for_every_member(_unsigned_refusal())
+    if fee_coin_id is not None and fee_coin_ids is not None:
+        return _for_every_member(_unsigned_refusal())
     if fee_coin_id is not None:
-        normalized_fee_coin_id = _canonical_hex(fee_coin_id)
-        if not re.fullmatch(r"[0-9a-f]{64}", normalized_fee_coin_id):
+        normalized_fee_coin_ids = [_canonical_hex(fee_coin_id)]
+    elif fee_coin_ids is not None:
+        if type(fee_coin_ids) is not list or not fee_coin_ids:
             return _for_every_member(_unsigned_refusal())
+        normalized_fee_coin_ids = [_canonical_hex(value) for value in fee_coin_ids]
+    if normalized_fee_coin_ids is not None and (
+        any(
+            not re.fullmatch(r"[0-9a-f]{64}", value)
+            for value in normalized_fee_coin_ids
+        )
+        or len(set(normalized_fee_coin_ids)) != len(normalized_fee_coin_ids)
+    ):
+        return _for_every_member(_unsigned_refusal())
 
     composite_fee = (
         len(unique_trade_ids) > 1
         and resolved_fee > 0
         and normalized_source_ids is not None
-        and normalized_fee_coin_id is not None
+        and normalized_fee_coin_ids is not None
     )
-    if composite_fee and normalized_fee_coin_id in set(normalized_source_ids):
+    if composite_fee and set(normalized_fee_coin_ids).intersection(
+        normalized_source_ids
+    ):
         return _for_every_member(_unsigned_refusal())
     payload = {
         "offer_ids": unique_trade_ids,
@@ -5993,9 +6012,9 @@ def cancel_offers_batch(
         if _validated_unsigned is not None:
             expected_root_ids = list(normalized_source_ids or [])
             if resolved_fee:
-                if normalized_fee_coin_id is None:
+                if normalized_fee_coin_ids is None:
                     return _for_every_member(_unsigned_refusal())
-                expected_root_ids.append(normalized_fee_coin_id)
+                expected_root_ids.extend(normalized_fee_coin_ids)
             core = (
                 {
                     "summary": _validated_unsigned.get("summary"),
@@ -6082,7 +6101,7 @@ def cancel_offers_batch(
             fee_result = _sage_post(
                 "create_transaction",
                 {
-                    "selected_coin_ids": [normalized_fee_coin_id],
+                    "selected_coin_ids": list(normalized_fee_coin_ids),
                     "actions": [{"type": "fee", "amount": str(resolved_fee)}],
                     "auto_submit": False,
                 },
@@ -6093,7 +6112,7 @@ def cancel_offers_batch(
             fee_result = _validate_unsigned_component(
                 fee_result,
                 resolved_fee,
-                [normalized_fee_coin_id],
+                list(normalized_fee_coin_ids),
             )
             if not (
                 type(fee_result) is dict
@@ -6115,7 +6134,7 @@ def cancel_offers_batch(
             result = _validate_unsigned_component(
                 result,
                 resolved_fee,
-                [*normalized_source_ids, normalized_fee_coin_id],
+                [*normalized_source_ids, *normalized_fee_coin_ids],
             )
         result = _submit_coin_spends_if_needed(
             result,

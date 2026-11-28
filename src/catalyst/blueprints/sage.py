@@ -349,6 +349,70 @@ def api_sage_daemon_start():
         return api_server._api_exception(request.path)
 
 
+def _coin_prep_worker_alive() -> bool:
+    proc = getattr(api_server, "_coin_prep_proc", None)
+    return proc is not None and proc.poll() is None
+
+
+@bp.route("/api/sage/restart", methods=["POST"])
+def api_sage_restart():
+    """Close Sage, reopen it with the same wallet, and wait until it answers.
+
+    Classified as a control endpoint: it takes its own mutation-gate permit
+    (made exclusive while Sage is down) rather than the generic before_request
+    permit, so the exclusive fence does not wait on itself. Refuses while the
+    bot runs or while any wallet action is mid-flight. Never submits, cancels
+    or retries a wallet effect.
+    """
+    try:
+        import sage_restart
+
+        result = sage_restart.restart_sage(
+            bot=api_server.bot,
+            ensure_runtime=api_server._ensure_mutation_runtime,
+            settlement_active=api_server.startup_settlement_active,
+            worker_active=_coin_prep_worker_alive,
+            on_success=api_server.clear_balance_snapshot,
+        )
+        payload = {
+            "success": bool(result.get("success")),
+            "message": str(result.get("message") or ""),
+        }
+        if not payload["success"]:
+            payload["error"] = str(result.get("error") or "restart_failed")
+            if result.get("reason"):
+                payload["reason"] = str(result.get("reason"))
+        if payload["success"]:
+            status_code = 200
+        elif result.get("refused") or result.get("error") == "restart_in_progress":
+            payload["refused"] = True
+            status_code = 409
+        else:
+            status_code = 503
+        return jsonify(payload), status_code
+    except Exception:
+        return api_server._api_exception(request.path)
+
+
+@bp.route("/api/sage/restart-status", methods=["GET"])
+def api_sage_restart_status():
+    """Progress of the current or last Sage restart, in plain words."""
+    try:
+        import sage_restart
+
+        status = sage_restart.get_status()
+        return jsonify(
+            {
+                "phase": str(status.get("phase") or "idle"),
+                "message": str(status.get("message") or ""),
+                "in_progress": bool(status.get("in_progress")),
+                "success": status.get("success"),
+            }
+        )
+    except Exception:
+        return api_server._api_exception(request.path)
+
+
 @bp.route("/api/wallet/begin-startup", methods=["POST"])
 def api_wallet_begin_startup():
     """Trigger wallet preload after the user has chosen how to connect.

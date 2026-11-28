@@ -776,6 +776,80 @@ def test_exact_bidirectional_parent_child_lineage_is_required():
     assert allowed.allowed is True
 
 
+def test_never_published_failed_child_does_not_make_parent_claim_ambiguous():
+    """Live 2026-11-18: a refresh child failed creation at 12:30, a retry
+    re-claimed the parent at 20:28, and the parent's cancel was then latched
+    as "parent has an ambiguous child claim" so startup refused to run."""
+
+    parent = record(child_intent_id="intent-child", state=RegistryState.VISIBLE)
+    failed_attempt = record(
+        intent_id="intent-failed",
+        state=RegistryState.TERMINAL,
+        trade_id=None,
+        offer_hash=None,
+        parent_intent_id=parent.intent_id,
+        generation=2,
+    )
+    live_child = record(
+        intent_id="intent-child",
+        state=RegistryState.VISIBLE,
+        parent_intent_id=parent.intent_id,
+        generation=2,
+        trade_id="1" * 64,
+        offer_hash="2" * 64,
+    )
+    allowed = authorize_mutation(
+        RegistrySnapshot((parent, failed_attempt, live_child)),
+        request(MutationKind.CANCEL),
+    )
+    assert allowed.allowed is True
+
+    # A live sibling that the parent does not name remains ambiguous.
+    live_sibling = replace(
+        failed_attempt,
+        state=RegistryState.VISIBLE,
+        sage_trade_id="3" * 64,
+        offer_text_sha256="4" * 64,
+    )
+    denied = authorize_mutation(
+        RegistrySnapshot((parent, live_sibling, live_child)),
+        request(MutationKind.CANCEL),
+    )
+    assert denied.code is AuthorizationCode.INVALID_LINEAGE
+
+
+def test_released_dead_child_does_not_make_a_new_child_claim_ambiguous():
+    """Live 2026-11-24: a published child of the slot-5 parent closed on
+    2026-11-22 and was released (the parent stopped naming it). Today's new
+    child of the same parent made the parent "ambiguous", tripping
+    INVALID_LINEAGE every cycle and freezing the bot for six hours."""
+
+    parent = record(child_intent_id="intent-child", state=RegistryState.VISIBLE)
+    released_dead_child = record(
+        intent_id="intent-dead",
+        state=RegistryState.TERMINAL,
+        trade_id="3" * 64,
+        offer_hash="4" * 64,
+        parent_intent_id=parent.intent_id,
+        generation=2,
+    )
+    new_child = record(
+        intent_id="intent-child",
+        state=RegistryState.VISIBLE,
+        parent_intent_id=parent.intent_id,
+        generation=2,
+        trade_id="1" * 64,
+        offer_hash="2" * 64,
+    )
+
+    allowed = authorize_mutation(
+        RegistrySnapshot((parent, released_dead_child, new_child)),
+        request(MutationKind.CANCEL),
+    )
+
+    assert allowed.allowed is True
+
+
 def test_create_allows_one_exact_prepared_child_before_post_create_binding():
     """The child claims its parent before the reverse edge can be committed."""
 

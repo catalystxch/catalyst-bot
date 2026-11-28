@@ -182,3 +182,35 @@ def test_bot_cancels_via_authoritative_manager_after_discovery_deadline(
         isolated_database.get_offer_intent(intent["intent_id"])["lifecycle_state"]
         == "created"
     )
+
+
+def test_thin_market_does_not_warn_about_an_offer_still_held_unsent(
+    isolated_database, monkeypatch
+):
+    # Live 2026-11-23 11:14: the outbox held new offers while a cancel
+    # confirmed, and the 90-second warning fired before they were ever sent.
+    import bot_loop
+
+    intent, _trade_id, _identity = _created_intent(isolated_database)
+    loop = bot_loop.BotLoop.__new__(bot_loop.BotLoop)
+    loop.offer_manager = SimpleNamespace(cancel_offers=lambda *_a, **_k: {})
+    monkeypatch.setattr(bot_loop.cfg, "CAT_ASSET_ID", intent["asset_id"], raising=False)
+    monkeypatch.setattr(bot_loop.cfg, "THIN_MARKET_MODE", True, raising=False)
+    monkeypatch.setattr(
+        isolated_database,
+        "get_publication_dispatch_started",
+        lambda _publisher, refs: {ref: None for ref in refs},
+    )
+    warnings = []
+    monkeypatch.setattr(
+        bot_loop, "log_event", lambda level, event, *_a, **_k: warnings.append(event)
+    )
+
+    result = loop._reconcile_offer_publication_discovery(
+        dexie_book={"bids": [], "asks": []},
+        splash_offers=[],
+        now=NOW + timedelta(seconds=95),
+    )
+
+    assert result == {"visible": 0, "pending": 1, "cancel_requested": 0}
+    assert "offer_publication_unconfirmed" not in warnings

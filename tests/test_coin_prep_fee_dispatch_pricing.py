@@ -378,9 +378,11 @@ def test_dispatch_claim_read_cannot_create_a_missing_database(tmp_path, monkeypa
     assert not path.exists()
 
 
-def test_new_reserve_designation_is_checked_inside_atomic_hold(
+def test_new_reserve_designation_does_not_block_the_atomic_hold(
     exact_journal, monkeypatch
 ):
+    """A DB 'reserve' designation is top-up fuel the live bot sweeps spare
+    coins into; fee-approved prep keeps the floors by value instead."""
     original = database.reserve_coin_prep_fee_for_dispatch
     coin_id = exact_journal["priced"]["pricing"]["plan"].source_coin_ids[0]
 
@@ -391,6 +393,5 @@ def test_new_reserve_designation_is_checked_inside_atomic_hold(
     monkeypatch.setattr(
         database, "reserve_coin_prep_fee_for_dispatch", designate_then_hold
     )
-    with pytest.raises(ValueError, match="FEE_EFFECT_NOT_DISPATCHABLE"):
-        _reserve(exact_journal)
-    assert utils._counts()["approved_fee_reservations"] == 0
+    _reserve(exact_journal)
+    assert utils._counts()["approved_fee_reservations"] == 1

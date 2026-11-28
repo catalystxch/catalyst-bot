@@ -110,7 +110,7 @@ def test_run_full_preparation_stops_before_complete_banner_on_unsupported_compat
     monkeypatch,
 ):
     fake_coin_manager = types.ModuleType("coin_manager")
-    fake_coin_manager.reclassify_tier_spare_coins = lambda: {}
+    fake_coin_manager.reclassify_tier_spare_coins = lambda **_kwargs: {}
     fake_coin_manager.check_tier_size_drift_standalone = lambda: [
         {
             "side": "cat",

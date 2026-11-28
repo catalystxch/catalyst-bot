@@ -229,6 +229,7 @@ _PRIVATE_READ_ROUTES = frozenset(
         "/api/config/validate",
         "/api/fees/status",
         "/api/fingerprint",
+        "/api/sage/restart-status",
         "/api/wallets/detect",
         "/api/cats",
         "/api/coin-prep/status",
@@ -242,6 +243,7 @@ _PRIVATE_READ_ROUTES = frozenset(
         "/api/bot/state",
         "/api/bot/price",
         "/api/boost/state",
+        "/api/close-gap/state",
         "/api/health/runtime",
         "/api/diagnostics/runtime",
         "/api/diagnostics/api-stats",
@@ -319,6 +321,8 @@ _MUTATING_API_ENDPOINTS = {
     "cat.api_cat_refresh",
     "cat.api_cat_select",
     "cat.api_deposit_advisory_allocate",
+    "close_gap.api_close_gap_resume",
+    "close_gap.api_close_gap_start",
     "coin_prep.api_coin_prep",
     "coin_prep.api_coin_prep_fee_approval",
     "coin_prep.api_coin_prep_fee_preview",
@@ -389,12 +393,17 @@ _CONTROL_WRITE_API_ENDPOINTS = {
     "api_open_data_folder",
     "api_open_external",
     "bot.api_bot_stop",
+    # Risk-reducing, like bot.api_bot_stop: stays usable without the lease.
+    "close_gap.api_close_gap_stop",
     "bot.api_shutdown",
     "coin_prep.api_coin_prep_cancel",
     # Cancel All performs proof-only reconciliation while an earlier cancel
     # is unresolved.  The route acquires a normal mutation permit before it
     # can start any fresh wallet effect.
     "offers.api_cancel_all",
+    # Restart Sage takes its own normal mutation permit and makes it exclusive
+    # while Sage is down; it never starts a wallet effect.
+    "sage.api_sage_restart",
     "system.api_console_toggle",
     "watchdog.api_watchdog_shape_fix_abort",
 }
@@ -450,6 +459,98 @@ def deactivate_wallet_setup_bootstrap() -> None:
     global _wallet_setup_bootstrap_active, _wallet_setup_bootstrap_fingerprint
     _wallet_setup_bootstrap_active = False
     _wallet_setup_bootstrap_fingerprint = None
+
+
+_startup_settlement_lock = threading.Lock()
+_startup_settlement: dict[str, Any] = {"active": False}
+
+
+def _settlement_reason(authorization: Any) -> str:
+    if isinstance(authorization, dict):
+        reason = authorization.get("reason_code")
+        if type(reason) is str and reason.isascii() and len(reason) <= 64:
+            return reason
+    return "DURABLE_STATE_UNAVAILABLE"
+
+
+def _settlement_pending_count(authorization: Any) -> int:
+    counts = (
+        authorization.get("blocker_counts") if isinstance(authorization, dict) else None
+    )
+    if not isinstance(counts, dict):
+        return 0
+    total = 0
+    for value in counts.values():
+        if type(value) is int and value > 0:
+            total += value
+    return min(total, 1_000_000)
+
+
+def begin_startup_settlement(authorization: Any) -> None:
+    """Open the app while startup recovery settles in the background.
+
+    The mutation runtime is not owned yet, so every wallet mutation stays
+    blocked; mutating requests are refused with a clear reason instead of
+    re-running startup recovery on every click.
+    """
+
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    with _startup_settlement_lock:
+        _startup_settlement.clear()
+        _startup_settlement.update(
+            {
+                "active": True,
+                "reason_code": _settlement_reason(authorization),
+                "pending_actions": _settlement_pending_count(authorization),
+                "attempts": 0,
+                "started_at": now,
+                "last_checked_at": now,
+            }
+        )
+    slog(
+        "SAFETY",
+        "App opened while startup safety recovery settles in the background",
+        {"reason_code": _settlement_reason(authorization)},
+        level="info",
+    )
+
+
+def update_startup_settlement(authorization: Any) -> None:
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    with _startup_settlement_lock:
+        if not _startup_settlement.get("active"):
+            return
+        _startup_settlement["reason_code"] = _settlement_reason(authorization)
+        _startup_settlement["pending_actions"] = _settlement_pending_count(
+            authorization
+        )
+        _startup_settlement["attempts"] = (
+            int(_startup_settlement.get("attempts", 0)) + 1
+        )
+        _startup_settlement["last_checked_at"] = now
+
+
+def complete_startup_settlement(authorization: Any) -> None:
+    with _startup_settlement_lock:
+        was_active = bool(_startup_settlement.get("active"))
+        _startup_settlement.clear()
+        _startup_settlement["active"] = False
+    if was_active:
+        log_event(
+            "success",
+            "startup_settlement_complete",
+            "Unfinished wallet actions confirmed; trading is available again",
+        )
+
+
+def startup_settlement_active() -> bool:
+    with _startup_settlement_lock:
+        return bool(_startup_settlement.get("active"))
+
+
+def startup_settlement_status() -> dict[str, Any]:
+    with _startup_settlement_lock:
+        return dict(_startup_settlement)
 
 
 def activate_wallet_setup_bootstrap(startup_authorization: Any) -> bool:
@@ -2104,14 +2205,18 @@ def _mutation_stop_handler(reason_code: str) -> None:
     try:
         if current_bot.is_running():
             defer_reader = getattr(current_bot, "can_defer_mutation_safety_stop", None)
-            if reason_code == "UNRESOLVED_OPERATIONS" and callable(defer_reader):
+            if reason_code in {
+                "UNRESOLVED_OPERATIONS",
+                "COIN_PREP_EFFECT_UNKNOWN",
+                "WALLET_EFFECT_SUBMITTED_UNRECONCILED",
+            } and callable(defer_reader):
                 try:
                     if defer_reader(reason_code) is True:
                         slog(
                             "SAFETY",
                             "Bot cancel settlement remains read-only pending exact proof",
                             {"reason_code": reason_code},
-                            level="warning",
+                            level="info",
                         )
                         return
                 except Exception:
@@ -2844,7 +2949,19 @@ def initialize_mutation_runtime(
                     acquire_lease=True,
                 )
                 _mutation_runtime.register_stop_handler(_mutation_stop_handler)
-            except Exception:
+            except Exception as exc:
+                import traceback
+
+                slog(
+                    "SAFETY",
+                    "Startup recovery check raised; startup stays blocked",
+                    {
+                        "check": checks[-1]["name"] if checks else None,
+                        "error": f"{type(exc).__name__}: {exc}",
+                        "traceback": traceback.format_exc()[-4000:],
+                    },
+                    level="warn",
+                )
                 result = _blocked_startup_recovery_status(
                     "DURABLE_STATE_UNAVAILABLE",
                     checks[-1]["name"] if checks else "startup_recovery",
@@ -4103,6 +4220,15 @@ def enforce_local_runtime_guard():
         ) and _write_endpoint_requires_mutation(endpoint)
         if wallet_setup_bootstrap_allows(f"api:{endpoint}"):
             requires_mutation = False
+        if (
+            startup_settlement_active()
+            and f"api:{endpoint}" in _WALLET_SETUP_BOOTSTRAP_OPERATIONS
+        ):
+            # Settlement must read the wallet to confirm unfinished actions,
+            # so connecting Sage cannot wait for settlement (live 2026-11-20:
+            # "Failed to start Sage: mutation_gate_blocked"). These setup
+            # calls never trade or move coins.
+            requires_mutation = False
         if endpoint == "bot.api_shutdown":
             try:
                 requires_mutation = bool(
@@ -4110,6 +4236,19 @@ def enforce_local_runtime_guard():
                 )
             except Exception:
                 requires_mutation = False
+        if requires_mutation and startup_settlement_active():
+            return jsonify(
+                {
+                    "success": False,
+                    "error": "mutation_gate_blocked",
+                    "reason": "STARTUP_CONFIRMING",
+                    "message": (
+                        "CATalyst is still confirming unfinished wallet actions "
+                        "from the last session. This unlocks automatically."
+                    ),
+                    "operation": f"api:{endpoint}",
+                }
+            ), 423
         if requires_mutation:
             _ensure_mutation_runtime()
             operation = f"api:{endpoint}"
@@ -5098,6 +5237,7 @@ def _reset_fresh_run_session(
     cancel_open_offers: bool = False,
     preserve_history: bool = False,
     reason: str = "fresh_start",
+    keep_fill_history: bool = False,
 ) -> Dict:
     """Reset session-facing bot state.
 
@@ -5114,6 +5254,14 @@ def _reset_fresh_run_session(
         Coin prep can still request coin and offer cleanup, but the same
         authority guard preserves every protected row and lock. This is the
         default Prepare Coins flow.
+
+    * ``keep_fill_history=True`` (the UI's "Start Fresh"):
+        A fresh run that explicitly keeps the durable fill and round-trip
+        history instead of asking to delete it. Authoritative fills can
+        never be deleted, so the broad request above always fails closed
+        once a wallet has traded. This mode still resets the run's runtime
+        state, but keeps the position baseline because the fills behind it
+        are kept. The response reports ``fill_history_kept``.
     """
     global _run_history_cutoff, _session_start_time
 
@@ -5132,9 +5280,12 @@ def _reset_fresh_run_session(
         "inventory_cleared": False,
     }
 
+    clear_history = not preserve_history and not keep_fill_history
+    if keep_fill_history:
+        summary["fill_history_kept"] = True
     db_summary = guarded_reset_authoritative_state(
-        clear_fills=not preserve_history,
-        clear_round_trips=not preserve_history,
+        clear_fills=clear_history,
+        clear_round_trips=clear_history,
         clear_coins=clear_coins,
         cancel_open_offers=cancel_open_offers,
         clear_price_history=clear_price_history,
@@ -5155,7 +5306,7 @@ def _reset_fresh_run_session(
         cfg.RUN_HISTORY_CUTOFF = reset_at
         _session_start_time = reset_at
 
-    if not preserve_history and bot and getattr(bot, "risk_manager", None):
+    if clear_history and bot and getattr(bot, "risk_manager", None):
         # Only zero the position baseline on a full reset. A coin-prep
         # re-run doesn't change the on-chain position, so the accumulated
         # net_position_cat must remain intact (otherwise the next cycle
@@ -6565,6 +6716,7 @@ from blueprints.boost import (
     api_boost_deactivate,
     api_boost_state,
 )
+from blueprints.close_gap import bp as _close_gap_bp
 from blueprints.session import (
     bp as _session_bp,
     api_session_fresh_start,
@@ -6616,6 +6768,8 @@ from blueprints.sage import (
     api_sage_set_fingerprint,
     api_sage_cert_candidates,
     api_sage_setup_certs,
+    api_sage_restart,
+    api_sage_restart_status,
 )
 from blueprints.cat import (
     bp as _cat_bp,
@@ -6719,6 +6873,7 @@ app.register_blueprint(_diagnostics_bp)
 app.register_blueprint(_superlog_bp)
 app.register_blueprint(_watchdog_bp)
 app.register_blueprint(_boost_bp)
+app.register_blueprint(_close_gap_bp)
 app.register_blueprint(_session_bp)
 app.register_blueprint(_system_bp)
 app.register_blueprint(_spacescan_bp)

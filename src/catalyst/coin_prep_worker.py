@@ -2262,16 +2262,9 @@ class CoinPrepWorker:
 
         from coin_prep_batch_plan import CoinSnapshot, SelectableCoin
 
-        reserve_protected = set()
-        if self._db_ready:
-            for wallet_type in ("xch", "cat"):
-                for coin in get_reserve_coins(wallet_type) or []:
-                    try:
-                        reserve_protected.add(
-                            self._canonical_coin_id(coin.get("coin_id"))
-                        )
-                    except (TypeError, ValueError):
-                        continue
+        # DB 'reserve' designations are top-up pool fuel, not a permanent
+        # reserve: the planner keeps the configured floors unspent by value.
+        # Only reconciliation-protected coins are withheld below.
         snapshot = []
         for asset, wallet_id in (
             ("xch", self.xch_wallet_id),
@@ -2321,21 +2314,16 @@ class CoinPrepWorker:
                     return None
                 if coin_id in reconciliation_protected:
                     continue
-                is_protected = coin_id in reserve_protected
                 cohort = cohorts.get(amount, [])
-                reusable = cohort.pop(0) if cohort and not is_protected else None
+                reusable = cohort.pop(0) if cohort else None
                 snapshot.append(
                     SelectableCoin(
                         asset=asset,
                         coin_id=coin_id,
                         amount_mojos=amount,
-                        purpose=(
-                            "reserve"
-                            if is_protected
-                            else (reusable.purpose if reusable else "")
-                        ),
+                        purpose=reusable.purpose if reusable else "",
                         selectable=True,
-                        protected=is_protected,
+                        protected=False,
                     )
                 )
         return CoinSnapshot(tuple(snapshot))
@@ -2433,6 +2421,13 @@ class CoinPrepWorker:
             or priced_batch["receive_address"] != address
         ):
             raise ValueError("FEE_DISPATCH_PLAN_MISMATCH")
+        # The mempool rejects an over-cap bundle after relay, which would
+        # strand prep mid-way. Refuse before any effect claim, hold or signing.
+        from coin_prep_fee_pricing import MAX_PREP_TRANSACTION_COST
+
+        cost = (pricing.get("inspection") or {}).get("cost")
+        if type(cost) is not int or not 0 < cost <= MAX_PREP_TRANSACTION_COST:
+            raise ValueError("FEE_PREP_COST_CAP_EXCEEDED")
         fee_coin_ids = [plan.fee_source_id] if plan.fee_source_id else []
         # Neither the worker's independently sized tiers nor a CLI/env asset
         # override may replace the canonical economic contract confirmed in UI.
@@ -9657,8 +9652,14 @@ class CoinPrepWorker:
                 next_progress_log_s += 30
         return None
 
-    def _recover_coin_prep_operations_read_only(self, observer) -> bool:
-        """Resolve PREPARED/effect-unknown rows by observation, never replay."""
+    def _recover_coin_prep_operations_read_only(
+        self, observer, *, only_operation_id: str | None = None
+    ) -> bool:
+        """Resolve PREPARED/effect-unknown rows by observation, never replay.
+
+        ``only_operation_id`` limits recovery to one operation the caller owns,
+        so a concurrent PREPARED row about to dispatch is never touched.
+        """
 
         if not callable(observer):
             raise TypeError("coin prep recovery observer must be callable")
@@ -9667,6 +9668,12 @@ class CoinPrepWorker:
         except Exception as exc:
             self.log(f"Coin prep recovery inventory unavailable: {exc}")
             return False
+        if only_operation_id is not None:
+            operations = [
+                op for op in operations if op.get("operation_id") == only_operation_id
+            ]
+            if not operations:
+                return False
         all_confirmed = True
         for operation in operations:
             try:
@@ -9770,8 +9777,17 @@ class CoinPrepWorker:
         except Exception:
             return None
 
-    def _observe_recoverable_coin_prep_operation(self, operation: dict):
-        """Build exact outputs from a complete pre/post owned-coin difference."""
+    def _observe_recoverable_coin_prep_operation(
+        self, operation: dict, *, never_dispatched: bool = False
+    ):
+        """Build exact outputs from a complete pre/post owned-coin difference.
+
+        ``never_dispatched`` is set only by the caller that prepared the
+        operation and saw its authority recheck fail before dispatch. Its
+        exact inputs being selectable then proves no effect, whatever other
+        transactions are pending; the database still requires the claim to
+        have no dispatch row before it accepts the proof.
+        """
 
         try:
             target = json.loads(operation["target_contract_json"])
@@ -9834,10 +9850,16 @@ class CoinPrepWorker:
                 if target["wallet_type"] == "xch"
                 else self._get_sage_selectable_coin_ids_for_recovery(self.xch_wallet_id)
             )
-            if (
+            no_effect_eligible = (
+                never_dispatched
+                and operation.get("outcome") in {"PREPARED", "SUBMITTED_UNKNOWN"}
+            ) or (
                 operation.get("outcome") == "SUBMITTED_UNKNOWN"
                 and type(pending) is list
                 and not pending
+            )
+            if (
+                no_effect_eligible
                 and target_selectable is not None
                 and fee_selectable is not None
                 and source_ids.issubset(target_selectable)
@@ -10390,7 +10412,10 @@ class CoinPrepWorker:
             try:
                 from coin_manager import reclassify_tier_spare_coins
 
-                _moved = reclassify_tier_spare_coins() or {}
+                # Never promote oversized coins to 'reserve' here: that is
+                # top-up fuel for the live bot, not a prep reserve, and the
+                # approved prep honours the configured floors by value.
+                _moved = reclassify_tier_spare_coins(promote_reserve=False) or {}
                 _changed = int(_moved.get("reclassified", 0)) + int(
                     _moved.get("to_dust", 0)
                 )
@@ -11652,9 +11677,7 @@ def _recover_legacy_sage_consolidation(worker: CoinPrepWorker) -> bool:
         return False
 
 
-def recover_coin_prep_operations_at_startup() -> bool:
-    """Resolve prior prep effects from exact wallet observations, never replay."""
-
+def _read_only_recovery_worker() -> "CoinPrepWorker":
     worker = CoinPrepWorker.__new__(CoinPrepWorker)
     worker.wallet_type = os.getenv("WALLET_TYPE", "sage").lower().strip()
     worker.is_sage = worker.wallet_type == "sage"
@@ -11675,6 +11698,39 @@ def recover_coin_prep_operations_at_startup() -> bool:
 
     worker.log = _recovery_log
     worker.update_status = lambda *_args, **_kwargs: None
+    return worker
+
+
+def recover_never_dispatched_coin_prep_operation(operation_id: str) -> bool:
+    """Prove one aborted, never-dispatched top-up had no wallet effect.
+
+    Called by the thread that prepared the operation after its authority
+    recheck failed before dispatch (live 2026-11-22 20:53: the retained claim
+    stopped the bot until a restart ran this same read-only proof).
+    """
+
+    try:
+        worker = _read_only_recovery_worker()
+        return worker._recover_coin_prep_operations_read_only(
+            lambda operation: worker._observe_recoverable_coin_prep_operation(
+                operation, never_dispatched=True
+            ),
+            only_operation_id=str(operation_id),
+        )
+    except Exception as exc:
+        slog(
+            "COIN_PREP",
+            "Aborted top-up no-effect proof remained unresolved",
+            {"error_type": type(exc).__name__},
+            level="warning",
+        )
+        return False
+
+
+def recover_coin_prep_operations_at_startup() -> bool:
+    """Resolve prior prep effects from exact wallet observations, never replay."""
+
+    worker = _read_only_recovery_worker()
     legacy_recovered = _recover_legacy_sage_consolidation(worker)
     try:
         if not get_recoverable_coin_prep_operations():

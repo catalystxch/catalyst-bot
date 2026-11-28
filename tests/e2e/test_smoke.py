@@ -423,6 +423,43 @@ def test_resolved_market_confidence_is_not_shown_as_still_gathering(page):
     )
 
 
+@pytest.mark.parametrize(
+    ("state", "badge_class"),
+    [
+        ("GREEN", "v4-data-strip-badge--muted"),
+        ("AMBER", "v4-data-strip-badge--warn"),
+        ("RED", "v4-data-strip-badge--danger"),
+    ],
+)
+def test_confidence_reason_badge_warns_only_when_confidence_is_degraded(
+    page, state, badge_class
+):
+    """GREEN with normal depth filtering must not look like a warning (live 2026-11-26)."""
+    gui = Path(__file__).resolve().parents[2] / "bot_gui.html"
+    page.goto(gui.as_uri(), wait_until="domcontentloaded")
+
+    classes = page.evaluate(
+        """state => {
+            window.renderMarketConfidence({
+                confidence: {state, reason_codes: ['out_of_range_depth_excluded']},
+                evidence: {source_ids: []},
+                providers: {},
+                metrics: {},
+            });
+            return [...document.getElementById('marketConfidenceReasons').classList];
+        }""",
+        state,
+    )
+
+    assert badge_class in classes
+    others = {
+        "v4-data-strip-badge--muted",
+        "v4-data-strip-badge--warn",
+        "v4-data-strip-badge--danger",
+    } - {badge_class}
+    assert not others.intersection(classes)
+
+
 def test_stale_market_confidence_shows_evidence_date_and_time(page):
     """An old safety snapshot must not look current because only its clock is shown."""
     gui = Path(__file__).resolve().parents[2] / "bot_gui.html"
@@ -3626,3 +3663,151 @@ def test_no_console_errors_on_initial_load(app_page):
         f"Unexpected JS console errors: {real_errors}; "
         f"client errors: {client_errors}; server errors: {server_errors}"
     )
+
+
+def test_stale_start_safety_shows_recheck_button_that_restores_start(page):
+    """A lapsed 30s safety window offers Re-check now, which pulls a fresh status."""
+    gui = Path(__file__).resolve().parents[2] / "bot_gui.html"
+    page.goto(gui.as_uri(), wait_until="domcontentloaded")
+
+    result = page.evaluate(
+        """async () => {
+            const safety = (observed) => ({
+                allowed: true,
+                reason_code: '',
+                lease: {active: true, owned_by_this_run: true},
+                recovery: {freshness: {
+                    valid: true,
+                    age_seconds: 0,
+                    max_age_seconds: SAFETY_DIAGNOSTICS_MAX_AGE_SECONDS,
+                    provenance: 'live_gate_and_durable_snapshot',
+                    observed_at_utc: observed,
+                }},
+            });
+            const stale = new Date(Date.now() - 120000).toISOString();
+            bot_state = {running: false, runtime_safety: safety(stale)};
+            let calls = 0;
+            fetchStatus = async () => {
+                calls += 1;
+                bot_state = {running: false, runtime_safety: safety(new Date().toISOString())};
+                return bot_state;
+            };
+            updateStartupChecklist(bot_state);
+            const btn = document.getElementById('startupSafetyRecheckBtn');
+            const before = {
+                hidden: btn.hidden,
+                detail: document.getElementById('startupStepStartDetail').textContent,
+                allowed: getStartSafetyState().allowed,
+            };
+            btn.click();
+            await new Promise(r => setTimeout(r, 50));
+            return {
+                before,
+                calls,
+                afterHidden: btn.hidden,
+                afterAllowed: getStartSafetyState().allowed,
+                afterLabel: btn.textContent,
+            };
+        }"""
+    )
+
+    assert result["before"]["allowed"] is False
+    assert result["before"]["hidden"] is False
+    assert "Re-check now" in result["before"]["detail"]
+    assert result["calls"] == 1
+    assert result["afterAllowed"] is True
+    assert result["afterHidden"] is True
+    assert "Re-check now" in result["afterLabel"]
+
+
+def test_start_safety_expiry_timer_fetches_fresh_status(page):
+    """When readiness lapses, the page re-checks itself instead of waiting for the poll."""
+    gui = Path(__file__).resolve().parents[2] / "bot_gui.html"
+    page.goto(gui.as_uri(), wait_until="domcontentloaded")
+
+    calls = page.evaluate(
+        """async () => {
+            const observed = new Date(
+                Date.now() - (SAFETY_DIAGNOSTICS_MAX_AGE_SECONDS * 1000) + 100
+            ).toISOString();
+            bot_state = {running: false, runtime_safety: {
+                allowed: true,
+                reason_code: '',
+                lease: {active: true, owned_by_this_run: true},
+                recovery: {freshness: {
+                    valid: true,
+                    age_seconds: 0,
+                    max_age_seconds: SAFETY_DIAGNOSTICS_MAX_AGE_SECONDS,
+                    provenance: 'live_gate_and_durable_snapshot',
+                    observed_at_utc: observed,
+                }},
+            }};
+            let calls = 0;
+            fetchStatus = async () => { calls += 1; return null; };
+            _startSafetyLastAutoRecheckMs = 0;
+            updateStartupChecklist(bot_state);
+            await new Promise(r => setTimeout(r, 400));
+            return calls;
+        }"""
+    )
+
+    assert calls >= 1
+
+
+def _stale_then_fresh_start_safety_script(fresh_after_recheck):
+    return """async () => {
+            const safety = (observed) => ({
+                allowed: true,
+                reason_code: '',
+                lease: {active: true, owned_by_this_run: true},
+                recovery: {freshness: {
+                    valid: true,
+                    age_seconds: 0,
+                    max_age_seconds: SAFETY_DIAGNOSTICS_MAX_AGE_SECONDS,
+                    provenance: 'live_gate_and_durable_snapshot',
+                    observed_at_utc: observed,
+                }},
+            });
+            const stale = new Date(Date.now() - 120000).toISOString();
+            bot_state = {running: false, runtime_safety: safety(stale)};
+            const freshAfter = %s;
+            let calls = 0;
+            fetchStatus = async () => {
+                calls += 1;
+                bot_state = {running: false, runtime_safety: safety(
+                    freshAfter ? new Date().toISOString() : stale)};
+                return bot_state;
+            };
+            const toasts = [];
+            showToast = (message, kind) => { toasts.push(String(message)); };
+            // No wallet_id: a start that passes the safety gate stops at the
+            // very next guard, which proves the gate let it through.
+            currentCAT = {asset_id: 'ab'.repeat(32)};
+            _resumeSessionNeedsVerification = false;
+            await startBot();
+            return {calls, toasts};
+        }""" % ("true" if fresh_after_recheck else "false")
+
+
+def test_start_bot_runs_a_fresh_safety_check_and_continues(page):
+    """Pressing Start on a lapsed safety window re-checks instead of refusing."""
+    gui = Path(__file__).resolve().parents[2] / "bot_gui.html"
+    page.goto(gui.as_uri(), wait_until="domcontentloaded")
+
+    result = page.evaluate(_stale_then_fresh_start_safety_script(True))
+
+    assert result["calls"] == 1
+    assert any("fresh safety check" in t for t in result["toasts"])
+    assert not any("Start blocked" in t for t in result["toasts"])
+    assert any("select a CAT" in t for t in result["toasts"])
+
+
+def test_start_bot_still_refuses_when_the_fresh_check_fails(page):
+    gui = Path(__file__).resolve().parents[2] / "bot_gui.html"
+    page.goto(gui.as_uri(), wait_until="domcontentloaded")
+
+    result = page.evaluate(_stale_then_fresh_start_safety_script(False))
+
+    assert result["calls"] == 1
+    assert any("Start blocked" in t for t in result["toasts"])
+    assert not any("select a CAT" in t for t in result["toasts"])

@@ -320,3 +320,28 @@ class FillPnlMatchingTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SellFirstPairingTests(unittest.TestCase):
+    """Live 2026-11-20: a buy at 19:25 was paired with sells from the day
+    before; the authority only records buy-then-sell, so every pass logged
+    round_trip_match_failed."""
+
+    def test_buy_after_sell_is_not_proposed(self):
+        import fill_tracker
+
+        buy = {"filled_at": "2026-11-20T19:25:08.000000Z"}
+        sell = {"filled_at": "2026-11-19T12:23:08.000000Z"}
+        self.assertFalse(fill_tracker._fill_precedes(buy, sell))
+        self.assertTrue(
+            fill_tracker._fill_precedes(
+                sell | {}, {"filled_at": "2026-11-21T00:00:00Z"}
+            )
+        )
+
+    def test_unknown_times_leave_the_decision_to_the_authority(self):
+        import fill_tracker
+
+        self.assertTrue(
+            fill_tracker._fill_precedes({}, {"filled_at": "2026-11-19T00:00:00Z"})
+        )

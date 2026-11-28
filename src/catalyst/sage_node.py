@@ -44,6 +44,9 @@ _node_status_cache_time: float = 0
 _NODE_STATUS_CACHE_MAX_AGE = 15  # seconds — serve cached data if fresh enough
 _preload_thread: Optional[threading.Thread] = None
 _preload_running = False
+# PID of the Sage process CATalyst itself launched (None if Sage was opened
+# by the user). Used by sage_restart on platforms without image-name kill.
+_launched_sage_pid: Optional[int] = None
 MIN_SUPPORTED_SAGE_VERSION = "0.12.9"
 
 # Fingerprint selection state
@@ -433,6 +436,17 @@ def trigger_start(fingerprint: str) -> Dict:
     }
 
 
+_SAGE_LOGIN_CONNECT_ATTEMPTS = 6
+_SAGE_LOGIN_CONNECT_RETRY_SECONDS = 5
+
+
+def _is_sage_connection_error(result) -> bool:
+    if not isinstance(result, dict):
+        return False
+    code = result.get("error_code") or result.get("error")
+    return code == "SAGE_CONNECTION_ERROR"
+
+
 def _log_in_fingerprint(fingerprint: str) -> bool:
     """Log in to a specific fingerprint via wallet RPC.
 
@@ -470,11 +484,17 @@ def _log_in_fingerprint(fingerprint: str) -> bool:
             try:
                 from wallet import sage_login
 
-                login_result = sage_login(int(fingerprint))
-                success = login_result is True or (
-                    isinstance(login_result, dict)
-                    and login_result.get("success") is True
-                )
+                # Sage's RPC can still be coming up right after it reports
+                # started; a connection error then is not a real failure.
+                for _attempt in range(_SAGE_LOGIN_CONNECT_ATTEMPTS):
+                    login_result = sage_login(int(fingerprint))
+                    success = login_result is True or (
+                        isinstance(login_result, dict)
+                        and login_result.get("success") is True
+                    )
+                    if success or not _is_sage_connection_error(login_result):
+                        break
+                    time.sleep(_SAGE_LOGIN_CONNECT_RETRY_SECONDS)
                 if success:
                     with _phase_lock:
                         _sage_startup_phase = (
@@ -1897,6 +1917,8 @@ def _launch_sage_exe(exe_path: str) -> bool:
         else:
             proc = subprocess.Popen([exe_path])
 
+        global _launched_sage_pid
+        _launched_sage_pid = proc.pid
         print(
             f"[Sage] Launched {os.path.basename(exe_path)} (PID {proc.pid})", flush=True
         )

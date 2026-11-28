@@ -21,6 +21,7 @@ import hashlib
 import inspect
 import json
 import os
+import sys
 import threading
 import time
 from dotenv import load_dotenv
@@ -1087,9 +1088,17 @@ def validate_runtime_target_fingerprint(target) -> dict:
     try:
         runtime = mutation_gate.current_runtime()
         if runtime is None:
-            raise mutation_gate.MutationBlocked(
-                "MUTATION_RUNTIME_NOT_INITIALIZED", operation
+            # While startup settles there is no runtime yet; say so plainly
+            # so the page waits and retries instead of reporting an
+            # "identity safety check" failure (live 2026-11-20).
+            api = sys.modules.get("api_server")
+            settling = getattr(api, "startup_settlement_active", None)
+            reason = (
+                "STARTUP_CONFIRMING"
+                if callable(settling) and settling()
+                else "MUTATION_RUNTIME_NOT_INITIALIZED"
             )
+            raise mutation_gate.MutationBlocked(reason, operation)
         binding = runtime.require_wallet_identity_authority(operation)
         _require_bound_target_fingerprint(target, binding, operation)
         return {"success": True, "reason": "identity_target_verified"}
@@ -1517,6 +1526,7 @@ def cancel_offers_batch(
     *,
     source_coin_ids: list = None,
     fee_coin_id: str = None,
+    fee_coin_ids: list = None,
     _validated_unsigned: dict = None,
     _cancel_continuation=None,
     _cancel_operation_id: str = None,
@@ -1557,6 +1567,10 @@ def cancel_offers_batch(
             "source_coin_ids": source_coin_ids,
             "fee_coin_id": fee_coin_id,
         }
+        # Several fee-pool coins fund one v2 cohort.  The single-coin v1 call
+        # shape is left byte-for-byte unchanged for older adapters.
+        if fee_coin_ids is not None:
+            callback_kwargs["fee_coin_ids"] = fee_coin_ids
         if _validated_unsigned is not None:
             callback_kwargs["_validated_unsigned"] = _validated_unsigned
         return _run_offer_operation_continuation(

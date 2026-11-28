@@ -993,8 +993,9 @@ def _api_cancel_all_locked():
                 try:
                     # A stopped bot has no cycle to refresh its in-memory fee
                     # pool.  Refresh from Sage immediately before planning so
-                    # Cancel All can use one native bulk transaction with one
-                    # explicitly reserved fee coin instead of silently falling
+                    # Cancel All can use one native bulk transaction funded by
+                    # explicitly reserved fee coins (several combined when no
+                    # single coin covers the fee) instead of silently falling
                     # back to serial cancellation.
                     coin_manager = getattr(bot, "coin_manager", None)
                     refresh_fee_pool = getattr(

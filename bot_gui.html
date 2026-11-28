@@ -1620,6 +1620,7 @@
         .v4-data-strip-badge--danger { background: rgba(239,68,68,0.15); color: var(--status-danger); }
         .v4-data-strip-badge--warn   { background: rgba(251,191,36,0.15); color: var(--status-warning); }
         .v4-data-strip-badge--violet { background: rgba(139,92,246,0.15); color: var(--violet-300); }
+        .v4-data-strip-badge--muted  { background: rgba(148,163,184,0.12); color: var(--slate-400); }
         .v4-data-strip-last {
             color: var(--text-tertiary);
             font-size: 10px;
@@ -1985,6 +1986,12 @@
             font-size: var(--text-xs);
             line-height: 1.58;
             color: var(--text-secondary);
+        }
+        .dashboard-startup-recheck-btn {
+            margin-top: 8px;
+        }
+        .dashboard-startup-recheck-btn[hidden] {
+            display: none;
         }
         .dashboard-startup-step.is-ready {
             border-color: rgba(16,185,129,0.28);
@@ -4847,6 +4854,52 @@
         }
 
 /* Wallet sync health indicator */
+        .sage-restart-btn {
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+            padding: 4px 10px;
+            border-radius: 6px;
+            font-size: var(--text-xs);
+            font-weight: 600;
+            background: rgba(148,163,184,0.1);
+            color: var(--text-secondary);
+            border: 1px solid rgba(148,163,184,0.2);
+            cursor: pointer;
+            transition: border-color 0.2s, background 0.2s;
+        }
+        .sage-restart-btn:hover:not(:disabled) {
+            border-color: rgba(59,130,246,0.5);
+            background: rgba(59,130,246,0.08);
+        }
+        .sage-restart-btn:disabled { cursor: progress; opacity: 0.75; }
+        .sage-not-responding {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 4px 10px;
+            border-radius: 6px;
+            font-size: var(--text-xs);
+            font-weight: 600;
+            background: rgba(59,130,246,0.1);
+            color: var(--text-secondary);
+            border: 1px solid rgba(59,130,246,0.3);
+        }
+        .sage-not-responding[hidden] { display: none; }
+        .sage-not-responding.is-persistent {
+            background: rgba(245,158,11,0.12);
+            border-color: rgba(245,158,11,0.4);
+            color: var(--warning-300);
+        }
+        .sage-not-responding button {
+            background: none;
+            border: none;
+            padding: 0;
+            color: inherit;
+            font: inherit;
+            text-decoration: underline;
+            cursor: pointer;
+        }
         .sync-indicator {
             display: inline-flex;
             align-items: center;
@@ -5904,6 +5957,55 @@
             justify-content: flex-end;
             min-width: 180px;
         }
+        /* Close the Gap uses the same visual language as the Live Controls
+           sliders: uppercase title, centred value, pill actions. */
+        .lc-manual-panel.cg-panel {
+            flex-direction: column;
+            align-items: stretch;
+            justify-content: flex-start;
+            gap: 0;
+            padding: 16px 0 0;
+            border: 0;
+            border-top: 1px solid rgba(255,255,255,0.08);
+            border-radius: 0;
+            background: none;
+        }
+        .cg-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+        .cg-head .lc-slider-title { margin-bottom: 0; }
+        .cg-chip {
+            font-size: 0.68em; font-weight: 700; letter-spacing: 0.6px; text-transform: uppercase;
+            padding: 3px 10px; border-radius: 999px;
+            background: rgba(148, 163, 184, 0.12);
+            border: 1px solid rgba(148, 163, 184, 0.24); color: rgba(226, 232, 240, 0.88);
+        }
+        .cg-chip[data-state="running"] { background: rgba(134, 239, 172, 0.14); border-color: rgba(134, 239, 172, 0.32); color: #bbf7d0; }
+        .cg-chip[data-state="holding"] { background: rgba(125, 211, 252, 0.12); border-color: rgba(125, 211, 252, 0.3); color: var(--info-300); }
+        .cg-chip[data-state="paused"] { background: rgba(251, 191, 36, 0.12); border-color: rgba(251, 191, 36, 0.3); color: var(--status-warning); }
+        .cg-controls {
+            display: flex; justify-content: center; align-items: center;
+            flex-wrap: wrap; gap: 10px; margin-top: 12px;
+        }
+        .cg-field-label {
+            font-size: 0.68em; text-transform: uppercase; letter-spacing: 0.8px;
+            color: rgba(255,255,255,0.5); font-weight: 700;
+        }
+        .cg-select, .cg-hours {
+            background: rgba(255,255,255,0.06);
+            border: 1px solid rgba(255,255,255,0.12);
+            border-radius: 999px;
+            color: rgba(255,255,255,0.9);
+            font-size: 0.78em;
+            padding: 6px 12px;
+        }
+        .cg-hours { width: 90px; }
+        .cg-controls .btn[hidden], .cg-controls input[hidden] { display: none !important; }
+        .cg-progress { display: flex; align-items: center; gap: 10px; margin-top: 14px; }
+        .cg-bar { flex: 1; min-width: 120px; height: 6px; border-radius: 3px; background: rgba(255,255,255,0.12); overflow: hidden; }
+        .cg-bar-fill { height: 100%; width: 0; background: var(--info-300); transition: width 0.4s; }
+        .cg-progress-text { font-size: 0.72em; color: rgba(255,255,255,0.5); font-family: var(--font-mono); white-space: nowrap; }
+        .cg-panel .lc-slider-val:empty, .cg-panel .lc-slider-preview:empty { display: none; }
+        /* Notes here are warnings and pause reasons, not "applied" confirmations. */
+        .cg-panel .lc-slider-status { color: rgba(255,255,255,0.72); }
         @media (max-width: 1000px) {
             .lc-manual-panel {
                 flex-direction: column;
@@ -9123,6 +9225,7 @@
                                     <div>
                                         <div class="dashboard-startup-step-title">Start</div>
                                         <div class="dashboard-startup-step-detail" id="startupStepStartDetail">Complete the steps above to enable Start Bot.</div>
+                                        <button type="button" class="btn btn-secondary btn-sm dashboard-startup-recheck-btn" id="startupSafetyRecheckBtn" data-action="recheck-start-safety" hidden>↻ Re-check now</button>
                                     </div>
                                 </div>
                                 <div class="dashboard-startup-cta" id="startupReadyCta">
@@ -9192,6 +9295,8 @@
                                 <span id="walletTypeIcon">⚡</span>
                                 <span id="walletTypeLabel">Sage</span>
                             </div>
+                            <span id="sageNotRespondingHint" class="sage-not-responding" role="status" hidden>Sage is not responding — <button type="button" data-action="restart-sage">Restart Sage</button></span>
+                            <button type="button" id="restartSageBtn" class="sage-restart-btn" data-action="restart-sage" title="Close Sage and open it again with the same wallet. Stop the bot first.">↻ <span id="restartSageLabel">Restart Sage</span></button>
                             <button type="button" id="fingerprintDisplay" aria-label="Change wallet fingerprint" onclick="showWalletPickerModal()" style="display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px; border-radius: 6px; font-family: var(--font-mono); font-size: var(--text-xs); font-weight: 600; background: rgba(148,163,184,0.1); color: var(--text-tertiary); border: 1px solid rgba(148,163,184,0.2); cursor: pointer; transition: all 0.2s;" onmouseover="this.style.borderColor='rgba(245,158,11,0.5)'; this.style.background='rgba(245,158,11,0.08)'" onmouseout="this.style.borderColor='rgba(148,163,184,0.2)'; this.style.background='rgba(148,163,184,0.1)'">🔑 <span id="fingerprintValue">—</span> <span class="cc-help">?<span class="cc-tooltip">Click to change your active wallet or fingerprint</span></span></button>
                         </div>
                     </div>
@@ -9814,15 +9919,33 @@
                     </div>
                 </div>
 
-                <div class="lc-manual-panel" hidden>
-                    <div class="lc-manual-copy">
-                        <div class="lc-manual-title">Close the Gap <span class="cc-help">?<span class="cc-tooltip">Manual probing mode. Starts a small buy and sell pair inside your normal spread, then tightens over time until it finds the tightest safe level above the current arb floor. This is separate from Dynamic Spreads, Inventory Mgmt, and Competitor Aware because it actively tests a tighter book instead of just nudging quote calculations.</span></span></div>
-                        <div class="lc-manual-sub">Use this when you want the bot to deliberately test whether the market can support a tighter spread than the normal live controls would choose on their own.</div>
-                        <div class="lc-manual-status" id="lcGapStatus">Manual strategy is off.</div>
+                <div class="lc-manual-panel cg-panel" id="cgPanel">
+                    <div class="cg-head">
+                        <div class="lc-slider-title">Close the Gap <span class="cc-help">?<span class="cc-tooltip">Narrows your inner offers towards the middle of the Dexie book, slowly, over the time you choose. Only the inner tier moves; the outer tiers stay where they are. A fill pauses it. Needs thin-market mode and Auto-Requote.</span></span></div>
+                        <span class="cg-chip" id="cgStatus">Off</span>
                     </div>
-                    <div class="lc-manual-actions">
-                        <div id="lcGapDisplay" style="font-size:0.85em; color: var(--text-secondary); margin-bottom: 8px;">Current arb gap: <strong id="lcGapValue">—</strong></div>
-                        <button class="btn" id="boostBtn" hidden style="width: 100%;">Retired</button>
+                    <div class="lc-slider-preview" style="text-align:left;">Narrows your inner offers towards the middle of the Dexie book.</div>
+                    <div class="cg-progress">
+                        <div class="cg-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="cgProgressTrack"><div class="cg-bar-fill" id="cgProgressBar"></div></div>
+                        <span class="cg-progress-text" id="cgProgressText">0%</span>
+                    </div>
+                    <div class="lc-slider-val" id="cgSpreadText"></div>
+                    <div class="lc-slider-preview" id="cgPricesText"></div>
+                    <div class="lc-slider-status" id="cgNote"></div>
+                    <div class="cg-controls">
+                        <label class="cg-field-label" for="cgDuration">Duration</label>
+                        <select class="cg-select" id="cgDuration">
+                            <option value="3600">1 hour</option>
+                            <option value="21600" selected>6 hours</option>
+                            <option value="86400">1 day</option>
+                            <option value="259200">3 days</option>
+                            <option value="604800">7 days</option>
+                            <option value="custom">Custom (hours)</option>
+                        </select>
+                        <input type="number" class="cg-hours" id="cgCustomHours" min="0.25" max="720" step="0.25" value="12" hidden aria-label="Custom duration in hours">
+                        <button class="btn lc-action-btn lc-apply-btn" id="cgStartBtn" type="button">Start</button>
+                        <button class="btn lc-action-btn lc-apply-btn" id="cgResumeBtn" type="button" hidden>Resume</button>
+                        <button class="btn lc-action-btn lc-cancel-btn" id="cgStopBtn" type="button">Stop</button>
                     </div>
                 </div>
             </div>
@@ -10919,7 +11042,7 @@
                                 <label id="riskProfileBtn_aggressive" style="flex:1; cursor:pointer; padding:8px 4px; text-align:center; font-size:0.82em; background:rgba(255,255,255,0.04); transition:background 0.2s;">
                                     <input type="radio" name="riskProfile" value="aggressive" style="display:none;" onchange="onRiskProfileChange()">
                                     <span style="display:block; font-weight:600; color:var(--orange-400);">Aggressive</span>
-                                    <span style="display:block; font-size:0.78em; opacity:0.65; margin-top:2px;">larger · more risk</span>
+                                    <span style="display:block; font-size:0.78em; opacity:0.65; margin-top:2px;">tighter · more risk</span>
                                 </label>
                             </div>
                         </div>
@@ -12143,66 +12266,6 @@
         </div>
     </div>
 
-    <!-- Boost Confirmation Modal -->
-    <div class="modal" id="boostConfirmModal">
-        <div class="v4-modal-shell v4-modal-shell--success v4-modal-shell--lg">
-            <div class="v4-modal-inner">
-                <div class="v4-modal-hero">
-                    <div class="v4-modal-icon">📈</div>
-                    <div>
-                        <div class="v4-modal-kicker">Probe Ladder</div>
-                        <h3 class="v4-modal-title">Start Close the Gap?</h3>
-                        <p class="v4-modal-copy">This legacy market-testing workflow is retired in v1.4. Offer-book confidence now controls exposure without placing speculative discovery probes.</p>
-                    </div>
-                </div>
-
-                <div id="gapCloserPreview" class="v4-modal-panel v4-modal-panel--success">
-                    Loading market data...
-                </div>
-
-                <div class="v4-modal-panel v4-modal-panel--info">
-                    <div class="v4-modal-inline-grid">
-                        <div class="v4-modal-field">
-                            <label for="gapStartPctInput">Starting aggression</label>
-                            <select id="gapStartPctInput">
-                                <option value="">Find floor (default — start near arb floor)</option>
-                                <option value="50">Balanced (50% of main book)</option>
-                                <option value="75">Cautious (75% of main book)</option>
-                                <option value="90">Very cautious (90% of main book)</option>
-                            </select>
-                        </div>
-                        <div class="v4-modal-field">
-                            <label for="gapSizeInput">Sniper probe size (XCH each) <span class="cc-help">?<span class="cc-tooltip">Uses your sniper pool coins. Smart Settings derives SNIPER_SIZE_XCH from current market and wallet conditions.</span></span></label>
-                            <input type="number" id="gapSizeInput" step="0.001" min="0.001" max="5" value="0.001">
-                        </div>
-                    </div>
-                    <div id="gapSettingsInfo" class="v4-modal-stat-sub" style="margin-top: 12px;"></div>
-                </div>
-
-                <div id="boostRiskInfo" class="v4-modal-panel v4-modal-panel--warning">
-                    Checking market conditions...
-                </div>
-
-                <details class="v4-modal-panel" style="margin-bottom: 0;">
-                    <summary style="cursor: pointer; color: var(--success-200); font-size: 0.88rem; font-weight: 600;">How this mode behaves</summary>
-                    <ol class="v4-modal-list">
-                        <li>Starts with two small offers away from the main book.</li>
-                        <li>If they survive, tightens by 10% every 60 seconds.</li>
-                        <li>If arb bots snap them, widens and waits before probing again.</li>
-                        <li>Live exposure is now governed by attributable offer-book depth, freshness, and manipulation checks.</li>
-                        <li>At the floor, plants an inner-tier offer at the proven price and swaps out the furthest inner offer.</li>
-                        <li>The main ladder then adjusts naturally via the incremental reaction strategy.</li>
-                    </ol>
-                </details>
-
-                <div class="v4-modal-actions v4-modal-actions--center">
-                    <button class="btn btn-config btn-secondary" onclick="closeGapCloserConfirm()" style="flex: 1; max-width: 170px;">Cancel</button>
-                    <button class="btn" id="confirmBoostBtn" onclick="confirmGapCloserActivate()" style="flex: 1; max-width: 170px; background: #064e3b; border: 1px solid var(--status-success); color: var(--status-success);">📈 Start</button>
-                </div>
-            </div>
-        </div>
-    </div>
-
     <!-- Shutdown Confirmation Modal -->
     <div class="modal" id="shutdownModal" style="z-index: 99998;">
         <div class="v4-modal-shell v4-modal-shell--danger">
@@ -13326,7 +13389,10 @@
             try {
                 const response = await apiFetch(`${API_URL}/session/fresh-start`, {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' }
+                    headers: { 'Content-Type': 'application/json' },
+                    // Durable fills can never be deleted; keep them explicitly
+                    // so a wallet that has traded can still start fresh.
+                    body: JSON.stringify({ keep_fill_history: true })
                 });
                 const result = await response.json();
                 if (!response.ok || result?.success === false) {
@@ -15403,6 +15469,7 @@
             if (m === 'GET'  && clean === 'sage/cert-candidates') return 'get_sage_cert_candidates';
             if (m === 'POST' && clean === 'sage/setup-certs')   return 'setup_certs';
             if (m === 'POST' && (clean === 'sage/restart' || clean === 'chia/restart')) return 'restart_sage';
+            if (m === 'GET'  && clean === 'sage/restart-status') return 'get_sage_restart_status';
 
             // --- Price / Dexie ---
             if (m === 'GET'  && clean === 'price')              return 'get_price_info';
@@ -15525,6 +15592,7 @@
         const SAFETY_DIAGNOSTICS_REASONS = Object.freeze({
             '': 'No blocker reported',
             STARTUP_RECOVERY_NOT_RUN: 'Startup recovery has not run',
+            STARTUP_CONFIRMING: 'Confirming unfinished wallet actions from the last session',
             DATABASE_INTEGRITY_FAILED: 'Database integrity check failed',
             DURABLE_STATE_UNAVAILABLE: 'Durable safety state is unavailable',
             LEASE_EXPIRED: 'Mutation lease expired',
@@ -15534,6 +15602,8 @@
             LATCH_BINDING_MISMATCH: 'Safety latch binding changed',
             STARTUP_AUTHORITY_CHANGED: 'Startup authority changed',
             UNRESOLVED_OPERATIONS: 'Unresolved operations require review',
+            WALLET_EFFECT_SUBMITTED_UNRECONCILED: 'A coin split was submitted and is confirming',
+            WALLET_EFFECT_UNKNOWN_UNRECONCILED: 'A coin wallet action outcome needs verification',
             RECONCILIATION_REQUIRED: 'Authoritative reconciliation is required',
             CANCEL_UNKNOWN: 'Cancellation outcome requires reconciliation',
             CREATE_UNKNOWN: 'Creation outcome requires reconciliation',
@@ -16355,21 +16425,33 @@
                 const slider = document.getElementById('lcSpreadSlider');
                 slider.min = minBps;
                 slider.max = maxBps;
-                slider.value = baseBps;
                 _lcSpreadAppliedBps = baseBps;
-                document.getElementById('lcSpreadVal').textContent = (baseBps / 100).toFixed(1) + '%';
-                lcUpdateSpreadPreview(baseBps);
-                lcMarkSpreadDirty(false, '');
+                // A move the operator has not applied yet survives the
+                // periodic refresh (live 2026-11-28 07:02: a 20% move was
+                // reset to 25.8% before Apply, and Apply then did nothing).
+                if (_lcSpreadDirty || _lcApplying) {
+                    lcMarkSpreadDirty(parseInt(slider.value, 10) !== baseBps);
+                } else {
+                    slider.value = baseBps;
+                    document.getElementById('lcSpreadVal').textContent = (baseBps / 100).toFixed(1) + '%';
+                    lcUpdateSpreadPreview(baseBps);
+                    lcMarkSpreadDirty(false, '');
+                }
             }
 
             // Skew slider
             if (s.inventory) {
                 const intensity = parseFloat(s.inventory.skew_intensity) || 0;
                 const raw = Math.round(intensity * 100);
-                document.getElementById('lcSkewSlider').value = raw;
+                const skewSlider = document.getElementById('lcSkewSlider');
                 _lcSkewAppliedRaw = raw;
-                document.getElementById('lcSkewVal').textContent = intensity.toFixed(2);
-                lcMarkSkewDirty(false, '');
+                if (_lcSkewDirty || _lcApplying) {
+                    lcMarkSkewDirty(parseInt(skewSlider.value, 10) !== raw);
+                } else {
+                    skewSlider.value = raw;
+                    document.getElementById('lcSkewVal').textContent = intensity.toFixed(2);
+                    lcMarkSkewDirty(false, '');
+                }
             }
 
             // Inventory position from performance data
@@ -18848,6 +18930,8 @@
                     if (bar) bar.style.width = Math.min(Math.max(progress, 0), 100) + '%';
                     const pct = document.getElementById('cpProgressPct');
                     if (pct) pct.textContent = Math.round(progress) + '%';
+                    const stoppedReason = coinPrepStoppedReason(status);
+                    if (stoppedReason) showCoinPrepStopped(stoppedReason);
                     if (!coinPrepPollInterval) {
                         coinPrepPollInterval = setInterval(pollCoinPrepProgress, 1500);
                     }
@@ -19114,8 +19198,76 @@
                 && Object.prototype.hasOwnProperty.call(SAFETY_DIAGNOSTICS_REASONS, reason);
             return known
                 ? `Start blocked by safety: ${SAFETY_DIAGNOSTICS_REASONS[reason]} (${reason}).`
-                : 'Start blocked: waiting for a fresh runtime safety check. Review Safety Diagnostics if this persists.';
+                : 'Start blocked: the runtime safety check is out of date. It re-checks automatically, or press Re-check now. Review Safety Diagnostics if this persists.';
         }
+
+        let _startSafetyRecheckPromise = null;
+        let _startSafetyLastAutoRecheckMs = 0;
+        const START_SAFETY_AUTO_RECHECK_MIN_GAP_MS = 5000;
+        const START_SAFETY_STATUS_WAIT_MS = 30000;
+
+        // Pull a fresh /status (which carries the live runtime-safety
+        // snapshot) so an expired readiness window recovers immediately
+        // instead of waiting for the next 20s poll. Read-only: the backend
+        // stays the safety authority and Start still re-checks server-side.
+        // Resolves to the resulting getStartSafetyState().
+        function recheckStartSafety({ auto = false } = {}) {
+            if (_startSafetyRecheckPromise) return _startSafetyRecheckPromise;
+            if (bot_state && bot_state.running) return Promise.resolve(getStartSafetyState());
+            if (auto) {
+                const now = Date.now();
+                if (now - _startSafetyLastAutoRecheckMs < START_SAFETY_AUTO_RECHECK_MIN_GAP_MS) {
+                    return Promise.resolve(getStartSafetyState());
+                }
+                _startSafetyLastAutoRecheckMs = now;
+            }
+            const btn = document.getElementById('startupSafetyRecheckBtn');
+            if (btn) {
+                btn.disabled = true;
+                btn.textContent = 'Checking…';
+            }
+            _startSafetyRecheckPromise = (async () => {
+                try {
+                    // A periodic poll may already be in flight (fetchStatus
+                    // then returns immediately); wait for it to land first.
+                    const deadline = Date.now() + START_SAFETY_STATUS_WAIT_MS;
+                    while (_statusRequestInFlight && Date.now() < deadline) {
+                        await new Promise(r => setTimeout(r, 200));
+                    }
+                    if (!getStartSafetyState().allowed) {
+                        await fetchStatus();
+                    }
+                } catch (error) {
+                    debugWarn('[START SAFETY] Re-check failed:', error);
+                } finally {
+                    _startSafetyRecheckPromise = null;
+                    if (btn) {
+                        btn.disabled = false;
+                        btn.textContent = '↻ Re-check now';
+                    }
+                    updateStartupChecklist(bot_state);
+                    updateResumeOverview();
+                }
+                return getStartSafetyState();
+            })();
+            return _startSafetyRecheckPromise;
+        }
+
+        document.addEventListener('click', (event) => {
+            const target = event.target && event.target.closest
+                ? event.target.closest('[data-action="recheck-start-safety"]')
+                : null;
+            if (!target) return;
+            event.preventDefault();
+            recheckStartSafety();
+        });
+
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState !== 'visible') return;
+            if (bot_state && !bot_state.running && !getStartSafetyState().allowed) {
+                recheckStartSafety({ auto: true });
+            }
+        });
 
         function getBootstrapCampaignStartBlock() {
             const campaign = (typeof _bootstrapActiveCampaign !== 'undefined')
@@ -19141,6 +19293,18 @@
                 return { allowed: false, message: bootstrapBlock.message, reason: bootstrapBlock.reason };
             }
             const safety = data?.runtime_safety;
+            const settlement = safety?.startup_settlement;
+            if (settlement && settlement.active === true) {
+                const pending = Number(settlement.pending_actions || 0);
+                const what = pending > 0
+                    ? `${pending} unfinished wallet action${pending === 1 ? '' : 's'}`
+                    : 'unfinished wallet actions';
+                return {
+                    allowed: false,
+                    reason: 'STARTUP_CONFIRMING',
+                    message: `Confirming ${what} from the last session. Start unlocks automatically once confirmed (usually a few minutes).`,
+                };
+            }
             const freshness = safety?.recovery?.freshness;
             const observedAt = Date.parse(freshness?.observed_at_utc);
             const elapsed = Date.now() - observedAt;
@@ -19465,7 +19629,15 @@
                 _startSafetyExpiryTimer = setTimeout(() => {
                     updateStartupChecklist(bot_state);
                     updateResumeOverview();
+                    // Self-heal: fetch a fresh snapshot rather than sitting
+                    // blocked until the next periodic poll lands.
+                    recheckStartSafety({ auto: true });
                 }, Math.max(1, expiresAt - Date.now() + 1));
+            }
+            const recheckBtn = document.getElementById('startupSafetyRecheckBtn');
+            if (recheckBtn) {
+                recheckBtn.hidden = startSafety.allowed || !!data?.running
+                    || !!getBootstrapCampaignStartBlock();
             }
             const startReady = !!(data && data.running)
                 || (
@@ -24321,7 +24493,24 @@
             const reasons = Array.isArray(confidence.reason_codes)
                 ? confidence.reason_codes.map(code => String(code).replaceAll('_', ' ')).join(' · ')
                 : 'market evidence warming';
-            setText('marketConfidenceReasons', reasons || 'healthy');
+            const reasonsNode = setText('marketConfidenceReasons', reasons || 'healthy');
+            if (reasonsNode) {
+                // Under GREEN the reason codes are informational (for example
+                // normal out-of-range depth filtering); only colour them as a
+                // warning when confidence itself is degraded.
+                reasonsNode.classList.remove(
+                    'v4-data-strip-badge--warn',
+                    'v4-data-strip-badge--danger',
+                    'v4-data-strip-badge--muted'
+                );
+                reasonsNode.classList.add(
+                    state === 'GREEN'
+                        ? 'v4-data-strip-badge--muted'
+                        : state === 'AMBER'
+                            ? 'v4-data-strip-badge--warn'
+                            : 'v4-data-strip-badge--danger'
+                );
+            }
             const stage = String(
                 (data.degraded && data.degraded.withdrawal_stage)
                 || confidence.withdrawal_stage
@@ -28454,36 +28643,6 @@
                 try { fetchPnLData(); } catch (e) {}
             }
 
-            if (type === 'boost' && data) {
-                const wasActive = _gapCloserActive;
-                _gapCloserActive = data.active || false;
-                if (data.current_spread_bps) {
-                    const oldSpread = _gapCloserSpreadBps;
-                    _gapCloserSpreadBps = data.current_spread_bps;
-                    _gapCloserFloorBps = data.arb_floor_bps || 0;
-                    _gapCloserSteps = data.steps_taken || 0;
-                    // Log tightening steps
-                    if (oldSpread > 0 && data.current_spread_bps < oldSpread) {
-                        addLogEntry('success',
-                            `📈 Step ${data.steps_taken}: ${bps2pct(oldSpread)} → ${bps2pct(data.current_spread_bps)} ` +
-                            `(floor: ${bps2pct(data.arb_floor_bps)})`);
-                    }
-                    // Log arb backoffs
-                    if (oldSpread > 0 && data.current_spread_bps > oldSpread) {
-                        addLogEntry('warning',
-                            `⚠️ Arbed! Backed off: ${bps2pct(oldSpread)} → ${bps2pct(data.current_spread_bps)}`);
-                    }
-                }
-                if (data.convergence_pct && parseFloat(data.convergence_pct) < 100) {
-                    addLogEntry('info',
-                        `📈 Main book converging — now ${parseFloat(data.convergence_pct).toFixed(0)}% of original spread`);
-                }
-                updateGapCloserButton();
-                if (wasActive && !_gapCloserActive) {
-                    addLogEntry('info', '📈 Close the Gap stopped');
-                }
-            }
-
             if (type === 'state' && data) {
                 // Store spread for gap-closer modal
                 if (data.spread_bps) {
@@ -30482,6 +30641,8 @@
                 if (!a || a.dismissed) return false;
                 const id = String(a.id || '');
                 const actionId = String(a.action || '');
+                // A routine refill after fills needs nothing from the operator.
+                if (id === 'bot_recovery' && String(a.severity || '') === 'info') return false;
                 if (ACTIONABLE_ALERT_IDS.has(id)) return true;
                 return !!(canRunDashboardAction(actionId) && a.action_label);
             });
@@ -31281,6 +31442,11 @@
                 indicator.title = wl + ' wallet is not reachable — click the 🔑 badge to connect';
             }
 
+            // Sage stopped answering (RPC unreachable / timing out) -> offer a restart.
+            const sageUnreachable = (status === 'unreachable' || status === 'wallet_down')
+                && !health.wallet_reachable;
+            _updateSageNotRespondingHint(!sageUnreachable);
+
             // Tie wallet type badge colour to sync state
             const walletBadge = document.getElementById('walletTypeBadge');
             if (walletBadge) {
@@ -31313,20 +31479,115 @@
             updateStartupChecklist(bot_state);
         }
         
-        async function restartSage() {
-            // Sage cannot be restarted programmatically — inform the user.
-            await showStyledConfirm({
-                icon: '🔄',
-                title: 'Restart Sage Manually',
-                message: 'Sage must be restarted outside the bot:\n\n' +
-                    '1. Close the Sage application\n' +
-                    '2. Reopen it and wait for sync\n' +
-                    '3. The bot will reconnect automatically',
-                confirmText: 'Got it',
-                cancelText: '',
-                style: 'info'
+        // ============ RESTART SAGE ============
+        // Closes Sage, reopens it with the same wallet and waits until it
+        // answers. The backend refuses while the bot runs or while a wallet
+        // action is mid-flight, and never submits, cancels or retries anything.
+        let _sageRestartBusy = false;
+        let _sageRestartPollTimer = null;
+
+        function _setSageRestartUi(busy, labelText) {
+            const label = document.getElementById('restartSageLabel');
+            if (label) label.textContent = labelText || (busy ? 'Restarting…' : 'Restart Sage');
+            document.querySelectorAll('[data-action="restart-sage"]').forEach(function(el) {
+                el.disabled = !!busy;
             });
         }
+
+        async function _pollSageRestartStatus() {
+            try {
+                const resp = await apiFetch(API_URL + '/sage/restart-status');
+                const data = await resp.json();
+                if (_sageRestartBusy && data && data.in_progress && data.message) {
+                    // textContent only: server text is never parsed as HTML.
+                    _setSageRestartUi(true, String(data.message).replace(/\.\.\.$/, '…'));
+                }
+            } catch (e) {
+                // Progress is best-effort; the POST result is authoritative.
+            }
+        }
+
+        async function restartSage() {
+            if (_sageRestartBusy) return;
+            const ok = await showStyledConfirm({
+                icon: '🔄',
+                title: 'Restart Sage?',
+                message: 'CATalyst will close Sage, open it again with the same wallet, ' +
+                    'and wait until it answers.\n\n' +
+                    'Nothing is submitted, cancelled or retried. ' +
+                    'The bot must be stopped first. This can take up to two minutes.',
+                confirmText: 'Restart Sage',
+                cancelText: 'Cancel',
+                style: 'warning'
+            });
+            if (!ok) return;
+
+            _sageRestartBusy = true;
+            _setSageRestartUi(true, 'Restarting…');
+            _sageRestartPollTimer = setInterval(_pollSageRestartStatus, 1000);
+            let result = null;
+            try {
+                const resp = await apiFetch(API_URL + '/sage/restart', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: '{}'
+                });
+                result = await resp.json();
+            } catch (e) {
+                result = { success: false, message: 'Could not reach CATalyst to restart Sage.' };
+            } finally {
+                clearInterval(_sageRestartPollTimer);
+                _sageRestartPollTimer = null;
+                _sageRestartBusy = false;
+                _setSageRestartUi(false);
+            }
+
+            // Plain words only: a bare code (e.g. rate_limited) is not shown as the message.
+            const message = String((result && result.message)
+                || (result && result.error === 'rate_limited'
+                    ? 'Too many requests. Wait a moment, then try Restart Sage again.'
+                    : 'Sage restart did not finish. Check the logs.'));
+            if (result && result.success) {
+                _updateSageNotRespondingHint(true);
+                showToast(message, 'success', 6000);
+            } else if (result && result.refused) {
+                showToast(message, 'info', 8000);
+            } else {
+                showToast(message, 'error', 10000);
+            }
+        }
+
+        document.addEventListener('click', function(event) {
+            const trigger = event.target && event.target.closest
+                ? event.target.closest('[data-action="restart-sage"]')
+                : null;
+            if (!trigger || trigger.disabled) return;
+            event.preventDefault();
+            restartSage();
+        });
+
+        // "Sage is not responding" prompt: info at first, a warning only once
+        // the wallet has stayed unreachable for a while.
+        const SAGE_UNRESPONSIVE_INFO_MS = 30000;
+        const SAGE_UNRESPONSIVE_PERSIST_MS = 180000;
+        let _sageUnresponsiveSince = 0;
+
+        function _updateSageNotRespondingHint(reachable) {
+            const hint = document.getElementById('sageNotRespondingHint');
+            if (reachable) _sageUnresponsiveSince = 0;
+            if (!hint) return;
+            if (reachable || _sageRestartBusy) {
+                hint.hidden = true;
+                hint.classList.remove('is-persistent');
+                return;
+            }
+            const now = Date.now();
+            if (!_sageUnresponsiveSince) _sageUnresponsiveSince = now;
+            const elapsed = now - _sageUnresponsiveSince;
+            hint.hidden = elapsed < SAGE_UNRESPONSIVE_INFO_MS;
+            hint.classList.toggle('is-persistent', elapsed >= SAGE_UNRESPONSIVE_PERSIST_MS);
+        }
+
         const restartChia = restartSage;
 
         // Copy offer ID to clipboard
@@ -32340,7 +32601,10 @@
             try {
                 const response = await apiFetch(`${API_URL}/session/fresh-start`, {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' }
+                    headers: { 'Content-Type': 'application/json' },
+                    // Durable fills can never be deleted; keep them explicitly
+                    // so a wallet that has traded can still start fresh.
+                    body: JSON.stringify({ keep_fill_history: true })
                 });
                 const result = await response.json();
                 if (!response.ok || result?.success === false) {
@@ -32410,7 +32674,13 @@
                 showToast('Session recovery is unverified. Reload to retry before starting.', 'warning');
                 return;
             }
-            const safety = getStartSafetyState();
+            let safety = getStartSafetyState();
+            if (!safety.allowed && !getBootstrapCampaignStartBlock()) {
+                // Usually just a lapsed 30s readiness window between polls:
+                // fetch a fresh check and carry on if it passes.
+                showToast('Running a fresh safety check before starting…', 'info');
+                safety = await recheckStartSafety();
+            }
             if (!safety.allowed) {
                 updateStartupChecklist(bot_state);
                 showToast(safety.message, 'warning');
@@ -33325,12 +33595,6 @@
         // (Second confirmCancelAll removed — single definition above handles
         // both synchronous and async cancel responses.)
 
-        // ---- Close the Gap button ----
-        let _gapCloserActive = false;
-        let _gapCloserSpreadBps = 0;
-        let _gapCloserFloorBps = 0;
-        let _gapCloserSteps = 0;
-
         function toggleSplashSection() {
             const body = document.getElementById('splashSectionBody');
             const btn = document.getElementById('splashCollapseBtn');
@@ -33340,232 +33604,199 @@
             btn.innerHTML = collapsed ? '&#9650; Collapse' : '&#9660; Expand';
         }
 
-        async function toggleGapCloser() {
-            const btn = document.getElementById('boostBtn');
-            if (!btn) return;
-            const statusEl = document.getElementById('lcGapStatus');
+        // ---- Close the Gap panel (Live Controls) ----
+        // Every server value is written with textContent; nothing goes through innerHTML.
+        const CG_REASONS = {
+            BOT_NOT_RUNNING: 'Start the bot first.',
+            THIN_MARKET_MODE_OFF: 'Close the Gap needs thin-market mode.',
+            AUTO_REQUOTE_OFF: 'Turn on Auto-Requote to use Close the Gap.',
+            MARKET_NOT_USABLE: 'Waiting for a fresh two-sided Dexie book.',
+            INVALID_DURATION: 'Choose a duration between 15 minutes and 30 days.',
+            NO_ASSET: 'Choose a trading pair first.',
+            NOT_PAUSED: 'Close the Gap is not paused.',
+            ERROR: 'Something went wrong. Try again in a moment.',
+        };
+        const CG_STATE_LABELS = { off: 'Off', running: 'Running', paused: 'Paused', holding: 'Holding' };
 
-            if (_gapCloserActive) {
-                // Deactivate
-                btn.disabled = true;
-                btn.textContent = '📈 Stopping...';
-                if (statusEl) statusEl.textContent = 'Stopping gap-closer offers and cancelling the active probe pair...';
-                try {
-                    const resp = await apiFetch(`${API_URL}/boost/deactivate`, { method: 'POST' });
-                    const result = await resp.json();
-                    if (result.success) {
-                        _gapCloserActive = false;
-                        updateGapCloserButton();
-                        addLogEntry('info', `📈 Close the Gap OFF — cancelled ${result.cancelled || 0} offers`);
-                    } else {
-                        addLogEntry('error', '📈 Deactivate failed: ' + (result.error || 'Unknown'));
-                    }
-                } catch (e) {
-                    addLogEntry('error', '📈 Error: ' + e.message);
-                }
-                btn.disabled = false;
-            } else {
-                if (statusEl) statusEl.textContent = 'Preparing the gap-closer preview using current spread and arb gap...';
-                showGapCloserConfirm();
-            }
+        function cgReasonText(result) {
+            if (result && CG_REASONS[result.reason]) return CG_REASONS[result.reason];
+            return 'Close the Gap could not do that. Try again in a moment.';
         }
 
-        function showGapCloserConfirm() {
-            const midPrice = bot_state?.mid_price || '0';
-            const arbGap = bot_state?.arb_gap_bps || '0';
-            const arbNum = parseFloat(arbGap);
-            const mainSpread = bot_state?.spread_bps || '0';
-            const mainSpreadNum = parseFloat(mainSpread);
-            const midNum = parseFloat(midPrice);
-
-            // Pre-fill sniper probe size from SNIPER_SIZE_XCH (same pool, same setting)
-            const sniperSize = parseFloat(bot_state?.sniper?.size_xch || '0.001');
-            const sizeInput = document.getElementById('gapSizeInput');
-            if (sizeInput) sizeInput.value = sniperSize;
-
-            // Check if we have market data yet
-            const hasData = midNum > 0 && mainSpreadNum > 0;
-            const startBtn = document.getElementById('confirmBoostBtn');
-
-            if (!hasData) {
-                // No data yet — show warning, disable start
-                const previewEl = document.getElementById('gapCloserPreview');
-                if (previewEl) {
-                    previewEl.innerHTML =
-                        `<div style="color: var(--status-warning); text-align: center; padding: 10px;">` +
-                        `⚠️ <strong>Waiting for market data...</strong><br>` +
-                        `<span style="font-size: 0.85em;">The bot needs to complete at least one loop cycle ` +
-                        `to get current offer-book pricing. Start the bot and wait a moment, then try again.</span>` +
-                        `</div>`;
-                }
-                const riskEl = document.getElementById('boostRiskInfo');
-                if (riskEl) riskEl.innerHTML = `<span style="color: var(--slate-400);">No price data available yet.</span>`;
-                const infoEl = document.getElementById('gapSettingsInfo');
-                if (infoEl) infoEl.innerHTML = '';
-                if (startBtn) { startBtn.disabled = true; startBtn.style.opacity = '0.4'; }
-                document.getElementById('boostConfirmModal').classList.add('active');
-                return;
-            }
-
-            // Enable start button (in case it was disabled from a previous no-data open)
-            if (startBtn) { startBtn.disabled = false; startBtn.style.opacity = '1'; }
-
-            // Calculate strategy preview
-            const previewEl = document.getElementById('gapCloserPreview');
-            if (previewEl) {
-                const startPct = 75;
-                const startBps = Math.round(mainSpreadNum * startPct / 100);
-                const floorBps = Math.max(1, Math.ceil(arbNum) + 20);
-                const effectiveStart = Math.max(startBps, floorBps);  // Can't start below floor
-                const stepsNeeded = effectiveStart > floorBps ? Math.ceil(Math.log(floorBps / effectiveStart) / Math.log(0.9)) : 0;
-                const estTime = stepsNeeded * 1;  // 1 min per step (60s cooldown)
-
-                previewEl.innerHTML =
-                    `<div style="display: grid; grid-template-columns: 1fr 1fr; gap: 6px 15px;">` +
-                    `<span style="color: var(--slate-400);">Main book spread:</span><strong>${bps2pct(mainSpreadNum)}</strong>` +
-                    `<span style="color: var(--slate-400);">Starting at:</span><strong>${bps2pct(effectiveStart)}</strong>` +
-                    `<span style="color: var(--slate-400);">Arb floor:</span><strong>${bps2pct(floorBps)} (gap ${bps2pct(arbNum)} + buffer)</strong>` +
-                    `<span style="color: var(--slate-400);">Est. steps to floor:</span><strong>~${stepsNeeded} steps (~${estTime} min)</strong>` +
-                    `</div>`;
-            }
-
-            // Update aggression selector info
-            const selectEl = document.getElementById('gapStartPctInput');
-            const infoEl = document.getElementById('gapSettingsInfo');
-            const updateInfo = () => {
-                const raw = selectEl ? selectEl.value : '';
-                const floorBps = Math.max(1, Math.ceil(arbNum) + 20);
-                let effectiveStart;
-                let modeNote;
-                if (raw === '') {
-                    // Find-floor default — start at 1.5x arb floor (clamped to 30bps min)
-                    effectiveStart = Math.max(Math.round(floorBps * 1.5), 30);
-                    modeNote = ' (anchored to arb floor — most aggressive)';
-                } else {
-                    const pct = parseInt(raw);
-                    const startBps = Math.round(mainSpreadNum * pct / 100);
-                    effectiveStart = Math.max(startBps, floorBps);
-                    modeNote = ` (${pct}% of main book)`;
-                }
-                if (infoEl) {
-                    infoEl.innerHTML = `Will start at <strong>${bps2pct(effectiveStart)}</strong>${modeNote} ` +
-                        `and tighten 10% every 60s.`;
-                }
-            };
-            if (selectEl) selectEl.onchange = updateInfo;
-            updateInfo();
-
-            // Risk info
-            const riskEl = document.getElementById('boostRiskInfo');
-            if (riskEl) {
-                if (arbNum > 100) {
-                    riskEl.innerHTML = `<span style="color: var(--status-warning);">⚠️ <strong>Arb gap is ${bps2pct(arbNum)}</strong> — ` +
-                        `gap-closer will never tighten below ${bps2pct(Math.ceil(arbNum) + 20)} to stay safe.</span>`;
-                } else if (arbNum > 0) {
-                    riskEl.innerHTML = `<span style="color: var(--status-success);">✅ Low arb gap (${bps2pct(arbNum)}) — ` +
-                        `good conditions for gap closing.</span>`;
-                } else {
-                    riskEl.innerHTML = `<span style="color: var(--info-300);">Mid price: ${midNum.toFixed(8)} XCH — arb gap not yet calculated.</span>`;
-                }
-            }
-
-            document.getElementById('boostConfirmModal').classList.add('active');
+        function cgSetNote(text) {
+            const el = document.getElementById('cgNote');
+            if (el) el.textContent = text || '';
         }
 
-        function closeGapCloserConfirm() {
-            document.getElementById('boostConfirmModal').classList.remove('active');
+        function cgDurationSeconds() {
+            const sel = document.getElementById('cgDuration');
+            if (!sel) return 0;
+            if (sel.value === 'custom') {
+                const hours = parseFloat((document.getElementById('cgCustomHours') || {}).value);
+                return Number.isFinite(hours) ? Math.round(hours * 3600) : 0;
+            }
+            return parseInt(sel.value, 10) || 0;
         }
 
-        async function confirmGapCloserActivate() {
-            const selectEl = document.getElementById('gapStartPctInput');
-            const sizeInput = document.getElementById('gapSizeInput');
-            // Empty value ("Find floor") means: omit start_pct so the backend
-            // uses its aggressive floor-anchored default. Numeric value means
-            // user picked a "% of main book" override.
-            const rawPct = selectEl ? selectEl.value : '';
-            const startPct = rawPct === '' ? null : parseInt(rawPct);
-            const sizeXch = sizeInput ? parseFloat(sizeInput.value) : 0.001;
+        function cgFormatLeft(seconds) {
+            const total = Math.max(0, Math.round(Number(seconds) || 0));
+            const d = Math.floor(total / 86400);
+            const h = Math.floor((total % 86400) / 3600);
+            const m = Math.floor((total % 3600) / 60);
+            if (d > 0) return d + 'd ' + h + 'h';
+            if (h > 0) return h + 'h ' + m + 'm';
+            return m + 'm';
+        }
 
-            closeGapCloserConfirm();
-            const btn = document.getElementById('boostBtn');
-            const statusEl = document.getElementById('lcGapStatus');
-            if (btn) {
-                btn.disabled = true;
-                btn.textContent = '📈 Starting...';
+        function cgFmtPct(value) {
+            const n = parseFloat(value);
+            return Number.isFinite(n) ? n.toFixed(1) + '%' : '';
+        }
+
+        function cgRender(data) {
+            const st = (data && data.state) || {};
+            const state = CG_STATE_LABELS[st.state] ? st.state : 'off';
+            const chip = document.getElementById('cgStatus');
+            if (chip) {
+                chip.textContent = CG_STATE_LABELS[state];
+                chip.setAttribute('data-state', state);
             }
-            if (statusEl) statusEl.textContent = `Starting manual probe pair at ${sizeXch} XCH per side...`;
+            const available = data && data.available !== false;
+            const start = document.getElementById('cgStartBtn');
+            const stop = document.getElementById('cgStopBtn');
+            const resume = document.getElementById('cgResumeBtn');
+            if (start) { start.hidden = false; start.disabled = !available; start.textContent = state === 'off' ? 'Start' : 'Restart'; }
+            if (stop) stop.disabled = state === 'off';
+            if (resume) resume.hidden = state !== 'paused';
+
+            const pct = Math.max(0, Math.min(100, Math.round((parseFloat(data && data.progress) || 0) * 100)));
+            const bar = document.getElementById('cgProgressBar');
+            if (bar) bar.style.width = pct + '%';
+            const track = document.getElementById('cgProgressTrack');
+            if (track) track.setAttribute('aria-valuenow', String(pct));
+            const progressText = document.getElementById('cgProgressText');
+            if (progressText) {
+                progressText.textContent = state === 'off'
+                    ? '0%'
+                    : pct + '%' + (state === 'holding' ? ' · holding' : ' · ' + cgFormatLeft(data.seconds_left) + ' left');
+            }
+
+            const spread = document.getElementById('cgSpreadText');
+            if (spread) {
+                const s = cgFmtPct(data && data.inner_spread_pct);
+                const bits = [];
+                const started = cgFmtPct(data && data.start_spread_pct);
+                const target = cgFmtPct(data && data.target_spread_pct);
+                if (started) bits.push('started ' + started);
+                if (target) bits.push('target ' + target);
+                spread.textContent = s ? 'Inner spread ' + s + (bits.length ? ' (' + bits.join(', ') + ')' : '') : '';
+            }
+            const prices = document.getElementById('cgPricesText');
+            if (prices) {
+                const parts = [];
+                // Live best inner offers; the target is where Close the Gap is steering them.
+                const withTarget = (label, live, target) => {
+                    if (!live && !target) return;
+                    let text = label + ' ' + (live ? String(live) : '–');
+                    if (target && String(target) !== String(live)) text += ' (target ' + String(target) + ')';
+                    parts.push(text);
+                };
+                withTarget('Best buy', data && data.inner_buy, data && data.target_buy);
+                withTarget('Best sell', data && data.inner_sell, data && data.target_sell);
+                if (data && data.meet_point) parts.push('Meet point ' + data.meet_point);
+                prices.textContent = parts.join('   ');
+            }
+
+            const notes = [];
+            if (!available) notes.push(CG_REASONS[data && data.reason] || CG_REASONS.BOT_NOT_RUNNING);
+            const rails = (data && data.rails) || {};
+            const railPrices = (data && data.rail_prices) || {};
+            if (rails.sell) notes.push('Sell side held at your minimum price' + (railPrices.sell ? ' ' + railPrices.sell : '') + '.');
+            if (rails.buy) notes.push('Buy side held at your maximum price' + (railPrices.buy ? ' ' + railPrices.buy : '') + '.');
+            const fill = data && data.last_fill;
+            if (state === 'paused' && fill) {
+                notes.push('Paused by a ' + String(fill.side || '') + ' fill at ' + String(fill.price || '') + '. Resume or stop.');
+            }
+            cgSetNote(notes.join(' '));
+        }
+
+        async function cgRefresh() {
             try {
-                const body = { size_xch: sizeXch };
-                if (startPct !== null) body.start_pct = startPct;
-                const resp = await apiFetch(`${API_URL}/boost/activate`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(body),
-                });
-                const result = await resp.json();
-                if (resp.status === 503) {
-                    // Market data not ready yet — tell the user to wait
-                    if (btn) btn.textContent = '📈 Close the Gap';
-                    if (statusEl) statusEl.textContent = 'Market data not ready yet — please wait a few seconds and try again.';
-                    addLogEntry('warning', '📈 Not ready: ' + (result.error || 'Market data still loading'));
-                } else if (result.success) {
-                    _gapCloserActive = true;
-                    _gapCloserSpreadBps = result.spread_bps || 0;
-                    _gapCloserFloorBps = result.arb_floor_bps || 0;
-                    _gapCloserSteps = 0;
-                    updateGapCloserButton();
-                    // Immediately refresh Recommendations so the "Close the Gap"
-                    // suggestion disappears the instant the user activates it,
-                    // rather than waiting for the next dashboard poll.
-                    if (typeof saUpdateAdvisor === 'function' && window._lastDashboard) {
-                        saUpdateAdvisor(window._lastDashboard);
-                    }
-                    addLogEntry('success',
-                        `📈 Close the Gap ON — started at ${bps2pct(result.spread_bps)} ` +
-                        `(floor: ${bps2pct(result.arb_floor_bps)}), ${sizeXch} XCH each`);
-                    if (result.warnings && result.warnings.length > 0) {
-                        result.warnings.forEach(w => addLogEntry('warning', '   ⚠️ ' + w));
-                    }
+                const resp = await apiFetch(`${API_URL}/close-gap/state`);
+                const data = await resp.json();
+                if (data && data.success) {
+                    cgRender(data);
                 } else {
-                    addLogEntry('error', '📈 Activate failed: ' + (result.error || 'Unknown'));
+                    cgSetNote(cgReasonText(data));
                 }
             } catch (e) {
-                addLogEntry('error', '📈 Error: ' + e.message);
+                cgSetNote('Close the Gap status is unavailable right now.');
             }
-            if (btn) btn.disabled = false;
         }
 
-        function updateGapCloserButton() {
-            const btn = document.getElementById('boostBtn');
-            const statusEl = document.getElementById('lcGapStatus');
-            if (!btn) return;
-            if (_gapCloserActive) {
-                btn.style.background = '#064e3b';
-                btn.style.border = '1px solid var(--status-success)';
-                btn.style.color = 'var(--status-success)';
-                btn.style.boxShadow = '0 0 8px rgba(16, 185, 129, 0.3)';
-                if (_gapCloserSpreadBps > 0) {
-                    btn.textContent = `🛑 ${bps2pct(_gapCloserSpreadBps)} · Press to Stop`;
-                    if (statusEl) {
-                        let statusText = `Active at ${bps2pct(_gapCloserSpreadBps)}`;
-                        if (_gapCloserFloorBps > 0) statusText += ` · floor ${bps2pct(_gapCloserFloorBps)}`;
-                        if (_gapCloserSteps > 0) statusText += ` · ${_gapCloserSteps} step${_gapCloserSteps === 1 ? '' : 's'}`;
-                        statusEl.textContent = statusText;
-                    }
-                } else {
-                    btn.textContent = '🛑 Closing… · Press to Stop';
-                    if (statusEl) statusEl.textContent = 'Gap closer is active and waiting for its first confirmed spread update...';
-                }
-            } else {
-                btn.style.background = 'linear-gradient(135deg, rgba(245,158,11,0.28), rgba(16,185,129,0.22))';
-                btn.style.border = '1px solid rgba(245,158,11,0.55)';
-                btn.style.color = 'var(--warning-200)';
-                btn.style.fontWeight = '600';
-                btn.style.boxShadow = '0 0 6px rgba(245,158,11,0.18)';
-                btn.textContent = '📈 Close the Gap';
-                if (statusEl) statusEl.textContent = 'Manual strategy is off.';
-                _gapCloserSpreadBps = 0;
+        async function cgPost(path, body) {
+            const options = { method: 'POST' };
+            if (body) {
+                options.headers = { 'Content-Type': 'application/json' };
+                options.body = JSON.stringify(body);
             }
+            let failure = '';
+            try {
+                const resp = await apiFetch(path, options);
+                const result = await resp.json().catch(() => null);
+                if (resp.status === 401 || resp.status === 403) {
+                    failure = 'This window is not signed in to the bot. Use the CATalyst window opened at startup, or restart the app.';
+                } else if (!(result && result.success)) {
+                    failure = cgReasonText(result);
+                }
+            } catch (e) {
+                failure = 'Close the Gap could not reach the bot. Try again.';
+            }
+            cgSetNote(failure);
+            await cgRefresh();
+            // The refresh redraws the status note; keep the failure visible.
+            if (failure) cgSetNote(failure);
+        }
+
+        const CG_MIN_SECONDS = 900;
+        const CG_MAX_SECONDS = 30 * 86400;
+
+        async function cgStart() {
+            const seconds = cgDurationSeconds();
+            if (!(seconds >= CG_MIN_SECONDS && seconds <= CG_MAX_SECONDS)) {
+                cgSetNote(CG_REASONS.INVALID_DURATION);
+                return;
+            }
+            await cgPost(`${API_URL}/close-gap/start`, { duration_seconds: seconds });
+        }
+
+        async function cgStop() { await cgPost(`${API_URL}/close-gap/stop`); }
+
+        async function cgResume() { await cgPost(`${API_URL}/close-gap/resume`); }
+
+        function cgInit() {
+            const sel = document.getElementById('cgDuration');
+            const custom = document.getElementById('cgCustomHours');
+            if (sel && custom) {
+                sel.addEventListener('change', () => { custom.hidden = sel.value !== 'custom'; });
+            }
+            const wire = (id, fn) => {
+                const el = document.getElementById(id);
+                if (el) el.addEventListener('click', fn);
+            };
+            wire('cgStartBtn', cgStart);
+            wire('cgStopBtn', cgStop);
+            wire('cgResumeBtn', cgResume);
+            cgRefresh();
+            setInterval(() => {
+                const panel = document.getElementById('cgPanel');
+                if (panel && panel.offsetParent !== null) cgRefresh();
+            }, 10000);
+        }
+        if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', cgInit);
+        } else {
+            cgInit();
         }
 
         async function startSageServices() {
@@ -35332,9 +35563,18 @@
             };
             config = normalizeConfigForLiquidityMode(config);
 
-            const activeOffers = (bot_state && bot_state.offers)
-                ? (bot_state.offers.buy_count || 0) + (bot_state.offers.sell_count || 0)
-                : 0;
+            // bot_state.offers carries the live lists (buy/sell arrays), not
+            // counts; reading only *_count saw 0 with 100 live offers and sent
+            // a running-bot save into Coin Prep with a false "Re-preparation
+            // Required" (live 2026-11-28 07:09).
+            const _savedOffers = (bot_state && bot_state.offers) || {};
+            const activeOffers =
+                (Array.isArray(_savedOffers.buy)
+                    ? _savedOffers.buy.length
+                    : Math.max(0, Number(_savedOffers.buy_count) || 0))
+                + (Array.isArray(_savedOffers.sell)
+                    ? _savedOffers.sell.length
+                    : Math.max(0, Number(_savedOffers.sell_count) || 0));
             const shouldPreopenCoinPrepLoading = activeOffers === 0;
             let preopenedCoinPrepLoading = false;
 
@@ -35687,6 +35927,15 @@ function closeCtgErrorModal() {
                     reasonEl.innerHTML = '<strong style="color: var(--info-300);">Checking your wallet…</strong><br>'
                         + '<span style="font-size: 0.92em;">Comparing your existing coins against the new tier sizes.</span>';
                 }
+                // Drop the previous run's fee preview: its age timer would
+                // otherwise keep repainting an "expired" approval while the
+                // wallet check runs, even when no prep turns out to be needed.
+                _coinPrepFeePreview = null;
+                if (_coinPrepFeeAgeTimer !== null) clearInterval(_coinPrepFeeAgeTimer);
+                _coinPrepFeeAgeTimer = null;
+                _coinPrepFeeRequestSequence += 1;
+                const feePanel = document.getElementById('cpFeePanel');
+                if (feePanel) feePanel.style.display = 'none';
                 const cpConfirmBtn = document.getElementById('cpConfirmBtn');
                 if (cpConfirmBtn) {
                     cpConfirmBtn.disabled = true;
@@ -36947,12 +37196,40 @@ function closeCtgErrorModal() {
             } finally {
                 _coinPrepFeeConfirmBusy = false;
                 const confirmView = document.getElementById('coinPrepConfirmView');
-                if (confirmView && confirmView.style.display !== 'none' && _coinPrepFeePreview) {
-                    validateCoinPrepFeeMaximum();
+                if (confirmView && confirmView.style.display !== 'none') {
+                    // Still on the approval view: nothing started. Drop the
+                    // in-flight label ("Starting...") even if the button stays
+                    // disabled, e.g. the estimate expired while the history
+                    // choice was open (live 2026-11-28 06:39).
+                    if (btn) btn.textContent = _coinPrepConfirmReadyText;
+                    if (_coinPrepFeePreview) validateCoinPrepFeeMaximum();
                 }
             }
         }
         
+        // A worker that stopped with an error while no transaction is pending
+        // is not "paused": say why, so a retry is an informed choice.
+        function coinPrepStoppedReason(status) {
+            if (!status || status.running === true) return '';
+            if (String(status.phase || '') !== 'error') return '';
+            const reason = String(status.error || '').trim();
+            if (!reason) return '';
+            const approval = status.fee_approval || {};
+            if (Number(approval.unresolved_operation_count || 0) > 0 || approval.pending_operation) return '';
+            return reason;
+        }
+
+        function showCoinPrepStopped(reason) {
+            setCoinPrepFeeText('cpProgressTitle', 'Coin Prep Stopped');
+            const message = document.getElementById('cpProgressMessage');
+            if (message) {
+                message.style.display = '';
+                message.textContent = `Coin Prep stopped before finishing: ${reason}. No transaction is pending. `
+                    + 'Review the fee budget for a fresh estimate before retrying; no work restarts automatically.';
+            }
+            setCoinPrepFeeText('cpProgressPct', 'Stopped');
+        }
+
         async function pollCoinPrepProgress() {
             try {
                 const response = await apiFetch(`${API_URL}/coin-prep/status`);
@@ -36977,6 +37254,8 @@ function closeCtgErrorModal() {
                         : 'Waiting for authoritative recovery evidence. Submitted transactions may still confirm; no overlapping preparation will start.');
                     document.getElementById('coinPrepCancelBtn').style.display = 'none';
                     document.getElementById('cpProgressDoneFallback').style.display = 'none';
+                    const stoppedReason = recovery.canReview ? coinPrepStoppedReason(status) : '';
+                    if (stoppedReason) showCoinPrepStopped(stoppedReason);
                     // Worker percentages/errors cannot declare journal-held effects complete.
                     return;
                 }
@@ -38647,6 +38926,7 @@ async function startupSelectFingerprint(fingerprint, cardEl) {
         const result = await resp.json();
 
         if (result.success) {
+            startupSelectFingerprint._waits = 0;
             debugLog('[STARTUP] Start command accepted — beginning poll...');
             document.getElementById('startupStartingText').textContent =
                 _startupWalletLabel + ' start command sent — waiting for services to come online...';
@@ -38657,7 +38937,17 @@ async function startupSelectFingerprint(fingerprint, cardEl) {
                 result.sage_min_required_version || MIN_SUPPORTED_SAGE_VERSION,
                 result.error || ''
             );
+        } else if (result.reason === 'STARTUP_CONFIRMING' && (startupSelectFingerprint._waits || 0) < 36) {
+            // CATalyst is still finishing its startup safety checks (usually
+            // under two minutes). Wait and retry instead of reporting a
+            // failure the user cannot act on.
+            startupSelectFingerprint._waits = (startupSelectFingerprint._waits || 0) + 1;
+            document.getElementById('startupStartingText').textContent =
+                'Finishing startup safety checks — connecting ' + _startupWalletLabel + ' automatically...';
+            setTimeout(() => startupSelectFingerprint(fingerprint, cardEl), 5000);
+            return;
         } else {
+            startupSelectFingerprint._waits = 0;
             startupShowError('Failed to start ' + _startupWalletLabel + ': ' + (result.error || 'Unknown error'));
         }
     } catch (err) {

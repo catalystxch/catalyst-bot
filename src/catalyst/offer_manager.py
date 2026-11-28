@@ -59,6 +59,7 @@ import offer_registry
 from refresh_safety import RefreshPlan, plan_refresh
 from replacement_capacity import COIN_PURPOSES
 from sage_offer_wire import canonical_sage_offer_text
+import sage_cancel_contract
 from tx_fees import get_effective_transaction_fee_mojos
 import wallet
 from cancel_outcomes import (
@@ -677,6 +678,21 @@ class OfferManager:
                 issues.append(("registry_parent_conflict", intent))
                 continue
             if intent.get("child_intent_id"):
+                released = database.release_terminal_refresh_child(intent["intent_id"])
+                if released.get("released"):
+                    log_event(
+                        "info",
+                        "refresh_lineage_dead_child_released",
+                        f"{side} replacement offer closed before its parent "
+                        "was retired; the parent stays live as an ordinary offer",
+                        data={
+                            "side": side,
+                            "parent_intent_id": intent["intent_id"],
+                            "child_intent_id": released.get("child_intent_id"),
+                        },
+                    )
+                    intent = released["parent"]
+            if intent.get("child_intent_id"):
                 completion = database.refresh_lineage_completion(
                     intent["intent_id"], require_visible=True
                 )
@@ -724,14 +740,22 @@ class OfferManager:
                 )
                 continue
             if intent.get("parent_intent_id"):
-                if (
-                    database.get_refresh_lineage_commit_for_child(intent["intent_id"])
-                    is None
+                if database.get_refresh_lineage_commit_for_child(
+                    intent["intent_id"]
+                ) is None and not database.refresh_parent_closed_without_cancel(
+                    intent["parent_intent_id"]
                 ):
                     resume_actions.append(
                         ("wait", intent, "awaiting_parent_completion")
                     )
                     continue
+            if intent.get("lifecycle_state") == "terminal":
+                # Task 9 proved this offer closed after the open-offer
+                # snapshot was read. That is a stale snapshot, not a
+                # conflict: wait for the next sync (live 2026-11-20 03:41, a
+                # confirmed cancel latched the bot permanently).
+                resume_actions.append(("wait", intent, "awaiting_terminal_projection"))
+                continue
             if intent.get("lifecycle_state") not in {"created", "visible"}:
                 issues.append(("registry_parent_conflict", intent))
                 continue
@@ -776,12 +800,21 @@ class OfferManager:
         # exact identity, state, and slot validation.  Task 8 remains the
         # only cancellation authority and owns its wallet effect.
         action_priority = {"commit": 0, "cancel": 1, "wait": 2}
+        # Every cancel-ready parent goes into ONE Task 8 call, which Sage
+        # settles as a single native bulk-cancel transaction.  Cancelling one
+        # parent per cycle serialised a requote behind one block per offer
+        # (live 2026-11-26: a 10-offer inner requote took ~5 min per parent
+        # while the replaced quotes stayed live beside their children).
+        cancel_batch: List[str] = []
+        deferred_pause: Optional[str] = None
         for action, parent, pause in sorted(
             resume_actions,
             key=lambda item: (action_priority[item[0]], item[1]["intent_id"]),
         ):
             if action == "wait":
-                return {}, pause
+                if cancel_batch:
+                    break
+                return {}, deferred_pause or pause
             if action == "commit":
                 completion = database.commit_refresh_lineage_completion(
                     parent["intent_id"]
@@ -807,7 +840,10 @@ class OfferManager:
                 parent["intent_id"], require_visible=True
             )
             if not eligibility.get("eligible"):
-                return {}, "awaiting_visibility_or_terminal_proof"
+                deferred_pause = (
+                    deferred_pause or "awaiting_visibility_or_terminal_proof"
+                )
+                continue
             trade_id = parent.get("sage_trade_id")
             events = database.get_offer_operation_events(f"cancel:{trade_id}")
             if events:
@@ -816,11 +852,16 @@ class OfferManager:
                     latest.get("phase") == "RECONCILED"
                     and latest.get("outcome") == CANCEL_CONFIRMED
                 ):
-                    return {}, "awaiting_task8_task9"
+                    deferred_pause = deferred_pause or "awaiting_task8_task9"
+                    continue
+            cancel_batch.append(trade_id)
+        if cancel_batch:
             self.cancel_offers(
-                [trade_id], reason="refresh_lineage", skip_confirmation=False
+                cancel_batch, reason="refresh_lineage", skip_confirmation=False
             )
             return {}, "awaiting_task8_task9"
+        if deferred_pause is not None:
+            return {}, deferred_pause
         return candidates, None
 
     def _advance_pending_refresh_lineage(
@@ -865,10 +906,17 @@ class OfferManager:
         establish the runtime cancellation effect phase before invoking it.
         """
 
-        return {
-            "buy": self._advance_pending_refresh_lineage(open_buys, "buy"),
-            "sell": self._advance_pending_refresh_lineage(open_sells, "sell"),
-        }
+        result: Dict[str, Optional[str]] = {}
+        for side, open_offers in (("buy", open_buys), ("sell", open_sells)):
+            try:
+                result[side] = self._advance_pending_refresh_lineage(open_offers, side)
+            except mutation_gate.MutationBlocked:
+                # The other side's parent cancel was just submitted and now
+                # awaits on-chain proof, closing the gate. This side's cancel
+                # was refused before any wallet effect; it resumes on a later
+                # cycle once the proof settles (live, 2026-11-19 07:16).
+                result[side] = "awaiting_cancel_confirmation"
+        return result
 
     def __init__(self):
         # Track which offers the bot cancelled (vs externally filled).
@@ -897,6 +945,7 @@ class OfferManager:
         self._pending_cancel_retries: Dict[str, Dict] = {}
         self._max_cancel_retries: int = 5
         self._cancel_retry_backoff_seconds: int = 30
+        self._cancel_exhausted_retry_seconds: int = 600
         # A retry that submits a Sage cancellation must remain the sole
         # mutation owner while Task 9 proves the resulting spend.  The API
         # safety callback reads this exact operation ID so it can defer its
@@ -1438,6 +1487,57 @@ class OfferManager:
         if desig == "dust":
             return 2
         return 3
+
+    # A sell may shrink to a tier coin holding at least this share of it.
+    _SELL_SHRINK_MIN_FRACTION = Decimal("0.80")
+
+    def _shrunk_sell_coin(
+        self,
+        *,
+        coin_size_tier: str,
+        spend_amount: int,
+        spendable_amounts: Dict[str, int],
+        used_coin_ids: set,
+    ) -> Optional[tuple]:
+        """Largest free tier coin that covers most of a sell that outgrew it.
+
+        Close the Gap lowers the sell price, so the same XCH size needs more
+        CAT than the tier coins were split for (live 2026-11-22: inner sells
+        needed ~25.4k MZ, the inner coins held 21.6k-22.6k, and every sell was
+        skipped). The caller sells the whole coin at the target price instead.
+        Returns ``(wallet_coin_id, amount_mojos)`` or None.
+        """
+
+        if spend_amount <= 0:
+            return None
+        floor = int(Decimal(spend_amount) * self._SELL_SHRINK_MIN_FRACTION)
+
+        def _norm(value) -> str:
+            return str(value or "").strip().lower().removeprefix("0x")
+
+        spendable = {_norm(k): (k, int(v)) for k, v in spendable_amounts.items()}
+        used = {_norm(c) for c in used_coin_ids} | {
+            _norm(c) for c in (getattr(self, "_cycle_used_coin_ids", None) or set())
+        }
+        try:
+            rows = database.get_free_coins("cat")
+        except Exception:
+            return None
+        best = None
+        for row in rows:
+            if row.get("designation") != "tier_spare":
+                continue
+            if str(row.get("assigned_tier") or "").lower() != coin_size_tier:
+                continue
+            key = _norm(row.get("coin_id"))
+            if key in used or key not in spendable:
+                continue
+            wallet_coin_id, amount = spendable[key]
+            if not floor <= amount < spend_amount:
+                continue
+            if best is None or amount > best[1]:
+                best = (wallet_coin_id, amount)
+        return best
 
     def _select_coin_for_offer(
         self,
@@ -2049,6 +2149,24 @@ class OfferManager:
         if not normalized.startswith("0x"):
             normalized = "0x" + normalized
         return normalized
+
+    @staticmethod
+    def _refresh_slot_order(staged: List[tuple]) -> List[int]:
+        """Slots to refresh, oldest live offer first.
+
+        Prices come from each slot, so order only decides which slots get a
+        coin when matching tier coins run short.  Slot-number order let the
+        same low slots win every round and starved the rest (live 2026-11-26:
+        three inner offers per side stayed at a prior Close the Gap price while
+        every requote re-replaced slots 0-6).  Oldest-first rotates coverage.
+        """
+
+        def key(item: tuple) -> tuple:
+            offer, _parent, slot = item
+            created = offer.get("created_at") if isinstance(offer, dict) else None
+            return (str(created or ""), slot)
+
+        return [slot for _offer, _parent, slot in sorted(staged, key=key)]
 
     def _sort_open_offers_for_requote(
         self, offers: List[Dict], side: str, mid_price: Decimal = None
@@ -3101,32 +3219,33 @@ class OfferManager:
             }
             self._offer_creation_crash_boundary("before_intent_commit", intent)
             try:
-                database.prepare_offer_intent(
-                    intent_id=intent.intent_id,
-                    operation_id=intent.operation_id,
-                    event_id=f"{intent.operation_id}:prepared",
-                    run_id=run_id,
-                    wallet_fingerprint_hash=wallet_hash,
-                    network=network,
-                    asset_id=intent.asset_id,
-                    side=intent.side,
-                    tier=intent.tier,
-                    purpose=intent.purpose,
-                    slot_key=intent.slot_key,
-                    generation=intent.generation,
-                    parent_intent_id=intent.parent_intent_id,
-                    offered_amount_atomic=intent.offered_amount_atomic,
-                    requested_amount_atomic=intent.requested_amount_atomic,
-                    selected_coin_ids_json=[intent.selected_coin_id],
-                    cat_decimals=int(getattr(cfg, "CAT_DECIMALS", 3)),
-                    fee_mojos_xch=0,
-                    fee_provenance="EXPLICIT_CREATE_OFFER_FEE_V1",
-                    wallet_identity_json=journal,
-                    evidence_json=prepared_evidence,
-                    prepared_at=prepared_at,
-                    reserve_selected_coins=True,
-                    require_new_intent=True,
-                )
+                with mutation_gate.offer_operation_admission("wallet:create_offer"):
+                    database.prepare_offer_intent(
+                        intent_id=intent.intent_id,
+                        operation_id=intent.operation_id,
+                        event_id=f"{intent.operation_id}:prepared",
+                        run_id=run_id,
+                        wallet_fingerprint_hash=wallet_hash,
+                        network=network,
+                        asset_id=intent.asset_id,
+                        side=intent.side,
+                        tier=intent.tier,
+                        purpose=intent.purpose,
+                        slot_key=intent.slot_key,
+                        generation=intent.generation,
+                        parent_intent_id=intent.parent_intent_id,
+                        offered_amount_atomic=intent.offered_amount_atomic,
+                        requested_amount_atomic=intent.requested_amount_atomic,
+                        selected_coin_ids_json=[intent.selected_coin_id],
+                        cat_decimals=int(getattr(cfg, "CAT_DECIMALS", 3)),
+                        fee_mojos_xch=0,
+                        fee_provenance="EXPLICIT_CREATE_OFFER_FEE_V1",
+                        wallet_identity_json=journal,
+                        evidence_json=prepared_evidence,
+                        prepared_at=prepared_at,
+                        reserve_selected_coins=True,
+                        require_new_intent=True,
+                    )
             except Exception as exc:
                 message = str(exc)
                 if (
@@ -4644,10 +4763,14 @@ class OfferManager:
             #     mid has drifted. Falls back to the grid formula when
             #     the target tier is empty or the surrounding data is
             #     insufficient.
+            # A Close the Gap inner slot is priced by _get_ladder_price (the
+            # campaign price, or the normal edge for a paused refill), never
+            # interpolated between surviving tightened inner offers.
             if (
                 interpolate_refill_prices
                 and slot_sequence is not None
                 and existing_prices_by_tier
+                and not self._close_gap_owns_slot(slot, side, total_slots)
             ):
                 price = self._interpolate_refill_price(
                     slot,
@@ -4931,7 +5054,36 @@ class OfferManager:
                     max_amount_mojos=_max_coin,
                     tier_sizes_mojos=_tier_sizes_mojos_for_select,
                 )
+                shrunk_to_coin = None
+                if not coin_id and side == "sell" and exact_tier_spend_mode:
+                    shrunk_to_coin = self._shrunk_sell_coin(
+                        coin_size_tier=coin_size_pref,
+                        spend_amount=spend_amount,
+                        spendable_amounts=spendable_amounts,
+                        used_coin_ids=used_coin_ids,
+                    )
+                    if shrunk_to_coin is not None:
+                        coin_id = shrunk_to_coin[0]
                 spec["coin_id"] = coin_id
+                if shrunk_to_coin is not None:
+                    coin_amount = int(shrunk_to_coin[1])
+                    shrunk_cat = mojos_to_cat(coin_amount, decimals)
+                    shrunk_xch_mojos = xch_to_mojos(shrunk_cat * spec["price"])
+                    log_event(
+                        "info",
+                        "sell_offer_shrunk_to_coin",
+                        f"Sell slot {spec['slot']} ({spec['tier']}) outgrew its "
+                        f"coins at {spec['price']:.8f}; selling a whole "
+                        f"{shrunk_cat} CAT coin instead of "
+                        f"{mojos_to_cat(spend_amount, decimals)}",
+                        data={"slot": spec["slot"], "tier": spec["tier"]},
+                    )
+                    spec["size_xch"] = mojos_to_xch(shrunk_xch_mojos)
+                    spec["cat_amount"] = shrunk_cat
+                    spec["offer_dict"] = {
+                        str(wallet_cat): -coin_amount,
+                        str(cfg.WALLET_ID_XCH): int(shrunk_xch_mojos),
+                    }
                 if coin_id:
                     spec["selected_coin_amount"] = spendable_amounts.get(coin_id)
                     used_coin_ids.add(coin_id)
@@ -5236,8 +5388,15 @@ class OfferManager:
                 # Coin exhaustion is an expected operational state (not a code
                 # defect) — already tracked by record_slot_coin_failure /
                 # slot_suspended, so downgrade to debug to avoid log spam.
+                # A creation the safety gate refused before any wallet effect
+                # (the latch is closed while a cancel settles) is an expected
+                # wait; live 2026-11-20 it logged ~30 ERRORs per cycle.
                 _fail_level = (
-                    "debug" if error_msg == "no_unique_coin_preselected" else "error"
+                    "debug"
+                    if error_msg == "no_unique_coin_preselected"
+                    else "info"
+                    if error_msg == "Offer creation authority denied"
+                    else "error"
                 )
                 if _fail_level != "debug":
                     print(f"  ❌ {fail_msg}", flush=True)
@@ -5492,8 +5651,33 @@ class OfferManager:
         This creates a smooth orderbook: tight offers near mid price
         (where most fills happen) and wider offers at the extremes.
         """
+        thin_mode = bool(getattr(cfg, "THIN_MARKET_MODE", False))
+        cg_edge = (getattr(self, "_close_gap_inner_edges", None) or {}).get(side)
+        use_cg_price = False
+        if self._close_gap_owns_slot(slot, side, max_offers):
+            edge_slots = self._close_gap_edge_slot_set(side)
+            if not getattr(self, "_close_gap_refill_at_edge", False):
+                use_cg_price = True
+            elif getattr(self, "_close_gap_requote_in_progress", False):
+                # Paused: a requote keeps the unfilled inner offers at the
+                # Close the Gap price, but a slot refilled at the edge during
+                # this pause stays at the edge.
+                use_cg_price = slot not in edge_slots
+            else:
+                # Paused refill of a filled slot: the normal edge price.
+                edge_slots.add(slot)
+        if use_cg_price:
+            cg_price = thin_market_slot_price(
+                slot,
+                side,
+                cg_edge,
+                getattr(cfg, "THIN_MARKET_LADDER_DEPTH_BPS", Decimal("1000")),
+                max_offers,
+            )
+            if cg_price is not None:
+                return cg_price
         thin_edge = (getattr(self, "_thin_market_edges", None) or {}).get(side)
-        if thin_edge is not None and bool(getattr(cfg, "THIN_MARKET_MODE", False)):
+        if thin_edge is not None and thin_mode:
             # Thin-market ladders start at their outside-book edge and reach
             # a fixed depth from it; the midpoint spread does not apply.
             thin_price = thin_market_slot_price(
@@ -5525,6 +5709,117 @@ class OfferManager:
             self._thin_market_edges = {}
         else:
             self._thin_market_edges = {"buy": buy_edge, "sell": sell_edge}
+
+    def set_close_gap_inner_edges(
+        self,
+        buy: Optional[Decimal],
+        sell: Optional[Decimal],
+        *,
+        refill_at_edge: bool,
+    ) -> None:
+        """Record Close the Gap prices for the inner tier.
+
+        Both None clears them. With refill_at_edge, new inner offers keep
+        the outside-book edge price; only requotes use the Close the Gap
+        price.
+        """
+        edges = {}
+        if buy is not None:
+            edges["buy"] = buy
+        if sell is not None:
+            edges["sell"] = sell
+        self._close_gap_inner_edges = edges
+        self._close_gap_refill_at_edge = bool(refill_at_edge)
+        if not edges or not refill_at_edge:
+            # Not paused any more: refilled slots rejoin the campaign price.
+            self._close_gap_edge_slots = {"buy": set(), "sell": set()}
+
+    def _close_gap_owns_slot(self, slot: int, side: str, total_slots: int) -> bool:
+        """Is this an inner slot whose price Close the Gap decides?"""
+        if not bool(getattr(cfg, "THIN_MARKET_MODE", False)):
+            return False
+        if (getattr(self, "_close_gap_inner_edges", None) or {}).get(side) is None:
+            return False
+        return self._classify_tier(slot, total_slots, side) == "inner"
+
+    def _close_gap_requote_slot_price(
+        self, slot: int, side: str, total_slots: int
+    ) -> Optional[Decimal]:
+        """The Close the Gap price a requote child for ``slot`` would get.
+
+        None when Close the Gap does not price this slot (not an inner slot,
+        no campaign, or a slot refilled at the edge during a pause).
+        """
+        if not self._close_gap_owns_slot(slot, side, total_slots):
+            return None
+        if getattr(self, "_close_gap_refill_at_edge", False) and (
+            slot in self._close_gap_edge_slot_set(side)
+        ):
+            return None
+        edge = (getattr(self, "_close_gap_inner_edges", None) or {}).get(side)
+        return thin_market_slot_price(
+            slot,
+            side,
+            edge,
+            getattr(cfg, "THIN_MARKET_LADDER_DEPTH_BPS", Decimal("1000")),
+            total_slots,
+        )
+
+    def _drop_close_gap_slots_at_target(
+        self, refresh_by_parent: Dict, open_offers: List[Dict], side: str
+    ) -> tuple:
+        """Remove refresh parents already at their slot's Close the Gap price.
+
+        Returns (remaining parents, number removed). Parents Close the Gap
+        does not price are always kept.
+        """
+        total_slots = int(
+            getattr(
+                cfg,
+                "MAX_ACTIVE_BUY_OFFERS" if side == "buy" else "MAX_ACTIVE_SELL_OFFERS",
+                0,
+            )
+            or 0
+        )
+        if total_slots <= 0 or not refresh_by_parent:
+            return refresh_by_parent, 0
+        price_by_trade = {
+            str(o.get("trade_id")): o.get("price_xch")
+            for o in open_offers or []
+            if isinstance(o, dict)
+        }
+        kept = {}
+        dropped = 0
+        tolerance_bps = Decimal("5")
+        for parent_id, entry in refresh_by_parent.items():
+            offer, _parent, slot = entry
+            target = self._close_gap_requote_slot_price(slot, side, total_slots)
+            raw = (offer or {}).get("price_xch")
+            if raw is None:
+                raw = price_by_trade.get(str((offer or {}).get("trade_id")))
+            try:
+                price = Decimal(str(raw)) if raw is not None else None
+            except (ArithmeticError, TypeError, ValueError):
+                price = None
+            if (
+                target is not None
+                and target > 0
+                and price is not None
+                and price.is_finite()
+                and abs(price - target) / target * Decimal("10000") < tolerance_bps
+            ):
+                dropped += 1
+                continue
+            kept[parent_id] = entry
+        return kept, dropped
+
+    def _close_gap_edge_slot_set(self, side: str) -> set:
+        """Inner slots refilled at the normal edge during the current pause."""
+        slots = getattr(self, "_close_gap_edge_slots", None)
+        if not isinstance(slots, dict):
+            slots = {"buy": set(), "sell": set()}
+            self._close_gap_edge_slots = slots
+        return slots.setdefault(side, set())
 
     def _interpolate_refill_price(
         self,
@@ -5854,345 +6149,411 @@ class OfferManager:
 
         Returns dict with offers, fully_replaced, replaced_count, target_count.
         """
-        del force_cancel_storm
-        # NOTE: _last_requote_time is set only when we actually do work (create or cancel).
-        # Early returns (no spares, create failed) intentionally leave it unchanged so the
-        # next cycle's cooldown check doesn't see a false "just requoted" timestamp and
-        # suppress a genuine retry when conditions improve.
-
-        # ── Gather open offers to replace ──
-        all_open = get_open_offers(side=side, cat_asset_id=cfg.CAT_ASSET_ID)
-        open_offers = [o for o in all_open if o.get("tier") not in ("boost", "sniper")]
-        pending_lineage_pause = self._advance_pending_refresh_lineage(open_offers, side)
-        if pending_lineage_pause is not None:
-            log_event(
-                "info",
-                "requote_pending_lineage_paused",
-                f"Requote {side}: {pending_lineage_pause}; holding new children",
-            )
-            pending_count = len(open_offers)
-            return {
-                "offers": [],
-                "fully_replaced": False,
-                "replaced_count": 0,
-                "target_count": pending_count,
-                "original_target_count": pending_count,
-                "pending_cancel_count": 0,
-                "failed_cancel_count": 0,
-                "tier_filter_drained": False,
-                "refresh_paused": True,
-            }
-        # Wallet omission is diagnostic only.  Durable nonterminal rows remain
-        # capacity-owning until Task 9 commits exact terminal proof.
-        # Sort most-at-risk first so cancels prioritise the stale-est offers.
-        open_offers = self._sort_open_offers_for_requote(
-            open_offers, side, mid_price=current_price
+        previous_close_gap_requote = getattr(
+            self, "_close_gap_requote_in_progress", False
         )
+        self._close_gap_requote_in_progress = True
+        try:
+            del force_cancel_storm
+            # NOTE: _last_requote_time is set only when we actually do work (create or cancel).
+            # Early returns (no spares, create failed) intentionally leave it unchanged so the
+            # next cycle's cooldown check doesn't see a false "just requoted" timestamp and
+            # suppress a genuine retry when conditions improve.
 
-        # ── Graduated response: tier filter + budget cap ──
-        # Track pre-filter count so the cold-start detection below can tell
-        # "this side is truly empty" (do a full rebuild) apart from "the tier
-        # filter drained the scope but other tiers are still live" (do
-        # nothing — the ladder-fill path will refill the cancelled tier on
-        # the next cycle with proper tier-matched coins).
-        pre_filter_offer_count = len(open_offers)
-        if allowed_tiers:
-            _before = len(open_offers)
+            # ── Gather open offers to replace ──
+            all_open = get_open_offers(side=side, cat_asset_id=cfg.CAT_ASSET_ID)
             open_offers = [
-                o
-                for o in open_offers
-                if str(o.get("tier") or "mid").lower() in allowed_tiers
+                o for o in all_open if o.get("tier") not in ("boost", "sniper")
             ]
-            if len(open_offers) < _before:
+            try:
+                pending_lineage_pause = self._advance_pending_refresh_lineage(
+                    open_offers, side
+                )
+            except mutation_gate.MutationBlocked:
+                # Another cancel awaits on-chain proof, so the gate refused the
+                # lineage cancel before any wallet effect. Hold this side and
+                # retry next cycle instead of aborting the whole cycle (live
+                # 2026-11-20 07:11, loop_error).
+                pending_lineage_pause = "awaiting_cancel_confirmation"
+            if pending_lineage_pause is not None:
                 log_event(
                     "info",
-                    "requote_tier_filter",
-                    f"Tier filter ({', '.join(sorted(allowed_tiers))}): "
-                    f"{_before} → {len(open_offers)} offers to process",
+                    "requote_pending_lineage_paused",
+                    f"Requote {side}: {pending_lineage_pause}; holding new children",
                 )
-        # `original_target_count` captures how many offers the requote
-        # SHOULD replace before the per-cycle budget cap trims the list.
-        # It is returned alongside the truncated target_count so callers
-        # can tell the difference between a true full-replace and "we
-        # capped at the budget and the rest of the old quotes are still
-        # live." Previously only the truncated count was exposed, so a
-        # capped FULL requote could report fully_replaced=True while 20+
-        # stale offers sat exposed at the old mid until the next cycle.
-        original_target_count = len(open_offers)
-        if max_offers > 0 and len(open_offers) > max_offers:
-            _full = len(open_offers)
-            open_offers = open_offers[:max_offers]
-            log_event(
-                "info",
-                "requote_budget_cap",
-                f"Budget cap: processing {max_offers} of {_full} offers "
-                f"this cycle (rest deferred)",
+                pending_count = len(open_offers)
+                return {
+                    "offers": [],
+                    "fully_replaced": False,
+                    "replaced_count": 0,
+                    "target_count": pending_count,
+                    "original_target_count": pending_count,
+                    "pending_cancel_count": 0,
+                    "failed_cancel_count": 0,
+                    "tier_filter_drained": False,
+                    "refresh_paused": True,
+                }
+            # Wallet omission is diagnostic only.  Durable nonterminal rows remain
+            # capacity-owning until Task 9 commits exact terminal proof.
+            # Sort most-at-risk first so cancels prioritise the stale-est offers.
+            open_offers = self._sort_open_offers_for_requote(
+                open_offers, side, mid_price=current_price
             )
 
-        target_count = len(open_offers)
+            # ── Graduated response: tier filter + budget cap ──
+            # Track pre-filter count so the cold-start detection below can tell
+            # "this side is truly empty" (do a full rebuild) apart from "the tier
+            # filter drained the scope but other tiers are still live" (do
+            # nothing — the ladder-fill path will refill the cancelled tier on
+            # the next cycle with proper tier-matched coins).
+            pre_filter_offer_count = len(open_offers)
+            if allowed_tiers:
+                _before = len(open_offers)
+                open_offers = [
+                    o
+                    for o in open_offers
+                    if str(o.get("tier") or "mid").lower() in allowed_tiers
+                ]
+                if len(open_offers) < _before:
+                    log_event(
+                        "info",
+                        "requote_tier_filter",
+                        f"Tier filter ({', '.join(sorted(allowed_tiers))}): "
+                        f"{_before} → {len(open_offers)} offers to process",
+                    )
+            # `original_target_count` captures how many offers the requote
+            # SHOULD replace before the per-cycle budget cap trims the list.
+            # It is returned alongside the truncated target_count so callers
+            # can tell the difference between a true full-replace and "we
+            # capped at the budget and the rest of the old quotes are still
+            # live." Previously only the truncated count was exposed, so a
+            # capped FULL requote could report fully_replaced=True while 20+
+            # stale offers sat exposed at the old mid until the next cycle.
+            original_target_count = len(open_offers)
+            if max_offers > 0 and len(open_offers) > max_offers:
+                _full = len(open_offers)
+                open_offers = open_offers[:max_offers]
+                log_event(
+                    "info",
+                    "requote_budget_cap",
+                    f"Budget cap: processing {max_offers} of {_full} offers "
+                    f"this cycle (rest deferred)",
+                )
 
-        log_event(
-            "info",
-            "requote_start",
-            f"Requote {side}: {target_count} offers to replace, "
-            f"new price {current_price:.8f}",
-        )
+            target_count = len(open_offers)
 
-        # ── Tier filter emptied the requote scope, but side is not cold ──
-        # Happens after a defensive-cancel clears one tier in the wallet just
-        # before this requote runs. Pre-fix behavior: fell through to the
-        # cold-start branch below and rebuilt the FULL ladder, colliding with
-        # the untouched outer/mid/extreme offers and producing duplicate-offer
-        # storms that the trim pass had to clean up (post-mortem 2026-04-22
-        # 05:10 cascade). Correct behavior: let the standard ladder-fill path
-        # restore the cancelled tier on the next cycle with tier-matched
-        # coins.
-        if not open_offers and allowed_tiers and pre_filter_offer_count > 0:
             log_event(
                 "info",
-                "requote_tier_empty_skip",
-                f"Tier filter drained requote scope for {side} "
-                f"({pre_filter_offer_count} non-matching offers still "
-                f"live) — deferring to ladder-fill on next cycle",
+                "requote_start",
+                f"Requote {side}: {target_count} offers to replace, "
+                f"new price {current_price:.8f}",
             )
-            return {
-                "offers": [],
-                "fully_replaced": False,
-                "replaced_count": 0,
-                "target_count": 0,
-                "original_target_count": 0,
-                "tier_filter_drained": True,
+
+            # ── Tier filter emptied the requote scope, but side is not cold ──
+            # Happens after a defensive-cancel clears one tier in the wallet just
+            # before this requote runs. Pre-fix behavior: fell through to the
+            # cold-start branch below and rebuilt the FULL ladder, colliding with
+            # the untouched outer/mid/extreme offers and producing duplicate-offer
+            # storms that the trim pass had to clean up (post-mortem 2026-04-22
+            # 05:10 cascade). Correct behavior: let the standard ladder-fill path
+            # restore the cancelled tier on the next cycle with tier-matched
+            # coins.
+            if not open_offers and allowed_tiers and pre_filter_offer_count > 0:
+                log_event(
+                    "info",
+                    "requote_tier_empty_skip",
+                    f"Tier filter drained requote scope for {side} "
+                    f"({pre_filter_offer_count} non-matching offers still "
+                    f"live) — deferring to ladder-fill on next cycle",
+                )
+                return {
+                    "offers": [],
+                    "fully_replaced": False,
+                    "replaced_count": 0,
+                    "target_count": 0,
+                    "original_target_count": 0,
+                    "tier_filter_drained": True,
+                }
+
+            # ── Wallet-truth cold-start guard ──
+            # Before the "no offers anywhere" branch triggers a full ladder
+            # rebuild, double-check against the wallet snapshot. During the
+            # post-mortem cascade, the DB briefly showed zero open offers for a
+            # side (cancelled records) while Sage still held live "zombie"
+            # offers — a cold-start rebuild at that moment would stack a full
+            # ladder on top of the zombies and overshoot the cap. If the
+            # wallet says offers are still live, defer; the regular
+            # reconcile + ladder-fill paths will catch up on the next cycle.
+            if (
+                not open_offers
+                and live_offer_ids is not None
+                and len(live_offer_ids) > 0
+            ):
+                log_event(
+                    "info",
+                    "requote_skip_wallet_has_offers",
+                    f"DB shows {side} empty but wallet still holds "
+                    f"{len(live_offer_ids)} live offer(s) — deferring "
+                    f"cold-start rebuild to avoid zombie pile-up",
+                )
+                return {
+                    "offers": [],
+                    "fully_replaced": False,
+                    "replaced_count": 0,
+                    "target_count": 0,
+                    "original_target_count": 0,
+                    "tier_filter_drained": False,
+                }
+
+            # ── Cold start: no existing offers → full ladder ──
+            if not open_offers:
+                log_event(
+                    "info",
+                    "requote_cold_start",
+                    f"No existing offers for {side} — creating full ladder",
+                )
+                fresh = self.create_ladder(
+                    current_price,
+                    side,
+                    risk_manager=risk_manager,
+                    spread_fraction=spread_fraction,
+                    coin_ids_enabled=cfg.COIN_IDS_ENABLED,
+                    price_cap=price_cap,
+                    price_floor=price_floor,
+                    market_confidence=market_confidence,
+                )
+                if dexie_manager and fresh:
+                    for offer in fresh:
+                        bech32 = offer.get("offer_bech32", "")
+                        trade_id = offer.get("trade_id", "")
+                        if bech32 and trade_id:
+                            dexie_manager.queue_post(bech32, trade_id)
+                    log_event(
+                        "info",
+                        "requote_cold_start_queued",
+                        f"Queued {len(fresh)} fresh {side} offers to Dexie",
+                    )
+                # An empty result means the wallet/coin or publication gate did
+                # not create a replacement. Leave the side eligible to retry on
+                # the next cycle rather than imposing a false cooldown.
+                if fresh:
+                    with self._lock:
+                        self._last_requote_time[side] = time.time()
+                return {
+                    "offers": fresh,
+                    "fully_replaced": bool(fresh),
+                    "replaced_count": len(fresh),
+                    "target_count": 0,
+                    "original_target_count": 0,
+                    "tier_filter_drained": False,
+                }
+
+            # Pending children normally consume the overlap coin that makes the
+            # new-child planner pause.  Resume their already-durable lineage
+            # before consulting capacity, otherwise Task 8/9 closure could be
+            # stranded forever at zero spares.
+            refresh_by_parent, refresh_pause = self._collect_staged_refresh_parents(
+                open_offers, side
+            )
+            if refresh_pause is not None:
+                log_event(
+                    "info",
+                    "requote_staged_refresh_paused",
+                    f"Requote {side}: {refresh_pause}; holding new children",
+                )
+                return {
+                    "offers": [],
+                    "fully_replaced": False,
+                    "replaced_count": 0,
+                    "target_count": target_count,
+                    "original_target_count": original_target_count,
+                    "pending_cancel_count": 0,
+                    "failed_cancel_count": 0,
+                    "tier_filter_drained": False,
+                    "refresh_paused": True,
+                }
+
+            # ── Close the Gap: leave inner slots already at their price ──
+            # Children are created in slot order, so with fewer coins than
+            # slots a requote kept recreating the at-target slots 0-2 at
+            # identical prices while off-target stragglers never got a coin
+            # (live 2026-11-24: slot 0 refreshed 40+ times, a fee each).
+            refresh_by_parent, at_target = self._drop_close_gap_slots_at_target(
+                refresh_by_parent, open_offers, side
+            )
+            if at_target:
+                target_count = len(refresh_by_parent)
+                original_target_count = max(
+                    target_count, original_target_count - at_target
+                )
+                log_event(
+                    "info",
+                    "requote_skip_close_gap_at_target",
+                    f"Requote {side}: {at_target} inner offer(s) already at "
+                    f"their Close the Gap price left alone; "
+                    f"{target_count} to replace",
+                    data={
+                        "side": side,
+                        "at_target": at_target,
+                        "to_replace": target_count,
+                    },
+                )
+                if not refresh_by_parent:
+                    return {
+                        "offers": [],
+                        "fully_replaced": True,
+                        "replaced_count": 0,
+                        "target_count": 0,
+                        "original_target_count": 0,
+                        "pending_cancel_count": 0,
+                        "failed_cancel_count": 0,
+                        "tier_filter_drained": True,
+                    }
+
+            # ── Count spare coins ──
+            # Use DB coin tracking (which knows tier designations) rather than the
+            # raw wallet RPC so that fee/sniper/reserve coins are not counted as
+            # usable — they fail preselection and produce wasted RPC round-trips.
+            wallet_type_str = "cat" if side == "sell" else "xch"
+            spare_count = 0
+            try:
+                from database import get_free_coins
+
+                _db_free = get_free_coins(wallet_type_str)
+                _TRADING_DESIGS = {"tier_spare", "tier_active"}
+                _SKIP_TIERS = {"none", "sniper", "reserve", "fee"}
+                spare_count = sum(
+                    1
+                    for c in _db_free
+                    if c.get("designation", "") in _TRADING_DESIGS
+                    and c.get("assigned_tier", "none") not in _SKIP_TIERS
+                    and _has_authoritative_coin_purpose(c)
+                )
+            except Exception as exc:
+                # The durable free-pool query is the reservation authority.  A
+                # wallet count cannot safely replace it because it omits Task 4
+                # selections and could create over a protected offer.
+                log_event(
+                    "warning",
+                    "requote_spare_query_blocked",
+                    f"Requote {side}: durable spare query failed closed: {exc}",
+                )
+                spare_count = 0
+
+            log_event(
+                "info",
+                "requote_spare_coins",
+                f"Spare {side} coins: {spare_count} (tier-designated)",
+            )
+
+            if spare_count == 0:
+                log_event(
+                    "info",
+                    "requote_no_spares",
+                    f"Requote {side}: 0 spare coins — cannot create "
+                    f"replacements, trim pass will clean excess if needed",
+                )
+                return {
+                    "offers": [],
+                    "fully_replaced": False,
+                    "replaced_count": 0,
+                    "target_count": target_count,
+                    "original_target_count": original_target_count,
+                    "pending_cancel_count": 0,
+                    "failed_cancel_count": 0,
+                    "tier_filter_drained": False,
+                }
+
+            # Task 11 refresh is create-child-first.  The exact cohort was
+            # validated above; Task 12 still owns purpose-separated capacity.
+            refresh_plan = self.plan_staged_refresh(
+                [
+                    {
+                        "intent_id": intent_id,
+                        "severity": max(0, target_count - index),
+                        "slot_key": parent["slot_key"],
+                        "generation": parent["generation"],
+                    }
+                    for index, (intent_id, (_offer, parent, _slot)) in enumerate(
+                        refresh_by_parent.items()
+                    )
+                ],
+                overlap_capacity=spare_count,
+                batch_size=target_count,
+            )
+            if refresh_plan.mode != "stage":
+                log_event(
+                    "info",
+                    "requote_staged_refresh_paused",
+                    f"Requote {side}: {refresh_plan.reason}",
+                )
+                return {
+                    "offers": [],
+                    "fully_replaced": False,
+                    "replaced_count": 0,
+                    "target_count": target_count,
+                    "original_target_count": original_target_count,
+                    "pending_cancel_count": 0,
+                    "failed_cancel_count": 0,
+                    "tier_filter_drained": False,
+                    "refresh_paused": True,
+                }
+            staged = [
+                refresh_by_parent[parent_id]
+                for parent_id in refresh_plan.stage_parent_ids
+            ]
+            refresh_parent_ids = {
+                slot: parent["intent_id"] for _offer, parent, slot in staged
             }
-
-        # ── Wallet-truth cold-start guard ──
-        # Before the "no offers anywhere" branch triggers a full ladder
-        # rebuild, double-check against the wallet snapshot. During the
-        # post-mortem cascade, the DB briefly showed zero open offers for a
-        # side (cancelled records) while Sage still held live "zombie"
-        # offers — a cold-start rebuild at that moment would stack a full
-        # ladder on top of the zombies and overshoot the cap. If the
-        # wallet says offers are still live, defer; the regular
-        # reconcile + ladder-fill paths will catch up on the next cycle.
-        if not open_offers and live_offer_ids is not None and len(live_offer_ids) > 0:
-            log_event(
-                "info",
-                "requote_skip_wallet_has_offers",
-                f"DB shows {side} empty but wallet still holds "
-                f"{len(live_offer_ids)} live offer(s) — deferring "
-                f"cold-start rebuild to avoid zombie pile-up",
-            )
-            return {
-                "offers": [],
-                "fully_replaced": False,
-                "replaced_count": 0,
-                "target_count": 0,
-                "original_target_count": 0,
-                "tier_filter_drained": False,
-            }
-
-        # ── Cold start: no existing offers → full ladder ──
-        if not open_offers:
-            log_event(
-                "info",
-                "requote_cold_start",
-                f"No existing offers for {side} — creating full ladder",
-            )
-            fresh = self.create_ladder(
+            # Children are created while their parents are still open, so
+            # interpolating between surviving offers would recreate each child
+            # at its parent's price. Thin-market refresh children are priced
+            # from the current grid (_get_ladder_price) instead.
+            thin_refresh = bool(getattr(cfg, "THIN_MARKET_MODE", False))
+            new_offers = self.create_ladder(
                 current_price,
                 side,
+                num_offers=len(staged),
+                slot_sequence=self._refresh_slot_order(staged),
+                total_slots=(
+                    cfg.MAX_ACTIVE_BUY_OFFERS
+                    if side == "buy"
+                    else cfg.MAX_ACTIVE_SELL_OFFERS
+                ),
                 risk_manager=risk_manager,
                 spread_fraction=spread_fraction,
                 coin_ids_enabled=cfg.COIN_IDS_ENABLED,
                 price_cap=price_cap,
                 price_floor=price_floor,
+                interpolate_refill_prices=not thin_refresh,
+                refresh_parent_ids=refresh_parent_ids,
                 market_confidence=market_confidence,
             )
-            if dexie_manager and fresh:
-                for offer in fresh:
+            if dexie_manager:
+                for offer in new_offers:
                     bech32 = offer.get("offer_bech32", "")
                     trade_id = offer.get("trade_id", "")
                     if bech32 and trade_id:
                         dexie_manager.queue_post(bech32, trade_id)
-                log_event(
-                    "info",
-                    "requote_cold_start_queued",
-                    f"Queued {len(fresh)} fresh {side} offers to Dexie",
-                )
-            # An empty result means the wallet/coin or publication gate did
-            # not create a replacement. Leave the side eligible to retry on
-            # the next cycle rather than imposing a false cooldown.
-            if fresh:
+            # Queueing publication is not visibility.  The parent remains intact
+            # until the registry visibility boundary is durably recorded and Task
+            # 8 independently authorizes cancellation.
+            if new_offers:
                 with self._lock:
                     self._last_requote_time[side] = time.time()
             return {
-                "offers": fresh,
-                "fully_replaced": bool(fresh),
-                "replaced_count": len(fresh),
-                "target_count": 0,
-                "original_target_count": 0,
-                "tier_filter_drained": False,
-            }
-
-        # Pending children normally consume the overlap coin that makes the
-        # new-child planner pause.  Resume their already-durable lineage
-        # before consulting capacity, otherwise Task 8/9 closure could be
-        # stranded forever at zero spares.
-        refresh_by_parent, refresh_pause = self._collect_staged_refresh_parents(
-            open_offers, side
-        )
-        if refresh_pause is not None:
-            log_event(
-                "info",
-                "requote_staged_refresh_paused",
-                f"Requote {side}: {refresh_pause}; holding new children",
-            )
-            return {
-                "offers": [],
+                "offers": new_offers,
                 "fully_replaced": False,
-                "replaced_count": 0,
+                "replaced_count": len(new_offers),
                 "target_count": target_count,
                 "original_target_count": original_target_count,
                 "pending_cancel_count": 0,
                 "failed_cancel_count": 0,
-                "tier_filter_drained": False,
-                "refresh_paused": True,
-            }
-
-        # ── Count spare coins ──
-        # Use DB coin tracking (which knows tier designations) rather than the
-        # raw wallet RPC so that fee/sniper/reserve coins are not counted as
-        # usable — they fail preselection and produce wasted RPC round-trips.
-        wallet_type_str = "cat" if side == "sell" else "xch"
-        spare_count = 0
-        try:
-            from database import get_free_coins
-
-            _db_free = get_free_coins(wallet_type_str)
-            _TRADING_DESIGS = {"tier_spare", "tier_active"}
-            _SKIP_TIERS = {"none", "sniper", "reserve", "fee"}
-            spare_count = sum(
-                1
-                for c in _db_free
-                if c.get("designation", "") in _TRADING_DESIGS
-                and c.get("assigned_tier", "none") not in _SKIP_TIERS
-                and _has_authoritative_coin_purpose(c)
-            )
-        except Exception as exc:
-            # The durable free-pool query is the reservation authority.  A
-            # wallet count cannot safely replace it because it omits Task 4
-            # selections and could create over a protected offer.
-            log_event(
-                "warning",
-                "requote_spare_query_blocked",
-                f"Requote {side}: durable spare query failed closed: {exc}",
-            )
-            spare_count = 0
-
-        log_event(
-            "info",
-            "requote_spare_coins",
-            f"Spare {side} coins: {spare_count} (tier-designated)",
-        )
-
-        if spare_count == 0:
-            log_event(
-                "info",
-                "requote_no_spares",
-                f"Requote {side}: 0 spare coins — cannot create "
-                f"replacements, trim pass will clean excess if needed",
-            )
-            return {
-                "offers": [],
-                "fully_replaced": False,
-                "replaced_count": 0,
-                "target_count": target_count,
-                "original_target_count": original_target_count,
-                "pending_cancel_count": 0,
-                "failed_cancel_count": 0,
+                "lineage_pending_count": len(new_offers),
                 "tier_filter_drained": False,
             }
-
-        # Task 11 refresh is create-child-first.  The exact cohort was
-        # validated above; Task 12 still owns purpose-separated capacity.
-        refresh_plan = self.plan_staged_refresh(
-            [
-                {
-                    "intent_id": intent_id,
-                    "severity": max(0, target_count - index),
-                    "slot_key": parent["slot_key"],
-                    "generation": parent["generation"],
-                }
-                for index, (intent_id, (_offer, parent, _slot)) in enumerate(
-                    refresh_by_parent.items()
-                )
-            ],
-            overlap_capacity=spare_count,
-            batch_size=target_count,
-        )
-        if refresh_plan.mode != "stage":
-            log_event(
-                "info",
-                "requote_staged_refresh_paused",
-                f"Requote {side}: {refresh_plan.reason}",
-            )
-            return {
-                "offers": [],
-                "fully_replaced": False,
-                "replaced_count": 0,
-                "target_count": target_count,
-                "original_target_count": original_target_count,
-                "pending_cancel_count": 0,
-                "failed_cancel_count": 0,
-                "tier_filter_drained": False,
-                "refresh_paused": True,
-            }
-        staged = [
-            refresh_by_parent[parent_id] for parent_id in refresh_plan.stage_parent_ids
-        ]
-        refresh_parent_ids = {
-            slot: parent["intent_id"] for _offer, parent, slot in staged
-        }
-        new_offers = self.create_ladder(
-            current_price,
-            side,
-            num_offers=len(staged),
-            slot_sequence=sorted(refresh_parent_ids),
-            total_slots=(
-                cfg.MAX_ACTIVE_BUY_OFFERS
-                if side == "buy"
-                else cfg.MAX_ACTIVE_SELL_OFFERS
-            ),
-            risk_manager=risk_manager,
-            spread_fraction=spread_fraction,
-            coin_ids_enabled=cfg.COIN_IDS_ENABLED,
-            price_cap=price_cap,
-            price_floor=price_floor,
-            refresh_parent_ids=refresh_parent_ids,
-            market_confidence=market_confidence,
-        )
-        if dexie_manager:
-            for offer in new_offers:
-                bech32 = offer.get("offer_bech32", "")
-                trade_id = offer.get("trade_id", "")
-                if bech32 and trade_id:
-                    dexie_manager.queue_post(bech32, trade_id)
-        # Queueing publication is not visibility.  The parent remains intact
-        # until the registry visibility boundary is durably recorded and Task
-        # 8 independently authorizes cancellation.
-        if new_offers:
-            with self._lock:
-                self._last_requote_time[side] = time.time()
-        return {
-            "offers": new_offers,
-            "fully_replaced": False,
-            "replaced_count": len(new_offers),
-            "target_count": target_count,
-            "original_target_count": original_target_count,
-            "pending_cancel_count": 0,
-            "failed_cancel_count": 0,
-            "lineage_pending_count": len(new_offers),
-            "tier_filter_drained": False,
-        }
+        finally:
+            self._close_gap_requote_in_progress = previous_close_gap_requote
 
     # -------------------------------------------------------------------
     # Cancellation
@@ -6395,73 +6756,14 @@ class OfferManager:
         trade_id: Optional[str] = None,
         cohort_size: Optional[int] = None,
     ) -> bool:
-        if value == {"secure": True, "timeout": 60, "fee_mojos": None}:
-            return True
-        if type(value) is not dict or set(value) != {
-            "secure",
-            "timeout",
-            "fee_mojos",
-            "batch",
-        }:
-            return False
-        fee_mojos = value["fee_mojos"]
-        batch = value["batch"]
-        if (
-            value["secure"] is not True
-            or value["timeout"] != 60
-            or type(fee_mojos) is not int
-            or isinstance(fee_mojos, bool)
-            or fee_mojos < 0
-            or type(batch) is not dict
-            or set(batch)
-            != {
-                "protocol",
-                "trade_ids",
-                "source_coin_ids",
-                "fee_coin_id",
-            }
-            or batch["protocol"] != "sage_native_cancel_offers_zero_plus_fee_v1"
-        ):
-            return False
-        trade_ids = batch["trade_ids"]
-        source_coin_ids = batch["source_coin_ids"]
-        fee_coin_id = batch["fee_coin_id"]
-        if (
-            type(trade_ids) is not list
-            or type(source_coin_ids) is not list
-            or len(trade_ids) < 1
-            or len(trade_ids) != len(source_coin_ids)
-            or len(set(trade_ids)) != len(trade_ids)
-            or len(set(source_coin_ids)) != len(source_coin_ids)
-            or type(fee_coin_id) is not str
-            or fee_coin_id in source_coin_ids
-            or (cohort_size is not None and len(trade_ids) != cohort_size)
-            or (trade_id is not None and trade_id not in trade_ids)
-        ):
-            return False
-        try:
-            for identifier in [*trade_ids, *source_coin_ids, fee_coin_id]:
-                if (
-                    type(identifier) is not str
-                    or len(identifier) != 64
-                    or identifier != identifier.lower()
-                ):
-                    return False
-                bytes.fromhex(identifier)
-        except ValueError:
-            return False
-        return True
+        # One shared validator accepts the single-fee-coin v1 contract and the
+        # multi-fee-coin v2 contract with identical strictness.
+        return sage_cancel_contract.is_exact_cancel_wallet_effect(
+            value, trade_id=trade_id, cohort_size=cohort_size
+        )
 
     @staticmethod
-    def _sage_bulk_cancel_fee_mojos(member_count: int) -> int:
-        """Return the relay-safe fee for one native Sage cancel cohort."""
-
-        if (
-            type(member_count) is not int
-            or isinstance(member_count, bool)
-            or member_count < 1
-        ):
-            raise ValueError("Sage bulk cancel member count must be positive")
+    def _configured_cancel_fee_mojos() -> int:
         configured_fee_mojos = get_effective_transaction_fee_mojos()
         if (
             type(configured_fee_mojos) is not int
@@ -6469,12 +6771,62 @@ class OfferManager:
             or configured_fee_mojos <= 0
         ):
             raise ValueError("configured cancellation fee is invalid")
-        input_count = member_count + 1
-        estimated_cost = 20_000_000 + (input_count * 31_000_000)
-        return max(configured_fee_mojos, estimated_cost * 6)
+        return configured_fee_mojos
+
+    @staticmethod
+    def _sage_bulk_cancel_fee_mojos(
+        member_count: int,
+        fee_coin_count: int = 1,
+        *,
+        configured_fee_mojos: Optional[int] = None,
+    ) -> int:
+        """Return the relay-safe fee for one native Sage cancel cohort.
+
+        Every fee coin is itself a spent input, so a cohort funded by several
+        fee-pool coins pays for ``member_count + fee_coin_count`` inputs.
+        """
+
+        for count, label in ((member_count, "member"), (fee_coin_count, "fee coin")):
+            if type(count) is not int or isinstance(count, bool) or count < 1:
+                raise ValueError(f"Sage bulk cancel {label} count must be positive")
+        if configured_fee_mojos is None:
+            configured_fee_mojos = OfferManager._configured_cancel_fee_mojos()
+        elif (
+            type(configured_fee_mojos) is not int
+            or isinstance(configured_fee_mojos, bool)
+            or configured_fee_mojos <= 0
+        ):
+            raise ValueError("configured cancellation fee is invalid")
+        estimated_cost = sage_cancel_contract.estimated_cancel_cost(
+            member_count + fee_coin_count
+        )
+        return max(
+            configured_fee_mojos,
+            estimated_cost * sage_cancel_contract.FEE_MOJOS_PER_COST,
+        )
+
+    def _available_fee_amounts(self) -> list[int]:
+        """Return unreserved fee-pool coin amounts, largest first."""
+
+        amounts = getattr(self._fee_pool, "available_amounts", None)
+        if type(amounts) is list and all(
+            type(amount) is int and not isinstance(amount, bool) and amount > 0
+            for amount in amounts
+        ):
+            return sorted(amounts, reverse=True)
+        largest = getattr(self._fee_pool, "largest_available_amount", None)
+        if type(largest) is not int or isinstance(largest, bool) or largest <= 0:
+            return []
+        return [largest]
 
     def get_sage_bulk_cancel_capacity(self, max_members: int = 500) -> int:
-        """Return the largest cohort supportable by one available fee coin."""
+        """Return the largest cohort the fee pool can fund in one transaction.
+
+        A cohort may be funded by several fee-pool coins together, so the
+        bound is the pool's combined value, with each fee coin counted as an
+        extra input.  Every cohort also stays under the conservative
+        per-transaction cost cap in :mod:`sage_cancel_contract`.
+        """
 
         if (
             type(max_members) is not int
@@ -6484,20 +6836,38 @@ class OfferManager:
             raise ValueError("Sage bulk cancel capacity bound must be positive")
         if get_wallet_type() != "sage" or self._fee_pool is None:
             return 1
-        largest = self._fee_pool.largest_available_amount
-        if type(largest) is not int or isinstance(largest, bool) or largest <= 0:
+        amounts = self._available_fee_amounts()
+        if not amounts:
             return 1
+        try:
+            configured = self._configured_cancel_fee_mojos()
+        except (TypeError, ValueError):
+            return 1
+        prefix = [0]
+        for amount in amounts:
+            prefix.append(prefix[-1] + amount)
         for member_count in range(max_members, 1, -1):
-            try:
-                required_fee = self._sage_bulk_cancel_fee_mojos(member_count)
-            except (TypeError, ValueError):
-                return 1
-            if required_fee <= largest:
-                return member_count
+            for fee_coin_count in range(1, len(amounts) + 1):
+                if not sage_cancel_contract.within_cost_cap(
+                    member_count + fee_coin_count
+                ):
+                    break
+                required_fee = self._sage_bulk_cancel_fee_mojos(
+                    member_count,
+                    fee_coin_count,
+                    configured_fee_mojos=configured,
+                )
+                if required_fee <= prefix[fee_coin_count]:
+                    return member_count
         return 1
 
     def _plan_sage_bulk_cancel(self, members: list[tuple]) -> Optional[dict]:
-        """Select exact roots for Sage's one-transaction bulk cancel path."""
+        """Select exact roots for Sage's one-transaction bulk cancel path.
+
+        One sufficiently large fee coin yields the v1 contract exactly as
+        before.  Only when no single coin covers the fee are several fee-pool
+        coins combined under the v2 contract.
+        """
 
         if len(members) < 2 or get_wallet_type() != "sage" or self._fee_pool is None:
             return None
@@ -6517,14 +6887,24 @@ class OfferManager:
             source_coin_ids.append(coin_id)
         if len(set(source_coin_ids)) != len(source_coin_ids):
             return None
+        member_count = len(members)
+        if not sage_cancel_contract.within_cost_cap(member_count + 1):
+            return None
         try:
-            # Sage submits the offer roots plus one explicit XCH fee input.
+            # Sage submits the offer roots plus explicit XCH fee inputs.
             # TEST7 proved that a flat 35M-cost fee is rejected when this
             # combined spend is larger (INVALID_FEE_TOO_CLOSE_TO_ZERO).
-            fee_mojos = self._sage_bulk_cancel_fee_mojos(len(members))
+            configured = self._configured_cancel_fee_mojos()
+            fee_mojos = self._sage_bulk_cancel_fee_mojos(
+                member_count, configured_fee_mojos=configured
+            )
         except Exception:
             return None
         fee_coin_id = self._fee_pool.reserve(minimum_amount_mojos=fee_mojos)
+        if fee_coin_id is None:
+            return self._plan_sage_bulk_cancel_multi_fee(
+                trade_ids, source_coin_ids, configured
+            )
         fee_coin_id = str(fee_coin_id or "").strip().lower().removeprefix("0x")
         try:
             valid_fee_coin = len(fee_coin_id) == 64 and bool(bytes.fromhex(fee_coin_id))
@@ -6533,7 +6913,7 @@ class OfferManager:
         if not valid_fee_coin or fee_coin_id in source_coin_ids:
             return None
         contract = {
-            "protocol": "sage_native_cancel_offers_zero_plus_fee_v1",
+            "protocol": sage_cancel_contract.SAGE_NATIVE_CANCEL_V1,
             "trade_ids": trade_ids,
             "source_coin_ids": source_coin_ids,
             "fee_coin_id": fee_coin_id,
@@ -6548,6 +6928,65 @@ class OfferManager:
             },
         }
         return contract if self._is_exact_cancel_wallet_effect(wallet_effect) else None
+
+    def _plan_sage_bulk_cancel_multi_fee(
+        self,
+        trade_ids: list[str],
+        source_coin_ids: list[str],
+        configured_fee_mojos: int,
+    ) -> Optional[dict]:
+        """Fund one cohort from several fee-pool coins (v2 contract)."""
+
+        reserve_covering = getattr(self._fee_pool, "reserve_covering", None)
+        release_tickets = getattr(self._fee_pool, "release_tickets", None)
+        if not callable(reserve_covering) or not callable(release_tickets):
+            return None
+        member_count = len(trade_ids)
+
+        def required_fee(fee_coin_count: int) -> Optional[int]:
+            if not sage_cancel_contract.within_cost_cap(member_count + fee_coin_count):
+                return None
+            return self._sage_bulk_cancel_fee_mojos(
+                member_count,
+                fee_coin_count,
+                configured_fee_mojos=configured_fee_mojos,
+            )
+
+        try:
+            reservation = reserve_covering(
+                required_fee,
+                min_coins=2,
+                max_coins=sage_cancel_contract.MAX_FEE_COIN_IDS,
+            )
+        except (TypeError, ValueError):
+            return None
+        if reservation is None:
+            return None
+        reserved_ids, _total, ticket = reservation
+        fee_coin_ids = [
+            str(coin_id or "").strip().lower().removeprefix("0x")
+            for coin_id in reserved_ids
+        ]
+        contract = {
+            "protocol": sage_cancel_contract.SAGE_NATIVE_CANCEL_V2,
+            "trade_ids": trade_ids,
+            "source_coin_ids": source_coin_ids,
+            "fee_coin_ids": fee_coin_ids,
+            "fee_mojos": required_fee(len(fee_coin_ids)),
+        }
+        wallet_effect = {
+            "secure": True,
+            "timeout": 60,
+            "fee_mojos": contract["fee_mojos"],
+            "batch": {
+                key: value for key, value in contract.items() if key != "fee_mojos"
+            },
+        }
+        if not self._is_exact_cancel_wallet_effect(wallet_effect):
+            # Nothing has been journaled or dispatched; undo exactly this set.
+            release_tickets(list(reserved_ids), ticket)
+            return None
+        return contract
 
     def _plan_coin_prep_cancel(
         self,
@@ -6631,24 +7070,25 @@ class OfferManager:
         journal: dict,
         claim_effect: bool = True,
     ) -> bool:
-        claim = database.prepare_offer_cancel(
-            operation_id=intent.operation_id,
-            event_id=f"{intent.operation_id}:attempt:{attempt}:prepared",
-            trade_id=intent.trade_id,
-            intent_id=intent.intent_id,
-            attempt=attempt,
-            wallet_identity_json=journal,
-            evidence_json=OfferManager._cancel_prepared_evidence(
-                intent,
+        with mutation_gate.offer_operation_admission("wallet:cancel_offer"):
+            claim = database.prepare_offer_cancel(
+                operation_id=intent.operation_id,
+                event_id=f"{intent.operation_id}:attempt:{attempt}:prepared",
+                trade_id=intent.trade_id,
+                intent_id=intent.intent_id,
                 attempt=attempt,
-                reason=reason,
-                cohort_id=cohort_id,
-                cohort_size=cohort_size,
-                member_id=member_id,
-                journal=journal,
-            ),
-            claim_effect=claim_effect,
-        )
+                wallet_identity_json=journal,
+                evidence_json=OfferManager._cancel_prepared_evidence(
+                    intent,
+                    attempt=attempt,
+                    reason=reason,
+                    cohort_id=cohort_id,
+                    cohort_size=cohort_size,
+                    member_id=member_id,
+                    journal=journal,
+                ),
+                claim_effect=claim_effect,
+            )
         if not claim_effect:
             if type(claim) is not dict:
                 raise ValueError("cancellation prepared event is invalid")
@@ -7264,13 +7704,35 @@ class OfferManager:
             is_batch_abort = result["method"] == "batch_abort_ambiguous"
             if is_batch_abort:
                 final_evidence_keys.add("aborted_by_operation_id")
-            is_relay_rejection = finalized["phase"] == "RECONCILED"
+            # Startup proof that a claimed cancel never reached the wallet
+            # (recover_unsent_claimed_cancels_at_startup). Its first live
+            # record (2026-11-20) carried no cohort/member ids; the reader
+            # must accept it or the bot re-latches on it every cycle.
+            is_unsent_proof = (
+                result["method"] == "startup_unsent_claim_proof"
+                and result["outcome"] == CANCEL_FAILED
+            )
+            if is_unsent_proof:
+                final_evidence_keys.add("proof")
+            is_superseded = (
+                finalized["phase"] == "RECONCILED"
+                and finalized["reason_code"] == "CANCEL_SUPERSEDED_BY_TERMINAL"
+            )
+            is_relay_rejection = (
+                finalized["phase"] == "RECONCILED" and not is_superseded
+            )
             if is_relay_rejection:
                 final_evidence_keys.add("relay_rejection")
+            if is_superseded:
+                # database.resolve_cancel_superseded_by_terminal: the offer
+                # was proven filled/expired before the submitted cancel landed.
+                final_evidence_keys.add("superseded_by")
             expected_blocks = int(
                 result["outcome"] in {CANCEL_SUBMITTED_UNCONFIRMED, CANCEL_UNKNOWN}
             )
-            expected_suffix = "reconciled" if is_relay_rejection else "finalized"
+            expected_suffix = (
+                "reconciled" if is_relay_rejection or is_superseded else "finalized"
+            )
             if (
                 finalized["event_id"]
                 != f"{intent.operation_id}:attempt:{latest_attempt}:{expected_suffix}"
@@ -7279,7 +7741,9 @@ class OfferManager:
                 or finalized["operation_type"] != "CANCEL"
                 or finalized["attempt"] != latest_attempt
                 or finalized["phase"]
-                != ("RECONCILED" if is_relay_rejection else "FINALIZED")
+                != (
+                    "RECONCILED" if is_relay_rejection or is_superseded else "FINALIZED"
+                )
                 or finalized["outcome"] != result["outcome"]
                 or finalized["transaction_id"] != (result["transaction_id"] or None)
                 or finalized["spend_identity"] != (result["spend_identity"] or None)
@@ -7289,16 +7753,38 @@ class OfferManager:
                     is_relay_rejection
                     and finalized["reason_code"] == "SAGE_RELAY_REJECTED"
                 )
+                and not is_superseded
                 or finalized["request_timestamp"] != finalized["created_at"]
                 or finalized["wallet_identity_json"] != prepared["wallet_identity_json"]
                 or type(final_evidence) is not dict
                 or set(final_evidence) != final_evidence_keys
                 or final_evidence.get("trade_id") != intent.trade_id
                 or final_evidence.get("attempt") != latest_attempt
-                or final_evidence.get("cohort_id") != cohort_id
-                or final_evidence.get("member_id") != member_id
+                or (
+                    not is_unsent_proof
+                    and (
+                        final_evidence.get("cohort_id") != cohort_id
+                        or final_evidence.get("member_id") != member_id
+                    )
+                )
+                or (
+                    is_unsent_proof
+                    and final_evidence.get("proof")
+                    != "offer_active_no_pending_transactions"
+                )
                 or type(final_evidence.get("effect_attempted")) is not bool
                 or final_evidence.get("cancel_result") != result
+                or (
+                    is_superseded
+                    and (
+                        len(events) != 3
+                        or events[1]["phase"] != "FINALIZED"
+                        or events[1]["outcome"]
+                        not in {CANCEL_SUBMITTED_UNCONFIRMED, CANCEL_UNKNOWN}
+                        or result["outcome"] != CANCEL_FAILED
+                        or type(final_evidence.get("superseded_by")) is not dict
+                    )
+                )
                 or (
                     is_relay_rejection
                     and (
@@ -7633,6 +8119,12 @@ class OfferManager:
     ) -> Dict[str, dict]:
         """Run one manifest-bound Sage bulk cancellation wallet effect."""
 
+        # v1 funds the fee from one coin, v2 from several.  The planner has
+        # already validated the contract; derive the facade keyword before
+        # any effect claim so a malformed contract cannot strand a claim.
+        fee_coin_kwargs = sage_cancel_contract.fee_coin_kwargs(
+            {key: value for key, value in batch_contract.items() if key != "fee_mojos"}
+        )
         representative = members[0][0]
         member_authorities = {
             intent.trade_id: authorities[intent.trade_id]
@@ -7770,7 +8262,7 @@ class OfferManager:
                 fee_mojos=batch_contract["fee_mojos"],
                 skip_confirmation=False,
                 source_coin_ids=list(batch_contract["source_coin_ids"]),
-                fee_coin_id=batch_contract["fee_coin_id"],
+                **fee_coin_kwargs,
                 _validated_unsigned=validated_unsigned,
                 _cancel_continuation=continuation,
                 _cancel_operation_id=first_intent.operation_id,
@@ -8253,10 +8745,11 @@ class OfferManager:
                                 ),
                             }
                         )
-                    cohort_prepare = database.prepare_offer_cancel_cohort(
-                        manifest_json=manifest,
-                        member_requests_json=requests,
-                    )
+                    with mutation_gate.offer_operation_admission("wallet:cancel_offer"):
+                        cohort_prepare = database.prepare_offer_cancel_cohort(
+                            manifest_json=manifest,
+                            member_requests_json=requests,
+                        )
                     if cohort_prepare["inserted"] is False:
                         replay_results = {}
                         for (
@@ -9197,7 +9690,9 @@ class OfferManager:
             }
         except (KeyError, TypeError, ValueError, json.JSONDecodeError):
             return None
-        if protocols != {"sage_native_cancel_offers_zero_plus_fee_v1"}:
+        if len(protocols) != 1 or not protocols.issubset(
+            sage_cancel_contract.SAGE_NATIVE_CANCEL_PROTOCOLS
+        ):
             return None
         return manifest
 
@@ -9253,8 +9748,10 @@ class OfferManager:
             ):
                 return False
             source_ids = list(batch["source_coin_ids"])
-            fee_coin_id = batch["fee_coin_id"]
-            claimed_ids = [*source_ids, fee_coin_id]
+            fee_coin_ids = sage_cancel_contract.batch_fee_coin_ids(batch)
+            if fee_coin_ids is None:
+                return False
+            claimed_ids = [*source_ids, *fee_coin_ids]
             records = wallet.get_coins_by_ids(claimed_ids)
             expected_record_ids = {"0x" + coin_id for coin_id in claimed_ids}
             if type(records) is not dict or not expected_record_ids.issubset(records):
@@ -9269,7 +9766,10 @@ class OfferManager:
                 normalized_offer = str(offer_id or "").lower().removeprefix("0x")
                 if normalized_offer != trade_id:
                     return False
-            if records["0x" + fee_coin_id].get("offer_id") not in {None, ""}:
+            if any(
+                records["0x" + fee_coin_id].get("offer_id") not in {None, ""}
+                for fee_coin_id in fee_coin_ids
+            ):
                 return False
 
             pending = wallet.get_pending_transactions()
@@ -9356,6 +9856,8 @@ class OfferManager:
     def _settle_submitted_sage_bulk_cancel(
         manifest: dict,
         blocking_operation_ids: list[str],
+        *,
+        wait: bool = True,
     ) -> bool:
         """Prove and settle every unresolved member of one Sage transaction."""
 
@@ -9388,7 +9890,10 @@ class OfferManager:
         if relay_resolution is not None:
             return relay_resolution
 
-        max_wait = max(0.0, float(cfg.CANCEL_MAX_WAIT_SECS))
+        # The bot loop checks once per cycle (wait=False): it re-checks every
+        # cycle anyway, and blocking up to CANCEL_MAX_WAIT_SECS per call made
+        # cycles take 100-180s while a cancel confirmed (live 2026-11-20).
+        max_wait = max(0.0, float(cfg.CANCEL_MAX_WAIT_SECS)) if wait else 0.0
         poll_interval = max(0.05, float(cfg.CANCEL_POLL_INTERVAL_SECS))
         deadline = time.monotonic() + max_wait
         while True:
@@ -9424,11 +9929,36 @@ class OfferManager:
                     representative_intent
                 )
                 observed_at = offer_reconciliation._clock_utc()
+                evidence_operation_id = current_ids[0]
                 while current_ids:
                     # Each commit advances one member's Task 8 journal from
                     # submitted to reconciled.  Re-derive the context from the
-                    # unchanged authoritative wallet evidence and the freshly
-                    # committed journal before settling the next member.
+                    # authoritative wallet evidence and the freshly committed
+                    # journal before settling the next member.  Evidence is
+                    # scoped to one intent's coins, so load it for the member
+                    # being settled; reusing the first member's evidence made
+                    # every later member's proof a scope mismatch.
+                    if current_ids[0] != evidence_operation_id:
+                        next_member = members_by_operation.get(current_ids[0])
+                        if next_member is None:
+                            raise ValueError(
+                                "native bulk cancellation blocker set changed"
+                            )
+                        next_intent = database.get_offer_intent(
+                            next_member["intent_id"]
+                        )
+                        if (
+                            type(next_intent) is not dict
+                            or next_intent.get("sage_trade_id")
+                            != next_member["trade_id"]
+                        ):
+                            raise ValueError(
+                                "native bulk cancellation intent binding changed"
+                            )
+                        evidence = offer_reconciliation.load_authoritative_evidence(
+                            next_intent
+                        )
+                        evidence_operation_id = current_ids[0]
                     cancel_context = (
                         offer_reconciliation._derive_sage_bulk_cancel_context(
                             exact_manifest,
@@ -9525,6 +10055,8 @@ class OfferManager:
     @staticmethod
     def _settle_submitted_cancel(
         intent: _CanonicalOfferCancelIntent,
+        *,
+        wait: bool = True,
     ) -> bool:
         """Release one cancel latch only after exact authoritative proof.
 
@@ -9552,7 +10084,10 @@ class OfferManager:
         except Exception:
             return False
 
-        max_wait = max(0.0, float(cfg.CANCEL_MAX_WAIT_SECS))
+        # The bot loop checks once per cycle (wait=False): it re-checks every
+        # cycle anyway, and blocking up to CANCEL_MAX_WAIT_SECS per call made
+        # cycles take 100-180s while a cancel confirmed (live 2026-11-20).
+        max_wait = max(0.0, float(cfg.CANCEL_MAX_WAIT_SECS)) if wait else 0.0
         poll_interval = max(0.05, float(cfg.CANCEL_POLL_INTERVAL_SECS))
         deadline = time.monotonic() + max_wait
         while True:
@@ -9797,7 +10332,107 @@ class OfferManager:
             )
         return False
 
-    def reconcile_submitted_cancels_only(self) -> int:
+    def _release_latch_with_resolved_cancels(self) -> int:
+        """Release a cancel latch whose blockers all have terminal proof.
+
+        Returns 0 when nothing blocks (no latch, or it was released) and -1
+        while the latch must stay closed. The gate re-verifies every named
+        operation against the journal before releasing anything.
+        """
+
+        try:
+            latch = database.get_runtime_safety_latch()
+        except Exception:
+            # Unreadable latch: nothing provable to release here, and the
+            # gate itself still refuses every mutation (unchanged behaviour).
+            return 0
+        if type(latch) is not dict or latch.get("state") != "tripped":
+            return 0
+        if latch.get("reason_code") != "UNRESOLVED_OPERATIONS":
+            # Not a cancel-settlement latch: nothing for this proof-only
+            # path to settle (unchanged behaviour; the gate stays closed).
+            return 0
+        try:
+            operation_ids = json.loads(latch.get("blocking_operation_ids_json") or "")
+        except (TypeError, ValueError):
+            return -1
+        if type(operation_ids) is list and any(
+            type(value) is str and value.startswith("refresh-lineage:")
+            for value in operation_ids
+        ):
+            # A refresh-lineage blocker clears itself once its recorded
+            # cohort is exact again; nothing else ever retried it.
+            for value in operation_ids:
+                if type(value) is str and value.startswith("refresh-lineage:"):
+                    self._try_resolve_refresh_lineage_blocker(value)
+            try:
+                latch = database.get_runtime_safety_latch()
+                operation_ids = json.loads(
+                    latch.get("blocking_operation_ids_json") or ""
+                )
+            except Exception:
+                return -1
+            if type(latch) is not dict or latch.get("state") != "tripped":
+                return 0
+        generation = latch.get("generation")
+        if (
+            type(generation) is not int
+            or type(operation_ids) is not list
+            or not 1 <= len(operation_ids) <= 256
+            or any(
+                type(value) is not str or not value.startswith("cancel:")
+                for value in operation_ids
+            )
+        ):
+            return -1
+        runtime = mutation_gate.current_runtime()
+        if runtime is None:
+            return -1
+        try:
+            released = runtime.release_resolved(generation, operation_ids)
+        except Exception:
+            return -1
+        if isinstance(released, dict) and released.get("released") is True:
+            log_event(
+                "info",
+                "cancel_latch_released",
+                "Confirmed cancel proof released the safety latch",
+                data={"operations": len(operation_ids)},
+            )
+            return 0
+        return -1
+
+    @staticmethod
+    def _try_resolve_refresh_lineage_blocker(operation_id: str) -> bool:
+        try:
+            blocker = database.get_refresh_lineage_blocker(operation_id)
+            if type(blocker) is not dict or blocker.get("state") != "blocking":
+                return False
+            result = database.resolve_refresh_lineage_blocker(
+                operation_id=operation_id,
+                cohort_trade_ids=json.loads(blocker["cohort_trade_ids_json"]),
+                malformed_snapshot_entries=json.loads(
+                    blocker.get("snapshot_material_json") or "[]"
+                ),
+            )
+        except Exception as exc:
+            log_event(
+                "info",
+                "refresh_lineage_blocker_unresolved",
+                f"Refresh lineage blocker not yet resolvable: {exc}",
+            )
+            return False
+        if result.get("resolved"):
+            log_event(
+                "info",
+                "refresh_lineage_blocker_resolved",
+                "A refresh lineage safety hold cleared: every offer it named "
+                "is now proven open or closed",
+            )
+            return True
+        return False
+
+    def reconcile_submitted_cancels_only(self, *, wait: bool = True) -> int:
         """Settle submitted cancel blockers without initiating a wallet effect.
 
         This proof-only path is safe to expose while the mutation gate is
@@ -9814,6 +10449,12 @@ class OfferManager:
                 f"Could not read unresolved cancellations: {type(exc).__name__}",
             )
             return -1
+        if not blockers:
+            # Every cancel the latch names may already carry authoritative
+            # proof while the latch itself is still tripped (live 2026-11-19
+            # 11:43: confirmed at 11:43:28, never released, bot stopped at
+            # 11:44). Release it through the gate's own journal proof check.
+            return self._release_latch_with_resolved_cancels()
         if blockers:
             bulk_manifest = self._sage_bulk_cancel_manifest_for_blockers(blockers)
             if bulk_manifest is not None:
@@ -9825,6 +10466,7 @@ class OfferManager:
                     if not self._settle_submitted_sage_bulk_cancel(
                         bulk_manifest,
                         blocker_ids,
+                        wait=wait,
                     ):
                         return -1
                 finally:
@@ -9838,10 +10480,27 @@ class OfferManager:
                 intent = self._canonical_cancel_intent(
                     operation_id.removeprefix("cancel:")
                 )
+                try:
+                    # The offer may already be proven filled or expired (a
+                    # taker beat the cancel); then the cancel is moot.
+                    superseded = database.resolve_cancel_superseded_by_terminal(
+                        intent.operation_id
+                    )
+                except Exception:
+                    superseded = {}
+                if superseded.get("resolved"):
+                    log_event(
+                        "info",
+                        "cancel_superseded_by_fill",
+                        "A pending cancel was overtaken: the offer was already "
+                        "filled or expired, so the cancel is closed",
+                        data={"operation_id": intent.operation_id},
+                    )
+                    return self._release_latch_with_resolved_cancels()
                 if not self._begin_cancel_settlement(intent.operation_id):
                     return -1
                 try:
-                    if not self._settle_submitted_cancel(intent):
+                    if not self._settle_submitted_cancel(intent, wait=wait):
                         return -1
                 finally:
                     self._end_cancel_settlement(intent.operation_id)
@@ -9872,7 +10531,9 @@ class OfferManager:
             "exhausted_trade_ids": exhausted_trade_ids,
         }
 
-    def retry_failed_cancels(self, trade_ids: Optional[List[str]] = None) -> int:
+    def retry_failed_cancels(
+        self, trade_ids: Optional[List[str]] = None, *, wait: bool = True
+    ) -> int:
         """Retry exact durable failures; optionally constrain them to one batch.
 
         A stopped Cancel All workflow sequences fee-safe Sage cohorts.  Its
@@ -9892,7 +10553,7 @@ class OfferManager:
         # crosses the submitted-but-unconfirmed boundary. Reconcile that exact
         # blocker before reading or retrying failed peers; otherwise the retry
         # attempts a second wallet mutation behind a closed safety gate.
-        if self.reconcile_submitted_cancels_only() != 0:
+        if self.reconcile_submitted_cancels_only(wait=wait) != 0:
             return -1
 
         try:
@@ -9906,6 +10567,7 @@ class OfferManager:
             return 0
 
         durable_ids = set()
+        due: List[Tuple[_CanonicalOfferCancelIntent, int]] = []
         now = time.time()
         for candidate in candidates:
             try:
@@ -9964,10 +10626,21 @@ class OfferManager:
                 # to submit a redundant wallet mutation for an elapsed offer.
                 continue
             if attempt >= self._max_cancel_retries:
-                continue
-            retry_after = self._cancel_retry_backoff_seconds * (2 ** (attempt - 1))
+                # Every retained attempt is a proven CANCEL_FAILED (Sage
+                # rejected it before any effect, e.g. while it had no peers).
+                # Giving up for good left a refresh lineage stuck for hours
+                # after the network came back (live 2026-11-21 06:22-08:15),
+                # so keep retrying, slowly.
+                retry_after = float(self._cancel_exhausted_retry_seconds)
+            else:
+                retry_after = self._cancel_retry_backoff_seconds * (2 ** (attempt - 1))
             if now < failed_timestamp + retry_after:
                 continue
+            due.append((intent, attempt))
+
+        if len(due) == 1:
+            intent, attempt = due[0]
+            trade_id = intent.trade_id
             if not self._begin_cancel_settlement(intent.operation_id):
                 return -1
             try:
@@ -9982,7 +10655,7 @@ class OfferManager:
                     return -1
                 outcome = result.get("outcome")
                 if outcome == CANCEL_SUBMITTED_UNCONFIRMED:
-                    if not self._settle_submitted_cancel(intent):
+                    if not self._settle_submitted_cancel(intent, wait=wait):
                         log_event(
                             "warning",
                             "cancel_retry_confirmation_pending",
@@ -9995,6 +10668,49 @@ class OfferManager:
                     return -1
             finally:
                 self._end_cancel_settlement(intent.operation_id)
+        elif due:
+            # Retry every due failure as ONE native Sage cohort (one wallet
+            # transaction) instead of one cancel per cycle, each of which
+            # froze all repricing until its own on-chain confirmation (live
+            # 2026-11-27 08:45-08:58: four retries held the ladder ~13 min).
+            due_trade_ids = sorted(intent.trade_id for intent, _attempt in due)
+            due_attempts = {intent.trade_id: attempt for intent, attempt in due}
+            settlement_operation = min(intent.operation_id for intent, _a in due)
+            if not self._begin_cancel_settlement(settlement_operation):
+                return -1
+            try:
+                results = self.cancel_offers(
+                    due_trade_ids,
+                    reason="retry_failed_cancel",
+                    force_storm=True,
+                    _retry_failed_attempts=due_attempts,
+                )
+            finally:
+                self._end_cancel_settlement(settlement_operation)
+            outcomes = [
+                result.get("outcome") if type(result) is dict else None
+                for result in (results.get(tid) for tid in due_trade_ids)
+            ]
+            if any(
+                outcome is None or outcome == CANCEL_UNKNOWN for outcome in outcomes
+            ):
+                return -1
+            if CANCEL_SUBMITTED_UNCONFIRMED in outcomes:
+                # The cohort's blockers settle together through the bulk
+                # manifest proof path (one confirmation for all members).
+                if self.reconcile_submitted_cancels_only(wait=wait) != 0:
+                    log_event(
+                        "warning",
+                        "cancel_retry_confirmation_pending",
+                        "A submitted cancel still requires exact authoritative "
+                        "confirmation; no further wallet mutation will run this cycle",
+                        data={
+                            "operation_ids": sorted(
+                                intent.operation_id for intent, _a in due
+                            )
+                        },
+                    )
+                    return -1
 
         for trade_id in set(self._pending_cancel_retries) - durable_ids:
             self._pending_cancel_retries.pop(trade_id, None)
@@ -10440,3 +11156,123 @@ def recover_sage_bulk_cancel_peer_rejection_at_startup() -> dict[str, int]:
         "recovered": recovered,
         "remaining": len(remaining_rows),
     }
+
+
+_UNSENT_CANCEL_MIN_AGE_SECONDS = 600.0
+
+
+def recover_unsent_claimed_cancels_at_startup(
+    *, now: Optional[float] = None, offers=None, pending=None
+) -> dict[str, int]:
+    """Settle a claimed cancel that provably never reached the wallet.
+
+    Live 2026-11-20 07:49: a trim cancel claimed its effect, then its final
+    journal write failed and the latch tripped with only a PREPARED event.
+    No recovery settled a claimed-but-unfinalized single cancel, so startup
+    stayed blocked forever. Proof-only, never a wallet action: the claim is
+    older than ten minutes, Sage reports the offer plainly active, and Sage
+    has no pending transactions. That is the state a Sage-rejected cancel
+    leaves, so it is recorded as CANCEL_FAILED (non-blocking) exactly as the
+    normal path would; the normal cancel retry and latch release follow.
+    """
+
+    import datetime as _dt
+    import wallet as _wallet
+
+    result = {"examined": 0, "recovered": 0}
+    latch = database.get_runtime_safety_latch()
+    if type(latch) is not dict or latch.get("state") != "tripped":
+        return result
+    try:
+        latched = json.loads(latch.get("blocking_operation_ids_json") or "[]")
+    except (TypeError, ValueError):
+        return result
+    candidates = [
+        op
+        for op in latched
+        if type(op) is str
+        and op.startswith("cancel:")
+        and re.fullmatch(r"cancel:[0-9a-f]{64}", op) is not None
+    ]
+    if not candidates:
+        return result
+    clock = time.time() if now is None else float(now)
+    if pending is None:
+        pending = _wallet.get_pending_transactions()
+    if type(pending) is not list or pending:
+        return result  # Unknown or something in flight: prove nothing.
+    if offers is None:
+        offers = get_all_offers(include_completed=False, start=0, end=500)
+    if type(offers) is not list:
+        return result
+    active = {
+        str(offer.get("trade_id") or offer.get("offer_id") or "").lower()
+        for offer in offers
+        if type(offer) is dict and str(offer.get("status") or "").lower() == "active"
+    }
+    for operation_id in candidates:
+        result["examined"] += 1
+        trade_id = operation_id.split(":", 1)[1]
+        try:
+            events = [
+                database.validate_offer_operation_event(row)
+                for row in database.get_offer_operation_events(operation_id)
+            ]
+            if (
+                len(events) != 1
+                or events[0]["phase"] != "PREPARED"
+                or events[0]["attempt"] != 1
+            ):
+                continue
+            claim = database.get_offer_cancel_effect_claim(
+                operation_id=operation_id, attempt=1
+            )
+            if claim is None or trade_id not in active:
+                continue
+            claimed_at = _dt.datetime.fromisoformat(
+                str(claim["claimed_at"]).replace("Z", "+00:00")
+            ).timestamp()
+            if clock - claimed_at < _UNSENT_CANCEL_MIN_AGE_SECONDS:
+                continue
+            prepared_evidence = json.loads(events[0]["evidence_json"])
+            cancel_result = cancellation_result(
+                CANCEL_FAILED,
+                method="startup_unsent_claim_proof",
+                error="CANCEL_NOT_DELIVERED",
+                raw_response={
+                    "offer_status": "active",
+                    "pending_transactions": 0,
+                },
+            )
+            database.finalize_unsent_claimed_cancel_at_startup(
+                operation_id=operation_id,
+                trade_id=trade_id,
+                intent_id=events[0]["intent_id"],
+                cancel_result=cancel_result,
+                wallet_identity_json=json.loads(events[0]["wallet_identity_json"]),
+                evidence_json={
+                    "trade_id": trade_id,
+                    "attempt": 1,
+                    "cohort_id": prepared_evidence.get("cohort_id"),
+                    "member_id": prepared_evidence.get("member_id"),
+                    "effect_attempted": True,
+                    "cancel_result": cancel_result,
+                    "proof": "offer_active_no_pending_transactions",
+                },
+            )
+            result["recovered"] += 1
+            log_event(
+                "info",
+                "unsent_cancel_settled",
+                "A cancel from the last session never reached the wallet "
+                "(offer still active, nothing pending); recorded as failed",
+                data={"trade_id": trade_id},
+            )
+        except Exception as exc:
+            log_event(
+                "info",
+                "unsent_cancel_unproven",
+                f"Could not prove a pending cancel unsent: {exc}",
+                data={"trade_id": trade_id},
+            )
+    return result

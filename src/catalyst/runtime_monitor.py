@@ -28,7 +28,12 @@ from decimal import Decimal, InvalidOperation
 from typing import Deque, Dict, List, Optional
 
 from config import cfg
-from database import get_events_since, get_open_offers, log_event
+from database import (
+    get_events_since,
+    get_open_offers,
+    get_pending_refresh_lineage_parent_ids,
+    log_event,
+)
 from event_taxonomy import EventCategory, categorize_event
 
 
@@ -557,6 +562,16 @@ class RuntimeMonitor:
             offer_churn_reasons.append(f"pending_cancel:{pending_cancel_count}")
         if db_cancel_pending > 0:
             offer_churn_reasons.append(f"db_cancel_pending:{db_cancel_pending}")
+        # A staged refresh publishes its child before the parent's cancel is
+        # proven, so the tier mix is briefly off while both are counted.
+        for refresh_side in ("buy", "sell"):
+            try:
+                if get_pending_refresh_lineage_parent_ids(
+                    asset_id=cfg.CAT_ASSET_ID, side=refresh_side, limit=1
+                ):
+                    offer_churn_reasons.append(f"refresh_pending:{refresh_side}")
+            except Exception:
+                pass
         try:
             sweep = getattr(self._bot, "_sweep_protection", {}) or {}
             sweep_active = sorted(
@@ -661,9 +676,7 @@ class RuntimeMonitor:
                     wallet_meta.get("consecutive_failures", 0) or 0
                 ),
                 "wallet_sync_error": str(wallet_meta.get("last_error") or ""),
-                "dexie_queue_size": int(
-                    self._bot.dexie_manager.get_stats().get("queue_size", 0) or 0
-                ),
+                "dexie_queue_size": self._dexie_unsent_count(),
                 "db_buy_tiers": dict(db_tier_counts["buy"]),
                 "db_sell_tiers": dict(db_tier_counts["sell"]),
                 "offer_churn_active": offer_churn_active,
@@ -1074,7 +1087,9 @@ class RuntimeMonitor:
 
         self._update_streak(
             "ladder_shape_drift",
-            bool(ladder_shape_mismatches) and not gap_closer_active,
+            bool(ladder_shape_mismatches)
+            and not gap_closer_active
+            and not bool(market.get("offer_churn_active")),
         )
         # Signature = the exact mismatch breakdown. If the same signature
         # re-fires within 2 hours, suppress the alert — the misfit mix hasn't
@@ -1233,6 +1248,22 @@ class RuntimeMonitor:
             )
 
         return active_conditions
+
+    def _dexie_unsent_count(self) -> int:
+        """Offers waiting to post: the in-memory queue plus the durable outbox."""
+
+        manager = self._bot.dexie_manager
+        unsent = int(manager.get_stats().get("queue_size", 0) or 0)
+        if getattr(manager, "_durable_outbox_owner", None):
+            # Live 2026-11-23 11:33: outbox rows held while a cancel confirmed
+            # were counted as missing from Dexie.
+            try:
+                from database import count_undispatched_publication_outbox
+
+                unsent += count_undispatched_publication_outbox("dexie")
+            except Exception:
+                pass
+        return unsent
 
     def _update_streak(self, key: str, active: bool):
         if key not in self._streaks:

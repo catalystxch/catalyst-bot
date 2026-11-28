@@ -260,3 +260,131 @@ def test_workflow_exceeding_worker_batch_limit_is_refused_before_initial_effect(
     assert result["reason"] == "FEE_PREP_BATCH_LIMIT_EXCEEDED"
     assert result.get("preview_id") is None
     assert not any(utils._counts().values())
+
+
+def _fragmented_cat_ladder(staged, coin_count, amount):
+    """Distinct CAT tiers (no repeated sends) over many small CAT roots."""
+    for tier in ("INNER", "MID", "OUTER", "EXTREME"):
+        staged["config"].__dict__[f"SELL_{tier}_TIER_COUNT"] = 1
+    staged["add_cat_roots"]([amount] * coin_count)
+
+
+def test_fragmented_cat_preview_prices_every_later_cat_batch(staged):
+    """Live 2026-11-26: a fragmented CAT wallet needs several capped CAT batches.
+
+    90 x 300 CAT roots fund the 11,000 inner target in the exact first batch;
+    the simulated planner then needs one more 50-root CAT batch (with its own
+    XCH fee root) for the remaining tiers before the native stage.
+    """
+    _fragmented_cat_ladder(staged, 90, 300)
+    result = preview()
+    assert result["available"] is True and result["funded"] is True, result
+    assert [
+        (s["stage_id"], s["cost_kind"], s["transaction_count_max"])
+        for s in result["stages"]
+    ] == [
+        ("prep_cat", "exact_unsigned", 1),
+        ("prep_cat_remaining", "projected", 1),
+        ("prep_xch", "projected", 1),
+        ("cancel_xch", "projected", 1),
+        ("cancel_cat", "projected", 4),
+    ]
+    later = result["stages"][1]
+    assert later["transaction_count_min"] == 1
+    # 50 CAT roots + 1 XCH fee root -> 3 tiers + CAT change + XCH fee change.
+    assert later["profile"]["input_count_max"] == 51
+    assert later["profile"]["output_count_max"] == 5
+    assert "explicit_cat_split_outputs" in later["profile"]["assumptions"]
+    assert "simulated_greedy_cat_rounds_max_shape" in later["profile"]["assumptions"]
+    assert result["preparation_transaction_count_max"] == 3
+    assert result["estimated_preparation_fee_mojos"] == 60
+    assert not any(utils._counts().values())
+
+
+def test_fragmented_cat_rounds_that_cannot_converge_are_refused(staged):
+    # 451 x 60 roots: even the first target needs ~8 bounded CAT merges, so
+    # the greedy rounds exceed the worker batch limit. Refuse before any effect
+    # instead of approving a cap that would pause prep mid-way.
+    _fragmented_cat_ladder(staged, 451, 60)
+    result = preview()
+    assert result["available"] is False
+    assert result["reason"] == "FEE_PREP_BATCH_LIMIT_EXCEEDED"
+    assert result.get("preview_id") is None
+    assert not any(utils._counts().values())
+
+
+def _cost_cap(monkeypatch, cap):
+    monkeypatch.setattr(
+        import_module("coin_prep_fee_pricing"), "MAX_PREP_TRANSACTION_COST", cap
+    )
+
+
+def test_over_cap_exact_first_batch_is_replanned_with_fewer_outputs(
+    staged, monkeypatch
+):
+    """The mempool rejects bundles over half a block; a too-costly exact batch
+    must be replanned smaller, never priced or dispatched as one bundle."""
+    staged["config"].BUY_EXTREME_TIER_COUNT = 1
+    staged["config"].LIQUIDITY_MODE = "buy_only"
+    runtime = import_module("coin_prep_fee_runtime")
+    full = runtime.read_next_prep_fee_snapshot({})["pricing"]
+    assert full["max_outputs"] is None and len(full["plan"].outputs) == 5
+    cap = full["inspection"]["cost"] - 1
+    _cost_cap(monkeypatch, cap)
+    trimmed = runtime.read_next_prep_fee_snapshot({})["pricing"]
+    assert trimmed["available"] is True
+    assert trimmed["inspection"]["cost"] <= cap
+    assert trimmed["max_outputs"] == 4
+    assert sorted(o.ordinal for o in trimmed["plan"].outputs if o.ordinal >= 0) == [
+        0,
+        2,
+        3,
+    ]
+    # The leftover target's conservative projection cannot fit this tiny cap,
+    # so the preview refuses before any effect instead of under-pricing it.
+    result = preview()
+    assert result["available"] is False
+    assert result["reason"] == "FEE_PREP_COST_CAP_EXCEEDED"
+    assert result.get("preview_id") is None
+
+
+def test_over_cap_projected_native_stage_is_split_into_fitting_batches(
+    staged, monkeypatch
+):
+    staged["config"].BUY_EXTREME_TIER_COUNT = 1
+    baseline = preview()
+    assert [(s["stage_id"], s["transaction_count_max"]) for s in baseline["stages"]][
+        :2
+    ] == [("prep_cat", 1), ("prep_xch", 1)]
+    native = baseline["stages"][1]
+    _cost_cap(monkeypatch, native["cost"] - 1)
+    result = preview()
+    assert result["available"] is True, result
+    split = result["stages"][1]
+    assert split["stage_id"] == "prep_xch"
+    assert split["transaction_count_max"] == 2
+    assert split["cost"] <= native["cost"] - 1
+    # Four targets in two batches: two targets plus change each.
+    assert split["profile"]["output_count_max"] == 3
+    assert "split_under_per_transaction_cost_cap" in split["profile"]["assumptions"]
+    assert result["estimated_preparation_fee_mojos"] == 20 + 2 * 20
+    assert result["preparation_transaction_count_max"] == 3
+
+
+def test_over_cap_later_cat_shape_is_replayed_as_smaller_cat_batches(
+    staged, monkeypatch
+):
+    _fragmented_cat_ladder(staged, 90, 300)
+    baseline = preview()
+    later = [s for s in baseline["stages"] if s["stage_id"] == "prep_cat_remaining"][0]
+    assert later["transaction_count_max"] == 1
+    _cost_cap(monkeypatch, later["cost"] - 1)
+    result = preview()
+    assert result["available"] is True, result
+    split = [s for s in result["stages"] if s["stage_id"] == "prep_cat_remaining"][0]
+    assert split["cost"] <= later["cost"] - 1
+    assert split["transaction_count_max"] == 2
+    assert split["profile"]["output_count_max"] < later["profile"]["output_count_max"]
+    assert result["estimated_preparation_fee_mojos"] == (
+        baseline["estimated_preparation_fee_mojos"] + 20
+    )

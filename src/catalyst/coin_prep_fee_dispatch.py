@@ -6,7 +6,12 @@ the existing wallet-effect fence. No manual fee/price/plan override is accepted.
 """
 
 from coin_prep_fee_funding import prepare_fee_inventory
-from coin_prep_fee_pricing import is_current_fee_quote, price_next_prep_batch
+from coin_prep_fee_pricing import (
+    MAX_PREP_TRANSACTION_COST,
+    is_current_fee_quote,
+    prep_batch_constraints,
+    price_next_prep_batch,
+)
 from coin_prep_fee_runtime import read_approved_prep_fee_snapshot
 from fee_estimation import fee_failure_diagnostics
 import database
@@ -40,12 +45,9 @@ def _verify_current_inventory(context, saved_snapshot, plan, operation_id, claim
         for coin_id in json.loads(claim[key])
     }
     original = {coin.coin_id: coin for coin in saved_snapshot.coins}
-    reserves = {
-        row["coin_id"].removeprefix("0x")
-        for asset in ("xch", "cat")
-        for row in database.get_reserve_coins(asset)
-    }
-    if own_ids & reserves or any(
+    # A DB 'reserve' designation is top-up fuel, not protection; the floors
+    # are enforced by value. Only protected or vanished roots stop dispatch.
+    if any(
         coin_id not in original
         or original[coin_id].protected
         or not original[coin_id].selectable
@@ -131,6 +133,8 @@ def price_approved_prep_batch(approval_id: str) -> dict:
             pricing["quote"], pricing["inspection"]["cost"], plan["target_seconds"]
         ):
             return _paused(context, "FEE_ESTIMATE_UNAVAILABLE")
+        if pricing["inspection"]["cost"] > MAX_PREP_TRANSACTION_COST:
+            return _paused(context, "FEE_PREP_COST_CAP_EXCEEDED")
         if fee > context["approval"]["remaining_preparation_fee_mojos"]:
             return _paused(context, "FEE_BUDGET_EXCEEDED", required_fee_mojos=fee)
         if fee > funding["fee_funding_mojos"]:
@@ -158,7 +162,7 @@ def reserve_approved_prep_dispatch(
     economics, executable bundle, exact journal and current undispatched claim.
     A successful hold is NOT authorization to sign or to replay an operation.
     """
-    from coin_prep_batch_plan import BatchConstraints, BatchPlan, plan_batch
+    from coin_prep_batch_plan import BatchPlan, plan_batch
     from coin_prep_unsigned import batch_target_contract, batch_validation_contract
     from replacement_capacity import canonical_coin_prep_contract
     import wallet
@@ -190,13 +194,16 @@ def reserve_approved_prep_dispatch(
         context["recipe"]["targets"],
         economics["reserve_floors_mojos"],
     )
+    max_outputs = pricing.get("max_outputs")
+    if max_outputs is not None and (
+        type(max_outputs) is not int or not 1 <= max_outputs < 128
+    ):
+        raise ValueError("FEE_DISPATCH_PLAN_MISMATCH")
     expected = plan_batch(
         funding["snapshot"],
         context["recipe"]["targets"],
-        BatchConstraints(
-            economics["reserve_floors_mojos"],
-            plan.fee_mojos,
-            allow_bounded_prerequisite=True,
+        prep_batch_constraints(
+            economics["reserve_floors_mojos"], plan.fee_mojos, max_outputs
         ),
     )
     if (
@@ -235,6 +242,9 @@ def reserve_approved_prep_dispatch(
         raise ValueError("FEE_UNSIGNED_COST_UNAVAILABLE")
     quote = pricing.get("quote")
     cost = validated.get("_catalyst_exact_unsigned_cost")
+    if type(cost) is not int or cost > MAX_PREP_TRANSACTION_COST:
+        # The relay rejects an over-cap bundle; never hold or sign one.
+        raise ValueError("FEE_PREP_COST_CAP_EXCEEDED")
     if (
         not is_current_fee_quote(quote, cost, economics["target_seconds"])
         or quote["fee_mojos"] != plan.fee_mojos

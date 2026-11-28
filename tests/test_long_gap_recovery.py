@@ -631,7 +631,7 @@ def test_long_cancel_retry_pass_refreshes_clock_baseline_and_defers_later_mutati
 
     class _OfferManager:
         @staticmethod
-        def retry_failed_cancels():
+        def retry_failed_cancels(**_kwargs):
             clock["monotonic"] = Decimal("320")
             clock["wall"] = NOW + timedelta(seconds=220)
             return 0
@@ -661,7 +661,7 @@ def test_pending_cancel_retry_refreshes_clock_baseline_before_next_proof_poll():
 
     class _OfferManager:
         @staticmethod
-        def retry_failed_cancels():
+        def retry_failed_cancels(**_kwargs):
             clock["monotonic"] = Decimal("320")
             clock["wall"] = NOW + timedelta(seconds=220)
             return -1
@@ -692,7 +692,7 @@ def test_cancel_retry_does_not_hide_wall_clock_jump_during_sage_proof_pass():
 
     class _OfferManager:
         @staticmethod
-        def retry_failed_cancels():
+        def retry_failed_cancels(**_kwargs):
             clock["monotonic"] = Decimal("130")
             clock["wall"] = NOW + timedelta(seconds=220)
             return 0

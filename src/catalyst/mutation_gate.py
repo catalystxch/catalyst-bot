@@ -19,12 +19,14 @@ import threading
 import time
 import uuid
 import weakref
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 from typing import Any, Callable, Mapping, Optional
 
 import database
+import sage_cancel_contract
 from bootstrap_campaign import BootstrapDecision, CampaignStage
 
 try:
@@ -34,6 +36,8 @@ except Exception:  # pragma: no cover - only minimal diagnostic environments
     def slog(*_args, **_kwargs):
         return None
 
+
+WALLET_EFFECT_OPERATION_PREFIX = "wallet-effect:"
 
 DELEGATION_ID_ENV = "_CATALYST_DELEGATION_ID"
 DELEGATION_TOKEN_ENV = "_CATALYST_DELEGATION_TOKEN"
@@ -77,6 +81,7 @@ _ALLOWED_REASON_CODES = frozenset(
         "MUTATION_GATE_SAFETY_STOP",
         "MUTATION_EXCLUSION_TIMEOUT",
         "MUTATION_RUNTIME_NOT_INITIALIZED",
+        "STARTUP_CONFIRMING",
         "MUTATION_SHUTTING_DOWN",
         "OPERATION_UNKNOWN",
         "RECONCILIATION_REQUIRED",
@@ -85,6 +90,12 @@ _ALLOWED_REASON_CODES = frozenset(
         "WORKER_DELEGATION_INVALID",
         "WORKER_PARENT_LEASE_INVALID",
         "WALLET_BACKEND_UNSUPPORTED",
+        # Set by the wallet-effect claim resolution a moment before the
+        # coin-prep outcome re-labels the same latch. Sanitising them to
+        # MUTATION_GATE_SAFETY_STOP hid the coin-prep deferral and stopped
+        # the bot mid top-up (live 2026-11-27 09:06:00).
+        "WALLET_EFFECT_SUBMITTED_UNRECONCILED",
+        "WALLET_EFFECT_UNKNOWN_UNRECONCILED",
         "WALLET_IDENTITY_BINDING_INVALID",
         "WALLET_IDENTITY_MALFORMED",
         "WALLET_IDENTITY_MISMATCH",
@@ -110,6 +121,7 @@ _REASON_DESCRIPTIONS = {
     "MUTATION_GATE_SAFETY_STOP": "Mutation stopped by the safety gate",
     "MUTATION_EXCLUSION_TIMEOUT": "Concurrent mutations did not drain in time",
     "MUTATION_RUNTIME_NOT_INITIALIZED": "Mutation runtime is not initialized",
+    "STARTUP_CONFIRMING": "Startup is still confirming unfinished wallet actions",
     "MUTATION_SHUTTING_DOWN": "Mutation runtime is shutting down",
     "OPERATION_UNKNOWN": "Operation outcome requires reconciliation",
     "RECONCILIATION_REQUIRED": "Authoritative reconciliation is required",
@@ -118,6 +130,8 @@ _REASON_DESCRIPTIONS = {
     "WORKER_DELEGATION_INVALID": "Worker mutation delegation is invalid",
     "WORKER_PARENT_LEASE_INVALID": "Worker parent lease is no longer valid",
     "WALLET_BACKEND_UNSUPPORTED": "Wallet backend cannot prove mutation identity",
+    "WALLET_EFFECT_SUBMITTED_UNRECONCILED": "A coin wallet effect was submitted and is awaiting confirmation",
+    "WALLET_EFFECT_UNKNOWN_UNRECONCILED": "A coin wallet effect outcome requires reconciliation",
     "WALLET_IDENTITY_BINDING_INVALID": "Expected wallet identity binding is invalid",
     "WALLET_IDENTITY_MALFORMED": "Wallet returned malformed identity evidence",
     "WALLET_IDENTITY_MISMATCH": "Active wallet identity does not match the expected binding",
@@ -677,62 +691,11 @@ def _is_exact_cancel_wallet_effect(
     trade_id: Optional[str] = None,
     cohort_size: Optional[int] = None,
 ) -> bool:
-    if value == {"secure": True, "timeout": 60, "fee_mojos": None}:
-        return True
-    if type(value) is not dict or set(value) != {
-        "secure",
-        "timeout",
-        "fee_mojos",
-        "batch",
-    }:
-        return False
-    fee_mojos = value["fee_mojos"]
-    batch = value["batch"]
-    if (
-        value["secure"] is not True
-        or value["timeout"] != 60
-        or type(fee_mojos) is not int
-        or isinstance(fee_mojos, bool)
-        or fee_mojos < 0
-        or type(batch) is not dict
-        or set(batch)
-        != {
-            "protocol",
-            "trade_ids",
-            "source_coin_ids",
-            "fee_coin_id",
-        }
-        or batch["protocol"] != "sage_native_cancel_offers_zero_plus_fee_v1"
-    ):
-        return False
-    trade_ids = batch["trade_ids"]
-    source_coin_ids = batch["source_coin_ids"]
-    fee_coin_id = batch["fee_coin_id"]
-    if (
-        type(trade_ids) is not list
-        or type(source_coin_ids) is not list
-        or len(trade_ids) < 1
-        or len(trade_ids) != len(source_coin_ids)
-        or len(set(trade_ids)) != len(trade_ids)
-        or len(set(source_coin_ids)) != len(source_coin_ids)
-        or type(fee_coin_id) is not str
-        or fee_coin_id in source_coin_ids
-        or (cohort_size is not None and len(trade_ids) != cohort_size)
-        or (trade_id is not None and trade_id not in trade_ids)
-    ):
-        return False
-    try:
-        for identifier in [*trade_ids, *source_coin_ids, fee_coin_id]:
-            if (
-                type(identifier) is not str
-                or len(identifier) != 64
-                or identifier != identifier.lower()
-            ):
-                return False
-            bytes.fromhex(identifier)
-    except ValueError:
-        return False
-    return True
+    # Same exact v1 (one fee coin) / v2 (several fee coins) validator as the
+    # offer coordinator, so the gate never disagrees with the journal writer.
+    return sage_cancel_contract.is_exact_cancel_wallet_effect(
+        value, trade_id=trade_id, cohort_size=cohort_size
+    )
 
 
 def _is_exact_prepared_operation_blocker(
@@ -1776,6 +1739,20 @@ class MutationGate:
         if unresolved:
             return result("UNRESOLVED_OPERATIONS", "operation_journal")
         with self._lock:
+            if (
+                mirror_process_fence
+                and self._local_reason_code
+                and self._local_reason_code not in _TERMINAL_PROCESS_FENCES
+                and self._local_fence_covered_by(generation)
+            ):
+                # The fence mirrors a latch that is now durably resolved with
+                # no journal blocker left. Offer reconciliation resolves the
+                # latch in the database without calling release_resolved, so
+                # the fence otherwise stayed up and refused every mutation
+                # (live 2026-11-24 12:32 and 2026-11-25 15:12).
+                self._local_reason_code = ""
+                self._local_latch_generation = None
+                self._notified_stop_handler = None
             local_reason = self._local_reason_code
             expected_version = self._lease_version
         if local_reason:
@@ -2128,6 +2105,32 @@ class MutationGate:
         with self._lock:
             return len(self._active_wallet_mutations)
 
+    def _active_wallet_effect_operations_locked(self) -> list[str]:
+        return sorted(
+            operation
+            for permit, operation in self._active_mutations.items()
+            if permit in self._active_wallet_mutations
+            and operation.startswith(WALLET_EFFECT_OPERATION_PREFIX)
+        )
+
+    def active_wallet_effect_operations(self) -> list[str]:
+        """Name every coin-prep style wallet effect whose adapter call is live."""
+
+        with self._lock:
+            return self._active_wallet_effect_operations_locked()
+
+    def wait_for_wallet_effects_to_settle(self, timeout_seconds: float) -> bool:
+        """Wait boundedly until no wallet-effect permit is held in this process."""
+
+        deadline = time.monotonic() + max(0.0, float(timeout_seconds))
+        with self._mutation_condition:
+            while self._active_wallet_effect_operations_locked():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._mutation_condition.wait(timeout=remaining)
+            return True
+
     @_stop_callback_boundary
     def trip(
         self, reason_code: str, blocking_operation_ids: list[str] | tuple[str, ...]
@@ -2146,6 +2149,18 @@ class MutationGate:
         except Exception:
             self._set_local_block("DURABLE_STATE_UNAVAILABLE")
         return self.status()
+
+    def _local_fence_covered_by(self, resolved_generation: int) -> bool:
+        """Does resolving ``resolved_generation`` also resolve the local fence?
+
+        Latch generations only increase, so a fence installed at an older
+        generation that this process never saw resolved is covered too.
+        Without this, a re-trip that was resolved before this gate observed
+        it left the fence up forever (live 2026-11-24: every offer refused).
+        Caller holds ``self._lock``.
+        """
+        local = self._local_latch_generation
+        return local is not None and int(local) <= int(resolved_generation)
 
     @_stop_callback_boundary
     def release_resolved(
@@ -2166,7 +2181,7 @@ class MutationGate:
                     externally_resolved = (
                         str(latch.get("state") or "") == "resolved"
                         and int(latch.get("generation") or 0) == expected_generation
-                        and self._local_latch_generation == expected_generation
+                        and self._local_fence_covered_by(expected_generation)
                         and bool(local_reason)
                         and not authorization["unresolved"]
                         and type(resolved_operation_ids) in (list, tuple)
@@ -2235,7 +2250,7 @@ class MutationGate:
                         "reason": result.get("reason") or "not_resolved",
                         "status": self.status().to_dict(),
                     }
-                if self._local_latch_generation == expected_generation:
+                if self._local_fence_covered_by(expected_generation):
                     self._local_reason_code = ""
                     self._local_latch_generation = None
                     self._notified_stop_handler = None
@@ -3556,6 +3571,66 @@ def initialize(
 def current_runtime() -> Optional[MutationGate]:
     with _runtime_lock:
         return _runtime
+
+
+# Admission between offer operations and coin-prep wallet effects.
+#
+# A PREPARED offer journal row refuses every other wallet adapter call, and a
+# live wallet-effect permit means a coin-prep adapter call is in flight. When
+# the bot loop journaled a trim cancel while a top-up split was mid-call, the
+# split came back UNKNOWN, the cancel could not finish, the latch held both
+# kinds of blocker and the bot stopped (live 2026-11-26 19:41). Offer prepares
+# and wallet-effect admissions therefore take this lock, and an offer prepare
+# first waits for in-flight wallet effects to return.
+_wallet_effect_admission_lock = threading.RLock()
+
+OFFER_PREPARE_WALLET_EFFECT_WAIT_SECONDS = 20.0
+
+
+def wallet_effect_admission_lock() -> threading.RLock:
+    return _wallet_effect_admission_lock
+
+
+def active_wallet_effect_operations() -> list[str]:
+    reader = getattr(current_runtime(), "active_wallet_effect_operations", None)
+    return reader() if callable(reader) else []
+
+
+@contextmanager
+def offer_operation_admission(
+    operation: str,
+    *,
+    timeout_seconds: float = OFFER_PREPARE_WALLET_EFFECT_WAIT_SECONDS,
+):
+    """Hold off new offer journal rows while a coin-prep wallet effect is live.
+
+    Raises :class:`MutationBlocked` (without tripping anything) when the effect
+    is still in flight after the bounded wait, so callers defer to a later cycle.
+    """
+
+    safe_operation = _safe_operation(operation)
+    runtime = current_runtime()
+    if runtime is None or not callable(
+        getattr(runtime, "wait_for_wallet_effects_to_settle", None)
+    ):
+        # No owned runtime (or an embedder stand-in): nothing tracks effects.
+        yield
+        return
+    if not runtime.wait_for_wallet_effects_to_settle(timeout_seconds):
+        slog(
+            "SAFETY",
+            "Offer operation deferred while a coin-prep wallet effect is in flight",
+            {
+                "operation": safe_operation,
+                "wallet_effects": runtime.active_wallet_effect_operations()[:4],
+            },
+            level="info",
+        )
+        raise MutationBlocked("UNRESOLVED_OPERATIONS", safe_operation)
+    with _wallet_effect_admission_lock:
+        if runtime.active_wallet_effect_operations():
+            raise MutationBlocked("UNRESOLVED_OPERATIONS", safe_operation)
+        yield
 
 
 def _uninitialized_status() -> GateStatus:

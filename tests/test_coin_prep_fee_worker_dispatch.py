@@ -342,7 +342,7 @@ def test_quote_expired_while_entering_dispatch_fence_cannot_reach_adapter(
     assert active_worker["adapter_attempts"] == []
 
 
-def test_root_designated_reserve_at_dispatch_fence_cannot_reach_adapter(
+def test_root_designated_reserve_at_dispatch_fence_does_not_block_dispatch(
     active_worker, monkeypatch
 ):
     original = active_worker["module"].begin_wallet_effect_dispatch
@@ -355,9 +355,10 @@ def test_root_designated_reserve_at_dispatch_fence_cannot_reach_adapter(
     monkeypatch.setattr(
         active_worker["module"], "begin_wallet_effect_dispatch", reserve_before_fence
     )
-    with pytest.raises(ValueError, match="FEE_EFFECT_NOT_DISPATCHABLE"):
+    # Top-up fuel designation is not protection: dispatch reaches the adapter.
+    with pytest.raises(RuntimeError, match="external adapter observation unavailable"):
         _submit(active_worker)
-    assert active_worker["adapter_attempts"] == []
+    assert len(active_worker["adapter_attempts"]) == 1
 
 
 def test_superseded_approval_at_dispatch_fence_cannot_reach_adapter(
@@ -544,3 +545,22 @@ def test_worker_success_accepts_campaign_managed_completion(active_worker, monke
     result = active_worker["worker"]._complete_approved_fee_session()
 
     assert result == campaign_result
+
+
+def test_over_cost_cap_batch_stops_before_claim_hold_or_signing(
+    active_worker, monkeypatch
+):
+    """The mempool rejects a bundle over the per-transaction cost cap after
+    relay, stranding prep. The worker must refuse it before any effect."""
+    priced = active_worker["priced"]
+    cost = priced["pricing"]["inspection"]["cost"]
+    monkeypatch.setattr(
+        import_module("coin_prep_fee_pricing"), "MAX_PREP_TRANSACTION_COST", cost - 1
+    )
+    with pytest.raises(ValueError, match="FEE_PREP_COST_CAP_EXCEEDED"):
+        active_worker["worker"]._submit_direct_batch_plan(
+            priced["pricing"]["plan"], utils.ADDRESS, priced_batch=priced
+        )
+    assert active_worker["adapter_attempts"] == []
+    assert utils._counts()["wallet_effect_claims"] == 0
+    assert utils._counts()["coin_prep_operations"] == 0

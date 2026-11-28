@@ -273,3 +273,102 @@ def test_projection_covers_real_linked_cat_return_distributions(
     actual = original({"coin_spends": [spend.to_json_dict() for spend in linked]})
     assert type(actual) is int and actual > 0
     assert projected["cost"] >= actual
+
+
+@pytest.mark.parametrize(
+    "profile,digest",
+    [
+        (
+            {"xch_inputs": 1, "cat_inputs": 0, "xch_outputs": 2},
+            "54246a4aacbfe4939476c0e668552ca3ed6a48d860249df42c29a3a36d145d40",
+        ),
+        (
+            {"xch_inputs": 2, "cat_inputs": 1, "xch_outputs": 2},
+            "8e93f06e7c30c8420226a872837dda6e19d9bed9eaa16196051355c2fae9000e",
+        ),
+        (
+            {"xch_inputs": 24, "cat_inputs": 23, "xch_outputs": 24},
+            "e7af3d96c547f151a4248e36aafafa24db2692844ff93d99b07055b944ef5a4a",
+        ),
+        (
+            {
+                "xch_inputs": 1,
+                "cat_inputs": 0,
+                "xch_outputs": 4,
+                "native_ephemeral_outputs": 4,
+            },
+            "ad43eb82d24c25e6c826bdc1615f52c4706183ff0210c6f0cfeb42fa8b608b4f",
+        ),
+    ],
+)
+def test_existing_profiles_execute_byte_identical_bundles(
+    puzzles, monkeypatch, profile, digest
+):
+    """The CAT split dimension must not perturb any previously approved profile."""
+    import hashlib
+    import json
+
+    original = wallet.estimate_unsigned_transaction_cost
+    captured = []
+
+    def capture(bundle):
+        captured.append(
+            hashlib.sha256(json.dumps(bundle, sort_keys=True).encode()).hexdigest()
+        )
+        return original(bundle)
+
+    monkeypatch.setattr(wallet, "estimate_unsigned_transaction_cost", capture)
+    result = _project(puzzles, **profile)
+    assert result["available"] is True
+    assert captured == [digest]
+    assert "explicit_cat_split_outputs" not in result["assumptions"]
+
+
+def test_cat_split_profile_prices_outputs_and_intermediate_cat_spends(puzzles):
+    split = _project(puzzles, cat_inputs=2, cat_outputs=2)
+    wider = _project(puzzles, cat_inputs=2, cat_outputs=6)
+    repeated = _project(puzzles, cat_inputs=2, cat_outputs=6, cat_ephemeral_outputs=5)
+    for result in (split, wider, repeated):
+        assert result["available"] is True
+        assert result["dispatch_authorized"] is False
+        assert "explicit_cat_split_outputs" in result["assumptions"]
+    assert wider["cost"] > split["cost"]
+    assert repeated["cost"] > wider["cost"]
+    assert wider["output_count_max"] == 2 + 6
+    assert wider["input_count_max"] == 3
+    assert repeated["ephemeral_spend_count_max"] == 5
+    assert "cat_output_ephemeral_spends" in repeated["assumptions"]
+    assert "cat_output_ephemeral_spends" not in wider["assumptions"]
+
+
+def test_fragmented_cat_batch_profile_executes_within_consensus(puzzles):
+    # 50 CAT roots + one XCH fee root -> 31 CAT outputs (30 repeated) + fee change.
+    result = _project(
+        puzzles,
+        xch_inputs=1,
+        cat_inputs=50,
+        xch_outputs=1,
+        cat_outputs=31,
+        cat_ephemeral_outputs=30,
+    )
+    assert result["available"] is True
+    assert 0 < result["cost"] <= 11_000_000_000
+    assert result["input_count_max"] == 51
+    assert result["output_count_max"] == 32
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"cat_inputs": 0, "cat_outputs": 1},
+        {"cat_inputs": 1, "cat_outputs": 0},
+        {"cat_inputs": 1, "cat_outputs": True},
+        {"cat_inputs": 1, "cat_outputs": 2, "cat_ephemeral_outputs": 3},
+        {"cat_inputs": 1, "cat_outputs": 2, "cat_ephemeral_outputs": -1},
+        {"cat_inputs": 1, "cat_ephemeral_outputs": 1},
+        {"cat_inputs": 1, "cat_outputs": 127, "xch_outputs": 2},
+    ],
+)
+def test_invalid_cat_split_profiles_refuse(puzzles, change):
+    with pytest.raises(ValueError, match="FEE_PROJECTION_PROFILE_INVALID"):
+        _project(puzzles, **change)

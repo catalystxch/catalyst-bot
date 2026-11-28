@@ -112,6 +112,29 @@ _fast_reconcile_lock: threading.Lock = threading.Lock()
 _TOPUP_PENDING = "pending"
 _TOPUP_STALE_SOURCE = "stale_source"
 _WALLET_EFFECT_DENIED = object()
+
+# Coin-prep operation ids this process journaled for its own live top-ups.
+# Runtime top-up splits are journaled with purpose ``replacement`` or
+# ``fee_reserve`` (the same purposes the Coin Prep worker uses), so purpose
+# alone cannot tell the late-confirmation pass which ones it owns.  Live
+# 2026-11-27 13:23: a 2-output XCH-extreme split landed just after the
+# in-line wait, was skipped as "not a runtime top-up", and held every cancel
+# and requote read-only.  Restart recovery owns ids from earlier processes.
+_RUNTIME_TOPUP_OPERATION_IDS: set = set()
+_RUNTIME_TOPUP_OPERATION_IDS_LOCK = threading.Lock()
+
+
+def _remember_runtime_topup_operation(operation_id: object) -> None:
+    if type(operation_id) is str and operation_id:
+        with _RUNTIME_TOPUP_OPERATION_IDS_LOCK:
+            _RUNTIME_TOPUP_OPERATION_IDS.add(operation_id)
+
+
+def _is_runtime_topup_operation(operation_id: object) -> bool:
+    with _RUNTIME_TOPUP_OPERATION_IDS_LOCK:
+        return operation_id in _RUNTIME_TOPUP_OPERATION_IDS
+
+
 _WALLET_EFFECT_SINGLE_SOURCE_CONTRACTS = frozenset(
     {
         "coin_manager.split_sage",
@@ -158,6 +181,85 @@ def _current_coin_prep_wallet_identity() -> dict:
     return mutation_gate.wallet_identity_binding_payload(binding)
 
 
+_COIN_PREP_PROCESS_FENCE_REASONS = frozenset(
+    {
+        "COIN_PREP_EFFECT_UNKNOWN",
+        "WALLET_EFFECT_SUBMITTED_UNRECONCILED",
+        "WALLET_EFFECT_UNKNOWN_UNRECONCILED",
+    }
+)
+
+
+def _prove_aborted_topup_no_effect(prepared_operation) -> bool:
+    """Settle a top-up whose authority recheck failed before dispatch.
+
+    Dispatch is recorded durably before the wallet adapter runs, so the
+    retained claim never reached the wallet. Prove it from the wallet view
+    now instead of leaving the claim to stop the bot until a restart (live
+    2026-11-22 20:53).
+    """
+
+    if type(prepared_operation) is not dict:
+        return False
+    operation_id = prepared_operation.get("operation_id")
+    if not operation_id:
+        return False
+    try:
+        from coin_prep_worker import recover_never_dispatched_coin_prep_operation
+
+        proved = bool(recover_never_dispatched_coin_prep_operation(str(operation_id)))
+    except Exception:
+        proved = False
+    if proved:
+        log_event(
+            "info",
+            "aborted_topup_no_effect_proved",
+            "Top-up stopped before reaching the wallet; its coins were proven "
+            "unspent and released",
+            data={"operation_id": str(operation_id)},
+        )
+        _release_process_fence_after_coin_prep(str(operation_id))
+    return proved
+
+
+def _release_process_fence_after_coin_prep(operation_id: str) -> bool:
+    """Clear this process's copy of a coin-prep stop once it is durably resolved.
+
+    A mutation boundary that samples the latch while a top-up confirms copies
+    the stop into process memory. Recording the outcome resolves the durable
+    latch, but nothing released that copy, so cancels stayed refused for good
+    (live 2026-11-22 12:53, Close the Gap stalled). ``release_resolved`` only
+    clears it when the durable latch is resolved at the same generation.
+    """
+
+    try:
+        status = mutation_gate.read_only_status()
+    except Exception:
+        return False
+    if (
+        status.allowed
+        or status.source != "process"
+        or status.reason_code not in _COIN_PREP_PROCESS_FENCE_REASONS
+    ):
+        return False
+    try:
+        released = mutation_gate.release_resolved(
+            int(status.latch_generation), [str(operation_id)]
+        )
+    except Exception:
+        return False
+    ok = bool(released.get("released"))
+    log_event(
+        "info" if ok else "debug",
+        "coin_prep_process_fence_released" if ok else "coin_prep_process_fence_kept",
+        "Coin prep confirmed; wallet actions may resume"
+        if ok
+        else "Coin prep resolved but the process stop is still held",
+        data={"operation_id": str(operation_id)[:40], "reason": released.get("reason")},
+    )
+    return ok
+
+
 def _record_runtime_topup_dispatch_outcome(
     operation: dict,
     *,
@@ -192,6 +294,8 @@ def _record_runtime_topup_dispatch_outcome(
     record_coin_prep_operation_outcome(
         operation["operation_id"], outcome=outcome, evidence_json=evidence
     )
+    if outcome != "SUBMITTED_UNKNOWN":
+        _release_process_fence_after_coin_prep(operation["operation_id"])
 
 
 def _run_claimed_wallet_effect(
@@ -318,6 +422,7 @@ def _run_claimed_wallet_effect(
                 effect_claim_generation=claim["generation"],
             )
             prepared_operation = dict(prepared["operation"])
+            _remember_runtime_topup_operation(prepared_operation.get("operation_id"))
         except Exception as exc:
             retain_wallet_effect_claim_for_reconciliation(
                 claim["claim_token"],
@@ -348,6 +453,7 @@ def _run_claimed_wallet_effect(
             reason_code="AUTHORITY_RECHECK_FAILED_BEFORE_EFFECT",
         )
         claim = None
+        _prove_aborted_topup_no_effect(prepared_operation)
     if claim is not None:
         dispatch = begin_wallet_effect_dispatch(
             claim["claim_token"],
@@ -363,6 +469,7 @@ def _run_claimed_wallet_effect(
                 reason_code="DISPATCH_AUTHORITY_RECHECK_FAILED",
             )
             claim = None
+            _prove_aborted_topup_no_effect(prepared_operation)
     if claim is not None:
         try:
             with wallet_effect_adapter_dispatch_authority(dispatch):
@@ -393,6 +500,14 @@ def _run_claimed_wallet_effect(
                 dispatch_outcome=dispatch_outcome,
             )
         return result
+    if _wallet_mutations_waiting_on_unresolved_operation():
+        log_event(
+            "info",
+            f"{operation}_deferred_unresolved_operation",
+            "Wallet effect deferred until a pending offer operation confirms.",
+            data={"operation": operation, "input_count": len(exact_sources)},
+        )
+        return _WALLET_EFFECT_DENIED
     log_event(
         "warning",
         f"{operation}_coin_authority_denied",
@@ -401,6 +516,24 @@ def _run_claimed_wallet_effect(
         data={"operation": operation, "input_count": len(exact_sources)},
     )
     return _WALLET_EFFECT_DENIED
+
+
+def _wallet_mutations_waiting_on_unresolved_operation() -> bool:
+    """True only when the gate is closed because an operation awaits proof.
+
+    That block clears by itself once the operation confirms, so callers treat
+    it as "try again next cycle" rather than a coin problem. Any other gate
+    reason (including an uninitialized runtime) returns False and keeps the
+    existing handling.
+    """
+    try:
+        gate = mutation_gate.read_only_status()
+    except Exception:
+        return False
+    return (
+        not bool(getattr(gate, "allowed", True))
+        and getattr(gate, "reason_code", None) == "UNRESOLVED_OPERATIONS"
+    )
 
 
 def _topup_event_log_level(event_type: str) -> str:
@@ -803,6 +936,103 @@ class FeeCoinPool:
             self._reserved.discard(coin_id)
             return True
 
+    def reserve_covering(
+        self,
+        minimum_total_mojos,
+        *,
+        min_coins: int = 1,
+        max_coins: int | None = None,
+    ) -> tuple[list[str], int, int] | None:
+        """Atomically reserve the fewest coins whose sum covers a minimum.
+
+        ``minimum_total_mojos`` is either a nonnegative integer or a pure
+        callable ``count -> int | None`` giving the minimum for a set of
+        ``count`` coins (each fee input adds cost, so the requirement grows
+        with the count); ``None`` means that count is not allowed and stops
+        the search.  Coins are taken largest first, so the first count that
+        covers its requirement is the smallest possible set.
+
+        Returns ``(coin_ids, total_mojos, ticket)`` with ``coin_ids`` in
+        selection order, or ``None``.  On ``None`` nothing is reserved.  The
+        ticket releases the whole set through :meth:`release_tickets`.
+        """
+
+        if callable(minimum_total_mojos):
+            required_for_count = minimum_total_mojos
+        else:
+            if (
+                type(minimum_total_mojos) is not int
+                or isinstance(minimum_total_mojos, bool)
+                or minimum_total_mojos < 0
+            ):
+                raise ValueError("minimum fee total must be a nonnegative integer")
+            fixed_minimum = minimum_total_mojos
+
+            def required_for_count(_count):
+                return fixed_minimum
+
+        for bound in (min_coins, 1 if max_coins is None else max_coins):
+            if type(bound) is not int or isinstance(bound, bool) or bound < 1:
+                raise ValueError("fee coin count bounds must be positive integers")
+        if max_coins is not None and max_coins < min_coins:
+            raise ValueError("fee coin count bounds are inverted")
+
+        with self._lock:
+            candidates = sorted(
+                (
+                    (amount, coin_id)
+                    for coin_id, amount in self._available
+                    if coin_id not in self._reserved
+                ),
+                key=lambda item: (-item[0], item[1]),
+            )
+            limit = (
+                len(candidates)
+                if max_coins is None
+                else min(max_coins, len(candidates))
+            )
+            total = 0
+            for count in range(1, limit + 1):
+                total += candidates[count - 1][0]
+                if count < min_coins:
+                    continue
+                required = required_for_count(count)
+                if required is None:
+                    return None
+                if (
+                    type(required) is not int
+                    or isinstance(required, bool)
+                    or required < 0
+                ):
+                    raise ValueError("minimum fee total must be a nonnegative integer")
+                if total >= required:
+                    coin_ids = [coin_id for _amount, coin_id in candidates[:count]]
+                    self._next_reservation_ticket += 1
+                    ticket = self._next_reservation_ticket
+                    for coin_id in coin_ids:
+                        self._reserved.add(coin_id)
+                        self._reservation_tickets[coin_id] = ticket
+                    return coin_ids, total, ticket
+        return None
+
+    def release_tickets(self, coin_ids: list, ticket: int) -> bool:
+        """Release a whole multi-coin reservation, or nothing at all."""
+        with self._lock:
+            if (
+                type(coin_ids) is not list
+                or not coin_ids
+                or len(set(coin_ids)) != len(coin_ids)
+                or any(
+                    self._reservation_tickets.get(coin_id) != ticket
+                    for coin_id in coin_ids
+                )
+            ):
+                return False
+            for coin_id in coin_ids:
+                del self._reservation_tickets[coin_id]
+                self._reserved.discard(coin_id)
+            return True
+
     # ---- introspection ----
 
     @property
@@ -819,6 +1049,20 @@ class FeeCoinPool:
     def reserved_count(self) -> int:
         with self._lock:
             return len(self._reserved)
+
+    @property
+    def available_amounts(self) -> list[int]:
+        """Return unreserved fee-coin amounts in mojos, largest first."""
+
+        with self._lock:
+            return sorted(
+                (
+                    amount
+                    for cid, amount in self._available
+                    if cid not in self._reserved
+                ),
+                reverse=True,
+            )
 
     @property
     def largest_available_amount(self) -> int:
@@ -1324,7 +1568,7 @@ def check_tier_size_drift_standalone(
     return findings
 
 
-def reclassify_tier_spare_coins() -> Dict[str, int]:
+def reclassify_tier_spare_coins(*, promote_reserve: bool = True) -> Dict[str, int]:
     """Re-stamp every existing tier_spare coin against the CURRENT tier
     sizes from cfg.
 
@@ -1344,6 +1588,10 @@ def reclassify_tier_spare_coins() -> Dict[str, int]:
     Returns a counter dict (``reclassified``, ``to_dust``, ``unchanged``,
     ``errors``) so callers can log churn. Module-level so the coin-prep
     subprocess can call it directly without instantiating CoinManager.
+
+    ``promote_reserve=False`` leaves reserve-sized coins where they are. The
+    pre-prep pass uses it: fee-approved prep spends them by value anyway, and
+    promoting them to 'reserve' only turns ordinary sources into top-up fuel.
     """
     from coin_classifier import classify_coin, CoinDesignation, CoinFit
     from database import get_coins_by_designation, set_coin_designation
@@ -1403,6 +1651,9 @@ def reclassify_tier_spare_coins() -> Dict[str, int]:
                 new_designation = "dust"
                 new_tier = None
             elif cls.designation == CoinDesignation.RESERVE:
+                if not promote_reserve:
+                    moved["unchanged"] += 1
+                    continue
                 new_designation = "reserve"
                 new_tier = None
             elif cls.best_tier and cls.fit in (CoinFit.EXACT, CoinFit.OVERSIZE_FIT):
@@ -2112,6 +2363,59 @@ def _format_amount_cat(mojos: int, decimals: int) -> str:
     """Format CAT mojos as human-readable token amount."""
     scale = Decimal(10**decimals)
     return f"{Decimal(mojos) / scale:.2f}"
+
+
+def _only_cancels_block_wallet_changes() -> bool:
+    """True when every unresolved wallet operation is one of our cancels.
+
+    While the bot retires old offers one after another the safety gate is
+    closed almost continuously, each cancel prepared as the last confirms
+    (live 2026-11-25 20:13, 20:22, 20:31: each refused combine landed within
+    0.2s of a cancel being prepared).
+    """
+
+    try:
+        from database import get_unresolved_offer_operation_blockers
+
+        blockers = get_unresolved_offer_operation_blockers()
+    except Exception:
+        return False
+    if type(blockers) is not list or not blockers:
+        return False
+    return all(
+        type(row) is dict
+        and str(row.get("operation_id") or "").startswith("cancel:")
+        and row.get("outcome") in {"PREPARED", "CANCEL_SUBMITTED_UNCONFIRMED"}
+        for row in blockers
+    )
+
+
+def _combine_failure_log(name: str, result) -> tuple:
+    """Return (level, event, message) for a combine the wallet refused.
+
+    The safety gate refuses every wallet change while a submitted cancel is
+    confirming. A combine refused for that alone retries on a later top-up,
+    so it is a deferral, not a warning (live 2026-11-25 20:13).
+    """
+
+    result = result if isinstance(result, dict) else {}
+    error = str(result.get("error") or "Unknown")
+    reason = str(result.get("reason") or "")
+    if error == "Wallet mutation blocked by identity safety check":
+        waiting = _only_cancels_block_wallet_changes()
+        if waiting:
+            return (
+                "info",
+                f"consolidate_{name.lower()}_deferred",
+                "/combine deferred: wallet changes are paused while a submitted "
+                "cancel confirms; top-up retries later",
+            )
+    suffix = f" ({reason})" if reason else ""
+    return (
+        "warning",
+        f"consolidate_{name.lower()}_fail",
+        f"/combine failed: {error}{suffix}",
+    )
 
 
 class CoinManager:
@@ -6280,6 +6584,17 @@ class CoinManager:
         so a stale True from a previous drip cycle doesn't leak through and
         bypass the emergency cooldown semantics.
         """
+        if _wallet_mutations_waiting_on_unresolved_operation():
+            # Every spend the worker would try is refused until the pending
+            # operation (usually a requote's cancel) confirms. Starting now
+            # only produced a burst of authority-denied warnings
+            # (live 2026-11-21 20:29 and 21:05); wait for the next cycle.
+            log_event(
+                "debug",
+                "topup_deferred_unresolved_operation",
+                "Live coin top-up deferred until a pending offer operation confirms.",
+            )
+            return False
         with self._lock:
             if self._topup_running or self._prep_running:
                 return False
@@ -6546,6 +6861,19 @@ class CoinManager:
                 )
                 self._last_topup_time = time.time()
                 # DON'T set _no_coins_backoff — this is temporary, not "no coins"
+                return
+
+            # ---- Late confirmation of an earlier submitted top-up ----
+            # The in-line wait after a submit is bounded (~2 min).  A block
+            # that lands later leaves the effect SUBMITTED_UNKNOWN and the
+            # safety latch tripped until restart recovery, refusing every new
+            # wallet effect (live 2026-11-26 13:57: a 14-input XCH absorb
+            # confirmed ~3 min after submit and stayed unresolved).  Re-check
+            # it here with the same exact post-view; defer this cycle while
+            # anything remains unproven rather than attempting effects the
+            # latch will refuse.
+            if wallet_backend == "sage" and not self._resolve_late_runtime_topups():
+                self._last_topup_time = time.time()
                 return
 
             # ---- Fresh coin inventory ----
@@ -6847,10 +7175,12 @@ class CoinManager:
             # the next). With COIN_MAX_SIZE_RATIO capping selection, these
             # coins sit idle indefinitely. Fold them back into the reserve so
             # their value is recaptured for the next targeted split cycle.
+            absorb_deferral = self._absorb_deferred_for_active_requote()
             if (
                 cfg.TIER_ENABLED
                 and offer_deficit_total <= 0
                 and spare_deficit_total <= 0
+                and absorb_deferral is None
             ):
                 _xch_absorbed = (
                     self._absorb_misfits_to_reserve(
@@ -6922,6 +7252,14 @@ class CoinManager:
                         "XCH tier splits this cycle (CAT splits deferred)",
                     )
 
+            elif cfg.TIER_ENABLED and absorb_deferral is not None:
+                log_event(
+                    "info",
+                    "topup_absorb_deferred_for_requote",
+                    "Skipping misfit absorption while "
+                    f"{absorb_deferral}; it would hold the wallet-effect gate "
+                    "and delay live requotes for a block.",
+                )
             elif cfg.TIER_ENABLED and offer_deficit_total > 0:
                 log_event(
                     "info",
@@ -7449,7 +7787,26 @@ class CoinManager:
                     fee_xch_have = int(
                         self._tier_spares.get("xch", {}).get("fees", 0) or 0
                     )
-                    if fee_xch_have < fee_threshold and fee_xch_mojos > 0:
+                    # While Close the Gap is running or a requote is retiring
+                    # offers, a fee refill would hold the single wallet-effect
+                    # gate for a block and stall live requotes (live
+                    # 2026-11-26: a 41/50 refill blocked a requote).  Refill
+                    # only when the pool is genuinely short.
+                    fee_urgent_floor = max(5, fee_target // 4)
+                    if (
+                        fee_xch_have < fee_threshold
+                        and fee_xch_mojos > 0
+                        and absorb_deferral is not None
+                        and fee_xch_have >= fee_urgent_floor
+                    ):
+                        log_event(
+                            "info",
+                            "topup_fees_deferred_for_requote",
+                            f"XCH fee pool {fee_xch_have}/{fee_target} is above its "
+                            f"urgent floor ({fee_urgent_floor}); refill waits while "
+                            f"{absorb_deferral}.",
+                        )
+                    elif fee_xch_have < fee_threshold and fee_xch_mojos > 0:
                         any_tier_needed = True
                         deficit = (fee_target - fee_xch_have) + 2
                         log_event(
@@ -9287,6 +9644,162 @@ class CoinManager:
             )
         return kept
 
+    def _absorb_deferred_for_active_requote(self) -> Optional[str]:
+        """Why misfit absorption should wait, or None when it may run.
+
+        Absorption is optional housekeeping, but every wallet effect holds the
+        single unresolved-effect gate until its block lands.  While Close the
+        Gap is moving the inner tier, or a requote is still retiring replaced
+        offers, that gate is needed for live quotes (live 2026-11-26: a
+        0.0015 XCH dust merge held a Close the Gap requote for minutes).
+        """
+
+        asset_id = str(getattr(cfg, "CAT_ASSET_ID", "") or "")
+        if not asset_id:
+            return None
+        try:
+            import close_gap
+
+            if close_gap.load_state(asset_id).state == "running":
+                return "Close the Gap is running"
+        except Exception:
+            pass
+        try:
+            from database import get_pending_refresh_lineage_parent_ids
+
+            for side in ("buy", "sell"):
+                if get_pending_refresh_lineage_parent_ids(
+                    asset_id=asset_id, side=side, limit=1
+                ):
+                    return f"a {side} requote is still replacing offers"
+        except Exception:
+            pass
+        return None
+
+    def _resolve_late_runtime_topups(self) -> bool:
+        """Retry exact confirmation of submitted runtime top-ups.
+
+        Returns True when no runtime top-up remains unresolved.  Uses the
+        same ``_confirm_runtime_topup_prep`` proof as the in-line wait; the
+        owned view is narrowed to the operation's pre-view coins plus new
+        coins whose amounts equal a target output, so unrelated coins that
+        arrived since (fill change, deposits) cannot block an otherwise
+        exact match.  Ambiguous duplicates still fail closed.
+        """
+
+        try:
+            from types import SimpleNamespace
+
+            import database
+
+            pending = database.get_submitted_coin_prep_awaiting_confirmation()
+        except Exception as exc:
+            log_event(
+                "debug",
+                "topup_late_confirmation_read_failed",
+                f"Could not read submitted top-ups: {exc}",
+            )
+            return True
+        if not pending:
+            self._late_topup_deferral_logged = set()
+            return True
+        logged = getattr(self, "_late_topup_deferral_logged", None)
+        if not isinstance(logged, set):
+            logged = set()
+            self._late_topup_deferral_logged = logged
+        all_resolved = True
+        for item in pending:
+            operation_id = str(item.get("operation_id") or "")
+            try:
+                operation = database.get_coin_prep_operation_for_observation(
+                    operation_id
+                )
+                if operation.get(
+                    "purpose"
+                ) != "top_up" and not _is_runtime_topup_operation(operation_id):
+                    # Not a runtime top-up: leave it to its own recovery
+                    # owner, but still do not stack new effects on top.
+                    all_resolved = False
+                    continue
+                target = json.loads(operation["target_contract_json"])
+                wallet_type = str(target.get("wallet_type") or "")
+                wallet_id = (
+                    cfg.CAT_WALLET_ID if wallet_type == "cat" else cfg.WALLET_ID_XCH
+                )
+                owned_map = (
+                    self._get_owned_coin_amount_map(
+                        wallet_id,
+                        f"topup_late_confirm_{wallet_type}",
+                        require_complete=True,
+                    )
+                    or {}
+                )
+                narrowed = self._narrow_runtime_topup_owned_map(operation, owned_map)
+                receipt = SimpleNamespace(operation=operation)
+                if narrowed and self._confirm_runtime_topup_prep(
+                    receipt, owned_map=narrowed
+                ):
+                    logged.discard(operation_id)
+                    if operation.get("operation_kind") == "combine":
+                        self._remember_absorbed_output_coins(receipt, narrowed)
+                    log_event(
+                        "info",
+                        "topup_late_confirmation_resolved",
+                        "Submitted top-up confirmed after the in-line wait; "
+                        "wallet reshaping resumes.",
+                        data={"operation_id": operation_id[:28]},
+                    )
+                    continue
+            except Exception as exc:
+                log_event(
+                    "debug",
+                    "topup_late_confirmation_error",
+                    f"Late top-up confirmation check failed: {exc}",
+                )
+            all_resolved = False
+            if operation_id not in logged:
+                logged.add(operation_id)
+                log_event(
+                    "info",
+                    "topup_late_confirmation_pending",
+                    "A submitted top-up is not yet proven on chain; new wallet "
+                    "reshaping waits for it.",
+                    data={"operation_id": operation_id[:28]},
+                )
+        return all_resolved
+
+    def _narrow_runtime_topup_owned_map(
+        self, operation: dict, owned_map: Dict[str, int]
+    ) -> Dict[str, int]:
+        """Keep the operation's pre-view coins plus coins sized like an output.
+
+        Unrelated coins that arrive while a top-up confirms (fill change,
+        cancel returns, deposits) are not part of the effect and must not make
+        an otherwise exact post-view fail.  Ambiguous duplicates still reach
+        the exact proof and fail closed there.
+        """
+
+        try:
+            target = json.loads(operation["target_contract_json"])
+            prepared = json.loads(operation["prepared_evidence_json"])
+            pre_ids = {
+                self._canonical_runtime_topup_coin_id(value)
+                for value in prepared["pre_view_coin_ids"]
+            }
+            output_amounts = {
+                int(output["amount_mojos"]) for output in target["outputs"]
+            }
+        except (KeyError, TypeError, ValueError):
+            # Unparseable journal: hand over the full view and let the exact
+            # proof fail closed on it.
+            return dict(owned_map or {})
+        return {
+            coin_id: amount
+            for coin_id, amount in (owned_map or {}).items()
+            if self._canonical_runtime_topup_coin_id(coin_id) in pre_ids
+            or amount in output_amounts
+        }
+
     def _remember_absorbed_output_coins(self, receipt, owned_map) -> None:
         """Mark coins created by a misfit absorption as internal, not deposits."""
         try:
@@ -9464,6 +9977,43 @@ class CoinManager:
         except (TypeError, ValueError):
             return None
 
+    def _runtime_topup_outputs_settled(
+        self, wallet_type: str, output_coin_ids: List[str]
+    ) -> bool:
+        """Return True only when every exact output is created on chain."""
+
+        wallet_id = WALLET_ID_XCH if wallet_type == "xch" else cfg.CAT_WALLET_ID
+        try:
+            detailed = get_owned_coins_detailed(wallet_id)
+            if type(detailed) is not dict:
+                return False
+            settled = set()
+            for raw_coin_id, info in detailed.items():
+                if type(info) is not dict:
+                    continue
+                created_height = info.get("created_height")
+                if (
+                    type(created_height) is int
+                    and created_height > 0
+                    and info.get("spent_height") is None
+                ):
+                    settled.add(self._canonical_runtime_topup_coin_id(raw_coin_id))
+            return bool(output_coin_ids) and all(
+                self._canonical_runtime_topup_coin_id(coin_id) in settled
+                for coin_id in output_coin_ids
+            )
+        except (TypeError, ValueError):
+            return False
+        except Exception as exc:
+            log_event(
+                "warning",
+                "runtime_topup_settlement_view_unavailable",
+                "Runtime top-up stays unresolved: the confirmed owned-coin view "
+                "is unavailable.",
+                data={"error": str(exc)[:160]},
+            )
+            return False
+
     def _confirm_runtime_topup_prep(
         self,
         receipt,
@@ -9569,6 +10119,18 @@ class CoinManager:
             )
             if decision.confirmed is not True:
                 return False
+            # Sage lists a pending transaction's predicted outputs as owned
+            # (live 2026-11-22: a 51-coin combine "confirmed" one second after
+            # submission never settled).  Only a positive created_height on
+            # every exact output proves the effect landed on chain; until then
+            # the operation stays unresolved for the confirmed-view recovery.
+            if expected_identity.get(
+                "backend"
+            ) == "sage" and not self._runtime_topup_outputs_settled(
+                str(target["wallet_type"]),
+                [output["coin_id"] for output in expected_outputs],
+            ):
+                return False
 
             # ``top_up`` outputs are reserve capacity, not trading coins.  Stamp
             # them while the exact confirmed post-view still carries their
@@ -9618,6 +10180,7 @@ class CoinManager:
                     "expected_wallet_identity": expected_identity,
                 },
             )
+            _release_process_fence_after_coin_prep(operation["operation_id"])
             return True
         except Exception as exc:
             log_event(
@@ -10195,9 +10758,14 @@ class CoinManager:
                 )
                 if not self._confirm_runtime_topup_prep(
                     prep_receipt,
-                    owned_map=owned_map,
+                    owned_map=self._narrow_runtime_topup_owned_map(
+                        prep_receipt.operation, owned_map
+                    ),
                 ):
-                    return False
+                    # The outputs exist but are not yet proven settled.  The
+                    # effect is submitted, so never report it as failed: that
+                    # sends the caller into consolidation on top of it.
+                    return _TOPUP_PENDING
                 return True
 
             # A submitted effect may itself trip the safety latch and request
@@ -10264,9 +10832,14 @@ class CoinManager:
             )
             if not self._confirm_runtime_topup_prep(
                 prep_receipt,
-                owned_map=owned_map,
+                owned_map=self._narrow_runtime_topup_owned_map(
+                    prep_receipt.operation, owned_map
+                ),
             ):
-                return False
+                # Submitted and owned but not yet proven settled: wait for the
+                # late-confirmation pass instead of falling through to a
+                # second wallet effect (live 2026-11-27 13:23).
+                return _TOPUP_PENDING
             return True
 
         if not tx_ids and not weak_submit_onchain_confirmed:
@@ -11146,6 +11719,7 @@ class CoinManager:
                         "remaining": len(durable_filtered_ids),
                     },
                 )
+            fenced_any = len(durable_filtered_ids) < len(filtered_ids)
             filtered_ids = durable_filtered_ids
             if len(filtered_ids) < 2:
                 log_event(
@@ -11154,6 +11728,11 @@ class CoinManager:
                     f"Consolidation skipped: only {len(filtered_ids)} "
                     f"coin(s) remain after protected-pool filter",
                 )
+                if fenced_any:
+                    # The fenced coins free up once their earlier wallet
+                    # effect settles; this is a wait, retried next top-up
+                    # (live 2026-11-25 20:31 logged it as two WARNINGs).
+                    self._last_consolidate_not_submitted = True
                 return False
 
             if get_wallet_type() != "sage":
@@ -11336,26 +11915,31 @@ class CoinManager:
                     ):
                         confirmed = True
                         break
+                    # A stop request must not wait out the whole confirmation
+                    # window (live 2026-11-26: topup_stop_zombie).  The effect
+                    # stays pending; the next cycle or startup recovery proves it.
+                    if self._topup_should_stop():
+                        break
                     if attempt < 30:
                         time.sleep(4)
                 if not confirmed:
+                    # Info, not warning: a slow block is routine, and the next
+                    # top-up cycle re-checks it (_resolve_late_runtime_topups).
                     log_event(
-                        "warning",
+                        "info",
                         f"consolidate_{name.lower()}_confirmation_pending",
-                        f"{name} consolidation remains safety-blocked because its "
-                        "exact combined output is not yet present in a complete "
-                        "wallet view.",
+                        f"{name} consolidation is still confirming; the next "
+                        "top-up cycle re-checks it before any new wallet change.",
                         data={"input_count": len(filtered_ids)},
                     )
                     return _TOPUP_PENDING
                 return True
             else:
-                error = (result or {}).get("error", "Unknown")
-                log_event(
-                    "warning",
-                    f"consolidate_{name.lower()}_fail",
-                    f"/combine failed: {error}",
-                )
+                level, event, message = _combine_failure_log(name, result)
+                log_event(level, event, message)
+                if event.endswith("_deferred"):
+                    # Nothing reached the wallet; callers retry next top-up.
+                    self._last_consolidate_not_submitted = True
                 return False
 
         except Exception as e:
@@ -11555,7 +12139,7 @@ class CoinManager:
             return candidates
         try:
             protected = {
-                str(coin_id).strip().lower()
+                str(coin_id).strip().lower().removeprefix("0x")
                 for coin_id in get_coin_reconciliation_protected_ids(bounded_ids)
             }
         except Exception:
@@ -11563,7 +12147,7 @@ class CoinManager:
         return [
             coin_id
             for coin_id in candidates
-            if str(coin_id).strip().lower() not in protected
+            if str(coin_id).strip().lower().removeprefix("0x") not in protected
         ]
 
     # ------------------------------------------------------------------
@@ -12034,14 +12618,21 @@ class CoinManager:
                     ):
                         confirmed = True
                         break
+                    # A stop request must not wait out the whole confirmation
+                    # window (live 2026-11-26: topup_stop_zombie).  The effect
+                    # stays pending; the next cycle or startup recovery proves it.
+                    if self._topup_should_stop():
+                        break
                     if attempt < 30:
                         time.sleep(4)
                 if not confirmed:
+                    # Info, not warning: a slow block is routine, and the next
+                    # top-up cycle re-checks it (_resolve_late_runtime_topups).
                     log_event(
-                        "warning",
+                        "info",
                         f"topup_{name.lower()}_absorb_confirmation_pending",
-                        "Misfit absorption remains safety-blocked because its exact "
-                        "combined output is not yet present in a complete wallet view.",
+                        "Misfit absorption is still confirming; the next top-up "
+                        "cycle re-checks it before any new wallet change.",
                         data={"input_count": len(filtered_ids)},
                     )
                     return _TOPUP_PENDING

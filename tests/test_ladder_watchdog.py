@@ -104,6 +104,33 @@ class TestHealthyReverseLadder:
         assert "ladder_size_taper_violated" not in codes
         assert result.summary["tier_source"] == "offer"
 
+    def test_db_tier_labels_are_trusted_when_a_tier_runs_over_its_count(self):
+        # A requote stages a replacement beside the offer it replaces, and a
+        # reduced live target caps the tier counts the audit receives. Either
+        # way one tier holds more labelled offers than the counts passed in;
+        # guessing tiers from price order then compared healthy offers with
+        # the next tier's size and auto-heal could cancel them.
+        offers = []
+        for i in range(10):
+            offers.append(_offer(0.000127 + i * 0.00000001, 1.6887, "inner"))
+        for i in range(6):
+            offers.append(_offer(0.000128 + i * 0.00000001, 0.9288, "mid"))
+        for i in range(3):
+            offers.append(_offer(0.000129 + i * 0.00000001, 0.4222, "outer"))
+        for i in range(2):
+            offers.append(_offer(0.000130 + i * 0.00000001, 0.2111, "extreme"))
+
+        result = audit_ladder_shape(
+            side="sell",
+            offers=offers,
+            tier_sizes_xch=REVERSE_TIER_SIZES,
+            tier_counts=REVERSE_TIER_COUNTS,
+            reversed_ladder=True,
+        )
+        codes = [i.code for i in result.issues]
+        assert "ladder_size_taper_violated" not in codes
+        assert result.summary["tier_source"] == "offer"
+
 
 class TestReverseLadderInversion:
     """The 2026-04-17 regression: misfit 3.04 XCH offers at outer price

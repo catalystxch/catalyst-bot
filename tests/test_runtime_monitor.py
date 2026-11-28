@@ -729,6 +729,42 @@ class RuntimeMonitorTests(unittest.TestCase):
         self.assertIn("ladder_shape_drift", active_codes)
         self.assertEqual(state["status"], "warning")
 
+    def test_ladder_shape_not_flagged_while_a_staged_refresh_is_pending(self):
+        """Live 2026-11-26 03:12: a staged mid->extreme refresh child was live
+        while its parent's cancel awaited proof, so the sell mix read mid 8/7,
+        extreme 3/4 for a minute and the warning fired, then cleared."""
+        bot = _FakeBot(wallet_buys=30, wallet_sells=30)
+        monitor = RuntimeMonitor(bot)
+        monitor.reset_session()
+        monitor._last_post_activity_at = time.time() - 600
+
+        skewed_rows = _tiered_open_offer_rows(
+            buy_tiers={"inner": 6, "mid": 15, "outer": 9},
+            sell_tiers={"inner": 6, "mid": 17, "outer": 7},
+        )
+
+        with (
+            patch("runtime_monitor.get_events_since", return_value=[]),
+            patch("runtime_monitor.get_open_offers", return_value=skewed_rows),
+            patch("runtime_monitor.log_event"),
+            patch.object(monitor, "_resolve_superlog_path", return_value=""),
+            patch(
+                "runtime_monitor.get_pending_refresh_lineage_parent_ids",
+                side_effect=lambda **kw: ["parent"] if kw["side"] == "sell" else [],
+            ),
+            patch("runtime_monitor.cfg.TIER_ENABLED", True),
+            patch("runtime_monitor.cfg.INNER_TIER_COUNT", 6),
+            patch("runtime_monitor.cfg.MID_TIER_COUNT", 12),
+            patch("runtime_monitor.cfg.OUTER_TIER_COUNT", 6),
+            patch("runtime_monitor.cfg.EXTREME_TIER_COUNT", 6),
+        ):
+            monitor._run_once()
+            monitor._run_once()
+
+        state = monitor.get_state()
+        active_codes = {item["code"] for item in state["active_conditions"]}
+        self.assertNotIn("ladder_shape_drift", active_codes)
+
     def test_parses_repeated_slow_superlog_calls_into_perf_alert(self):
         bot = _FakeBot()
         monitor = RuntimeMonitor(bot)

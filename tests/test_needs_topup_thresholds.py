@@ -1061,19 +1061,11 @@ class TestReversed(NeedsTopupThresholdTests):
         self.assertEqual(owned.call_count, 2)
         self.assertIn("XCH-fees", calls)
 
-    def test_sage_drip_worker_uses_authoritative_fee_reserve_count(self):
-        """Legacy same-sized coins must not satisfy the fee-reserve target.
-
-        The live Sage 0.13 reproduction exposed 98 records classified into the
-        ``fees`` size bucket, but only 47 carried the authoritative
-        ``fee_reserve`` purpose.  ``needs_topup`` correctly triggered from the
-        purpose-separated DB count; the worker then incorrectly counted the
-        whole size bucket and logged ``drip_adequate``.  The worker must use the
-        same authoritative spare count as its trigger.
-        """
+    def _run_fee_drip(self, *, fees_have=47, deferral=None):
+        """Run one drip worker pass with a short XCH fee pool; return calls."""
         self._ns.TIER_DRIP_PCT = 100
         self._ns.FEE_POOL_ENABLED = True
-        mgr = self._manager(xch_overrides={"fees": 47})
+        mgr = self._manager(xch_overrides={"fees": fees_have})
         mgr._topup_is_drip = True
 
         def records(count):
@@ -1122,6 +1114,9 @@ class TestReversed(NeedsTopupThresholdTests):
             ),
             patch.object(mgr, "_classify_coins_by_designation", side_effect=classify),
             patch.object(mgr, "_absorb_misfits_to_reserve", return_value=False),
+            patch.object(
+                mgr, "_absorb_deferred_for_active_requote", return_value=deferral
+            ),
             patch.object(mgr, "_fee_pool_enabled", return_value=True),
             patch.object(mgr, "_smart_topup_wallet", side_effect=fake_smart_topup),
             patch.object(
@@ -1168,6 +1163,25 @@ class TestReversed(NeedsTopupThresholdTests):
         ):
             mgr._topup_worker(active_buy=12, active_sell=12)
 
+        return calls
+
+    def test_sage_drip_worker_uses_authoritative_fee_reserve_count(self):
+        """Legacy same-sized coins must not satisfy the fee-reserve target.
+
+        The live Sage 0.13 reproduction exposed 98 records classified into the
+        ``fees`` size bucket, but only 47 carried the authoritative
+        ``fee_reserve`` purpose.  The worker must use the same authoritative
+        spare count as its trigger.
+        """
+        self.assertIn("XCH-fees", self._run_fee_drip())
+
+    def test_fee_refill_waits_while_close_the_gap_requotes(self):
+        """Live 2026-11-26: a 41/50 fee refill held the gate and stalled a requote."""
+        calls = self._run_fee_drip(deferral="Close the Gap is running")
+        self.assertNotIn("XCH-fees", calls)
+
+    def test_short_fee_pool_refills_even_during_close_the_gap(self):
+        calls = self._run_fee_drip(fees_have=5, deferral="Close the Gap is running")
         self.assertIn("XCH-fees", calls)
 
     def test_topup_worker_does_not_split_when_missing_offers_already_have_spares(self):

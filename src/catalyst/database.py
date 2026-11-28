@@ -33,6 +33,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
+from sage_cancel_contract import batch_fee_coin_ids
+
 
 # ---------------------------------------------------------------------------
 # Coin ID normalization — Sage returns without 0x, DB stores with 0x
@@ -2661,6 +2663,62 @@ BEGIN
     SELECT RAISE(ABORT, 'wallet effect claim resolution is invalid');
 END;
 
+-- A CONFIRMED coin prep outcome can rest on an optimistic local wallet view.
+-- When a later fresh, complete wallet view shows every consumed source
+-- selectable again (and the expected outputs absent and never used by us),
+-- the effect never settled.  This append-only journal records that proof and
+-- is the only authority that releases the confirmed claim's cohort.
+CREATE TABLE IF NOT EXISTS coin_prep_operation_reversions (
+    operation_id                TEXT PRIMARY KEY,
+    claim_token                 TEXT NOT NULL UNIQUE CHECK(length(claim_token)=64),
+    generation                  INTEGER NOT NULL CHECK(generation>0),
+    outcome                     TEXT NOT NULL
+        CHECK(outcome='REVERTED_NOT_SETTLED'),
+    evidence_json               TEXT NOT NULL,
+    evidence_sha256             TEXT NOT NULL CHECK(length(evidence_sha256)=64),
+    recorded_at                 TEXT NOT NULL,
+    FOREIGN KEY(operation_id) REFERENCES coin_prep_operations(operation_id),
+    FOREIGN KEY(claim_token) REFERENCES wallet_effect_claims(claim_token)
+);
+CREATE TRIGGER IF NOT EXISTS coin_prep_operation_reversions_no_update
+BEFORE UPDATE ON coin_prep_operation_reversions
+BEGIN
+    SELECT RAISE(ABORT, 'coin_prep_operation_reversions is append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS coin_prep_operation_reversions_no_delete
+BEFORE DELETE ON coin_prep_operation_reversions
+BEGIN
+    SELECT RAISE(ABORT, 'coin_prep_operation_reversions is append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS coin_prep_operation_reversions_guard
+BEFORE INSERT ON coin_prep_operation_reversions
+WHEN catalyst_is_canonical_json(NEW.evidence_json)<>1
+  OR catalyst_sha256(NEW.evidence_json) IS NOT NEW.evidence_sha256
+  OR json_extract(NEW.evidence_json, '$.reason_code') IS NOT 'REVERTED_NOT_SETTLED'
+  OR json_extract(NEW.evidence_json, '$.operation_id') IS NOT NEW.operation_id
+  OR json_extract(NEW.evidence_json, '$.effect_claim_token') IS NOT NEW.claim_token
+  OR json_extract(NEW.evidence_json, '$.effect_claim_generation') IS NOT NEW.generation
+  OR NOT EXISTS (
+      SELECT 1
+        FROM coin_prep_operations AS operation
+        JOIN wallet_effect_claims AS claim
+          ON claim.claim_token=operation.effect_claim_token
+         AND claim.generation=operation.effect_claim_generation
+         AND claim.operation_id=operation.operation_id
+       WHERE operation.operation_id=NEW.operation_id
+         AND operation.outcome='CONFIRMED'
+         AND operation.effect_claim_token=NEW.claim_token
+         AND operation.effect_claim_generation=NEW.generation
+         AND json_extract(operation.outcome_evidence_json, '$.reason_code')=
+             'AUTHORITATIVE_POST_VIEW_CONFIRMED'
+         AND catalyst_sha256(operation.outcome_evidence_json)=json_extract(
+               NEW.evidence_json, '$.confirmed_evidence_sha256'
+             )
+  )
+BEGIN
+    SELECT RAISE(ABORT, 'coin prep reversion lacks bound confirmed evidence');
+END;
+
 -- The sole economic-fill capability.  A fills.verification_status value is
 -- compatibility metadata only; readers must join this immutable projection
 -- and compare every economic/receipt field before treating a row as real.
@@ -4544,6 +4602,15 @@ _STABILITY_REQUIRED_COLUMNS = {
         "evidence_json",
         "evidence_sha256",
         "resolved_at",
+    },
+    "coin_prep_operation_reversions": {
+        "operation_id",
+        "claim_token",
+        "generation",
+        "outcome",
+        "evidence_json",
+        "evidence_sha256",
+        "recorded_at",
     },
     "offer_fill_hook_outbox": {
         "fill_id",
@@ -7437,6 +7504,7 @@ def _migrate_stability_schema() -> None:
                 "wallet_effect_claim_authorities",
                 "wallet_effect_dispatches",
                 "wallet_effect_claim_resolutions",
+                "coin_prep_operation_reversions",
                 "offer_authority_revocations",
                 "offer_fill_hook_claim_attestations",
                 "offer_fill_sweep_delivery_claim_attestations",
@@ -10591,6 +10659,63 @@ def _validated_coin_outcome_predicate(alias: str = "permanent_outcome") -> str:
          )"""
 
 
+# One definition of "this wallet-effect claim still fences this coin", shared
+# by every reader (claim admission, mutation protection, planner protection and
+# the SQL availability projection).  Aliases: effect_coin, effect_resolution,
+# effect_dispatch, effect_prep.
+_WALLET_EFFECT_CLAIM_COIN_JOIN_SQL = (
+    "FROM wallet_effect_claim_coins AS effect_coin "
+    "LEFT JOIN wallet_effect_claim_resolutions AS effect_resolution "
+    "  ON effect_resolution.claim_token=effect_coin.claim_token "
+    "LEFT JOIN wallet_effect_dispatches AS effect_dispatch "
+    "  ON effect_dispatch.claim_token=effect_coin.claim_token "
+    "LEFT JOIN coin_prep_operations AS effect_prep "
+    "  ON effect_prep.effect_claim_token=effect_coin.claim_token"
+)
+
+_WALLET_EFFECT_CLAIM_COIN_ACTIVE_SQL = (
+    # Released: the adapter proved the dispatch had no effect.
+    "(effect_resolution.claim_token IS NULL "
+    "   OR effect_resolution.outcome<>'RELEASED_NO_EFFECT' "
+    "   OR NOT ("
+    "       (effect_dispatch.dispatch_token IS NOT NULL "
+    "        AND effect_dispatch.dispatch_token=json_extract("
+    "              effect_resolution.evidence_json, '$.dispatch_token')) "
+    "    OR (effect_dispatch.dispatch_token IS NULL "
+    "        AND json_extract(effect_resolution.evidence_json, '$.reason_code')="
+    "            'PRE_DISPATCH_RETRY_CONTRACT_COLLISION' "
+    "        AND json_extract(effect_resolution.evidence_json, '$.effect_attempted')=0)"
+    "   )) "
+    # Released: an authoritative view proved the operation had no effect.
+    "AND COALESCE(NOT (effect_prep.outcome='FAILED' "
+    "       AND json_extract(effect_prep.outcome_evidence_json, '$.reason_code')="
+    "           'AUTHORITATIVE_NO_EFFECT_CONFIRMED' "
+    "       AND json_extract(effect_prep.outcome_evidence_json, '$.effect_attempted')=0), 1) "
+    # Rule A: a confirmed operation's recorded consumption is exactly its
+    # evidence source_coin_ids.  A claim coin that is only a named fee coin
+    # and is absent from that exact consumed set no longer belongs to the
+    # claim.  If the wallet did spend it, it simply leaves the wallet view;
+    # Chia cannot spend it twice.
+    "AND COALESCE(NOT (effect_coin.role='fee' "
+    "       AND effect_prep.outcome='CONFIRMED' "
+    "       AND json_extract(effect_prep.outcome_evidence_json, '$.reason_code')="
+    "           'AUTHORITATIVE_POST_VIEW_CONFIRMED' "
+    "       AND json_extract(effect_prep.outcome_evidence_json, '$.effect_claim_token')="
+    "           effect_coin.claim_token "
+    "       AND json_type(effect_prep.outcome_evidence_json, '$.source_coin_ids')='array' "
+    # Hex-only ids cannot straddle JSON separators, so textual absence of the
+    # 64-hex identity proves absence; any odd encoding only fails closed.
+    "       AND length(effect_coin.coin_id)=66 "
+    "       AND instr(lower(json_extract(effect_prep.outcome_evidence_json, "
+    "             '$.source_coin_ids')), substr(effect_coin.coin_id, 3))=0), 1) "
+    # Rule B: a journaled REVERTED_NOT_SETTLED proves the confirmed effect
+    # never landed, so its whole cohort is released.
+    "AND NOT EXISTS (SELECT 1 FROM coin_prep_operation_reversions AS reversion "
+    "       WHERE reversion.claim_token=effect_coin.claim_token "
+    "         AND reversion.operation_id=effect_prep.operation_id)"
+)
+
+
 def _authoritative_coin_available_predicate(alias: str = "coins") -> str:
     """Return the indexed SQL predicate for mutable availability projections."""
 
@@ -10603,29 +10728,9 @@ def _authoritative_coin_available_predicate(alias: str = "coins") -> str:
         + _validated_coin_outcome_predicate("permanent_outcome")
         + ") "
         "AND NOT EXISTS ("
-        "SELECT 1 FROM wallet_effect_claim_coins AS effect_coin "
-        "LEFT JOIN wallet_effect_claim_resolutions AS effect_resolution "
-        "  ON effect_resolution.claim_token=effect_coin.claim_token "
-        "LEFT JOIN wallet_effect_dispatches AS effect_dispatch "
-        "  ON effect_dispatch.claim_token=effect_coin.claim_token "
-        "LEFT JOIN coin_prep_operations AS effect_prep "
-        "  ON effect_prep.effect_claim_token=effect_coin.claim_token "
+        "SELECT 1 " + _WALLET_EFFECT_CLAIM_COIN_JOIN_SQL + " "
         f"WHERE effect_coin.coin_id={alias}.coin_id "
-        "  AND (effect_resolution.claim_token IS NULL "
-        "       OR effect_resolution.outcome<>'RELEASED_NO_EFFECT' "
-        "       OR NOT ("
-        "          (effect_dispatch.dispatch_token IS NOT NULL "
-        "           AND effect_dispatch.dispatch_token=json_extract("
-        "                 effect_resolution.evidence_json, '$.dispatch_token')) "
-        "       OR (effect_dispatch.dispatch_token IS NULL "
-        "           AND json_extract(effect_resolution.evidence_json, '$.reason_code')="
-        "               'PRE_DISPATCH_RETRY_CONTRACT_COLLISION' "
-        "           AND json_extract(effect_resolution.evidence_json, '$.effect_attempted')=0)"
-        "      )) "
-        "  AND COALESCE(NOT (effect_prep.outcome='FAILED' "
-        "       AND json_extract(effect_prep.outcome_evidence_json, '$.reason_code')="
-        "           'AUTHORITATIVE_NO_EFFECT_CONFIRMED' "
-        "       AND json_extract(effect_prep.outcome_evidence_json, '$.effect_attempted')=0), 1)) "
+        "  AND " + _WALLET_EFFECT_CLAIM_COIN_ACTIVE_SQL + ") "
         "AND NOT EXISTS ("
         "SELECT 1 FROM coin_prep_operations AS prep, "
         "json_each(prep.source_coin_ids_json) AS prep_source "
@@ -10659,29 +10764,10 @@ def _canonical_wallet_effect_coin_ids(
 def _active_wallet_effect_coin_ids(conn: sqlite3.Connection) -> set[str]:
     rows = conn.execute(
         "SELECT DISTINCT effect_coin.coin_id "
-        "FROM wallet_effect_claim_coins AS effect_coin "
-        "LEFT JOIN wallet_effect_claim_resolutions AS effect_resolution "
-        "  ON effect_resolution.claim_token=effect_coin.claim_token "
-        "LEFT JOIN wallet_effect_dispatches AS effect_dispatch "
-        "  ON effect_dispatch.claim_token=effect_coin.claim_token "
-        "LEFT JOIN coin_prep_operations AS effect_prep "
-        "  ON effect_prep.effect_claim_token=effect_coin.claim_token "
-        "WHERE (effect_resolution.claim_token IS NULL "
-        "   OR effect_resolution.outcome<>'RELEASED_NO_EFFECT' "
-        "   OR NOT ("
-        "       (effect_dispatch.dispatch_token IS NOT NULL "
-        "        AND effect_dispatch.dispatch_token=json_extract("
-        "              effect_resolution.evidence_json, '$.dispatch_token')) "
-        "    OR (effect_dispatch.dispatch_token IS NULL "
-        "        AND json_extract(effect_resolution.evidence_json, '$.reason_code')="
-        "            'PRE_DISPATCH_RETRY_CONTRACT_COLLISION' "
-        "        AND json_extract(effect_resolution.evidence_json, '$.effect_attempted')=0)"
-        "   )) "
-        "  AND COALESCE(NOT (effect_prep.outcome='FAILED' "
-        "       AND json_extract(effect_prep.outcome_evidence_json, '$.reason_code')="
-        "           'AUTHORITATIVE_NO_EFFECT_CONFIRMED' "
-        "       AND json_extract(effect_prep.outcome_evidence_json, '$.effect_attempted')=0), 1) "
-        "ORDER BY effect_coin.coin_id LIMIT ?",
+        + _WALLET_EFFECT_CLAIM_COIN_JOIN_SQL
+        + " WHERE "
+        + _WALLET_EFFECT_CLAIM_COIN_ACTIVE_SQL
+        + " ORDER BY effect_coin.coin_id LIMIT ?",
         (_MAX_NONTERMINAL_INTENT_RESERVATIONS + 1,),
     ).fetchall()
     if len(rows) > _MAX_NONTERMINAL_INTENT_RESERVATIONS:
@@ -10894,7 +10980,12 @@ def _acquire_wallet_effect_process_authority(
     try:
         import mutation_gate
 
-        permit = mutation_gate.enter_wallet_mutation(f"wallet-effect:{operation_id}")
+        # Same admission lock as offer prepares: a coin-prep effect never starts
+        # between an offer path's in-flight check and its PREPARED journal row.
+        with mutation_gate.wallet_effect_admission_lock():
+            permit = mutation_gate.enter_wallet_mutation(
+                mutation_gate.WALLET_EFFECT_OPERATION_PREFIX + operation_id
+            )
         binding, _adapter = mutation_gate.require_wallet_mutation_permit_authority(
             permit, f"wallet-effect:{operation_id}:claim"
         )
@@ -10935,7 +11026,12 @@ def _acquire_wallet_effect_process_authority(
         state.generation = None
         state.dispatch_token = None
         return state
-    except Exception:
+    except Exception as exc:
+        _log_wallet_effect_claim_refused(
+            operation_id,
+            "process_authority_error",
+            type(exc).__name__ + ": " + str(exc)[:160],
+        )
         if permit is not None:
             try:
                 import mutation_gate
@@ -11004,6 +11100,28 @@ def _wallet_effect_runtime_authority_is_current(
     )
 
 
+def _log_wallet_effect_claim_refused(
+    operation_id: Any, reason: str, detail: Any = None
+) -> None:
+    """Say why an exact wallet-effect claim was refused; never raises."""
+
+    try:
+        from super_log import slog
+
+        slog(
+            "WALLET_EFFECT",
+            f"claim refused: {reason}",
+            {
+                "operation_id": str(operation_id)[:96],
+                "reason": reason,
+                "detail": detail,
+            },
+            level="warn",
+        )
+    except Exception:
+        pass
+
+
 def claim_wallet_effect(
     *,
     operation_id: str,
@@ -11024,9 +11142,11 @@ def claim_wallet_effect(
             allow_empty=True,
         )
     except (TypeError, ValueError):
+        _log_wallet_effect_claim_refused(operation_id, "invalid_cohort")
         return None
     cohort = sorted(set(source) | set(fee))
     if len(cohort) > _MAX_WALLET_EFFECT_COIN_IDS:
+        _log_wallet_effect_claim_refused(operation_id, "cohort_too_large", len(cohort))
         return None
     cohort_json = json.dumps(
         cohort, ensure_ascii=True, sort_keys=True, separators=(",", ":")
@@ -11035,6 +11155,9 @@ def claim_wallet_effect(
     when = _stability_timestamp_or_now(claimed_at, "claimed_at")
     process_authority = _acquire_wallet_effect_process_authority(safe_operation)
     if process_authority is None:
+        _log_wallet_effect_claim_refused(
+            safe_operation, "process_authority_unavailable"
+        )
         return None
     conn = _stability_connection()
     retained = False
@@ -11042,17 +11165,26 @@ def claim_wallet_effect(
         conn.execute("BEGIN IMMEDIATE")
         if not _wallet_effect_runtime_authority_is_current(conn, process_authority):
             conn.rollback()
+            _log_wallet_effect_claim_refused(safe_operation, "runtime_authority_stale")
             return None
         unavailable = _nonterminal_registry_coin_ids(
             conn
         ) | _active_wallet_effect_coin_ids(conn)
         if unavailable.intersection(cohort):
             conn.rollback()
+            _log_wallet_effect_claim_refused(
+                safe_operation,
+                "coin_already_claimed_or_reserved",
+                sorted(unavailable.intersection(cohort))[:8],
+            )
             return None
         for coin_id in cohort:
             outcome = _authoritative_coin_outcome(conn, coin_id)
             if outcome is not None and outcome["disposition"] == "spent":
                 conn.rollback()
+                _log_wallet_effect_claim_refused(
+                    safe_operation, "coin_proven_spent", coin_id
+                )
                 return None
         placeholders = ",".join("?" for _coin_id in cohort)
         rows = conn.execute(
@@ -11060,11 +11192,16 @@ def claim_wallet_effect(
             f"WHERE coin_id IN ({placeholders})",
             tuple(cohort),
         ).fetchall()
-        if any(
-            row["status"] not in {"free", "gone"} or row["trade_id"] is not None
+        busy = [
+            row["coin_id"]
             for row in rows
-        ):
+            if row["status"] not in {"free", "gone"} or row["trade_id"] is not None
+        ]
+        if busy:
             conn.rollback()
+            _log_wallet_effect_claim_refused(
+                safe_operation, "coin_locked_or_offer_bound", busy[:8]
+            )
             return None
         generation_row = conn.execute(
             "SELECT COALESCE(MAX(generation), 0) FROM wallet_effect_claims "
@@ -11126,9 +11263,12 @@ def claim_wallet_effect(
             "cohort_coin_ids": cohort,
             "cohort_coin_ids_sha256": cohort_sha,
         }
-    except Exception:
+    except Exception as exc:
         if conn.in_transaction:
             conn.rollback()
+        _log_wallet_effect_claim_refused(
+            safe_operation, "claim_write_failed", type(exc).__name__
+        )
         return None
     finally:
         conn.close()
@@ -12435,6 +12575,360 @@ def get_coin_reconciliation_protected_ids(coin_ids: Any) -> List[str]:
         return []
     conn = get_connection()
     return sorted(_batch_coin_terminal_mutation_protection(conn, normalized))
+
+
+# Rule B bounds.  A confirmed operation is only reconsidered after it has been
+# final for this long, so a bundle that is merely slow in the mempool is never
+# declared unsettled; Chia cannot re-spend a spent coin, so a later conflicting
+# spend of a released source would fail rather than lose funds.
+COIN_PREP_REVERSION_MINIMUM_AGE_SECONDS = 3600
+_COIN_PREP_REVERSION_VIEW_MAX_AGE_SECONDS = 60
+_COIN_PREP_REVERSION_MAX_CANDIDATES = 512
+_COIN_PREP_REVERSION_MAX_VIEW_COINS = 20_000
+
+
+def _parse_utc_iso(value: Any) -> Optional[datetime]:
+    if type(value) is not str or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(timezone.utc)
+
+
+def _utc_iso(value: datetime) -> str:
+    return (
+        value.astimezone(timezone.utc)
+        .isoformat(timespec="microseconds")
+        .replace("+00:00", "Z")
+    )
+
+
+def _active_wallet_effect_claims_by_coin(
+    conn: sqlite3.Connection, coin_ids: list[str]
+) -> dict[str, set[str]]:
+    """Return {coin_id: active claim tokens} for an exact bounded coin list."""
+
+    result: dict[str, set[str]] = {}
+    for start in range(0, len(coin_ids), 500):
+        chunk = coin_ids[start : start + 500]
+        placeholders = ",".join("?" for _ in chunk)
+        for row in conn.execute(
+            "SELECT DISTINCT effect_coin.coin_id, effect_coin.claim_token "
+            + _WALLET_EFFECT_CLAIM_COIN_JOIN_SQL
+            + f" WHERE effect_coin.coin_id IN ({placeholders}) AND "
+            + _WALLET_EFFECT_CLAIM_COIN_ACTIVE_SQL,
+            tuple(chunk),
+        ).fetchall():
+            result.setdefault(str(row["coin_id"]), set()).add(str(row["claim_token"]))
+    return result
+
+
+def _coin_prep_reversion_candidate(
+    conn: sqlite3.Connection,
+    row: sqlite3.Row,
+    *,
+    selectable: dict[str, set[str]],
+    view_fingerprint: int,
+    view_network: str,
+) -> Optional[dict]:
+    """Return exact Rule B proof for one confirmed operation, or None.
+
+    Every check fails closed: anything unexpected leaves the claim fenced.
+    """
+
+    try:
+        evidence = json.loads(row["outcome_evidence_json"] or "null")
+        identity = json.loads(row["wallet_identity_json"])
+        target = json.loads(row["target_contract_json"])
+        operation_sources = sorted(
+            {norm_coin_id(value) for value in json.loads(row["source_coin_ids_json"])}
+        )
+    except (TypeError, ValueError):
+        return None
+    if (
+        type(evidence) is not dict
+        or type(identity) is not dict
+        or type(target) is not dict
+        or evidence.get("reason_code") != "AUTHORITATIVE_POST_VIEW_CONFIRMED"
+        or evidence.get("effect_claim_token") != row["effect_claim_token"]
+        or evidence.get("effect_claim_generation") != row["effect_claim_generation"]
+        or identity.get("fingerprint") != view_fingerprint
+        or identity.get("network_id") != view_network
+        or target.get("wallet_type") not in selectable
+        or type(evidence.get("source_coin_ids")) is not list
+        or type(evidence.get("expected_outputs")) is not list
+        or not evidence["expected_outputs"]
+    ):
+        return None
+    try:
+        sources = sorted({norm_coin_id(value) for value in evidence["source_coin_ids"]})
+        outputs = sorted(
+            {norm_coin_id(output["coin_id"]) for output in evidence["expected_outputs"]}
+        )
+    except (KeyError, TypeError, AttributeError):
+        return None
+    if (
+        not sources
+        or len(sources) != len(evidence["source_coin_ids"])
+        or sources != operation_sources
+        or len(outputs) != len(evidence["expected_outputs"])
+        or any(len(coin_id) != 66 for coin_id in sources + outputs)
+    ):
+        return None
+    claim = conn.execute(
+        "SELECT source_coin_ids_json FROM wallet_effect_claims "
+        "WHERE claim_token=? AND generation=? AND operation_id=?",
+        (
+            row["effect_claim_token"],
+            row["effect_claim_generation"],
+            row["operation_id"],
+        ),
+    ).fetchone()
+    if claim is None or sorted(json.loads(claim["source_coin_ids_json"])) != sources:
+        return None
+    # Every consumed source is selectable again in the operation's own wallet.
+    # A partial reappearance is not a reversal (a bundle is atomic), so the
+    # claim stays fenced until the evidence is complete.
+    if not set(sources).issubset(selectable[target["wallet_type"]]):
+        return None
+    every_selectable = set().union(*selectable.values())
+    if every_selectable.intersection(outputs):
+        return None
+    # The vanished outputs were never consumed, offered, reserved or claimed
+    # by any durable operation of ours.
+    placeholders = ",".join("?" for _ in outputs)
+    output_rows = conn.execute(
+        f"SELECT coin_id, status, trade_id FROM coins WHERE coin_id IN ({placeholders})",
+        tuple(outputs),
+    ).fetchall()
+    if any(r["status"] != "gone" or r["trade_id"] for r in output_rows):
+        return None
+    if conn.execute(
+        f"SELECT 1 FROM wallet_effect_claim_coins WHERE coin_id IN ({placeholders}) "
+        "LIMIT 1",
+        tuple(outputs),
+    ).fetchone():
+        return None
+    if conn.execute(
+        "SELECT 1 FROM offer_reconciliation_coin_outcomes "
+        f"WHERE coin_id IN ({placeholders}) LIMIT 1",
+        tuple(outputs),
+    ).fetchone():
+        return None
+    if conn.execute(
+        "SELECT 1 FROM coin_prep_operations AS prep, "
+        "json_each(prep.source_coin_ids_json) AS prep_source "
+        "WHERE '0x' || lower(CASE WHEN lower(substr(prep_source.value, 1, 2))='0x' "
+        "      THEN substr(prep_source.value, 3) ELSE prep_source.value END) "
+        f"IN ({placeholders}) LIMIT 1",
+        tuple(outputs),
+    ).fetchone():
+        return None
+    registry = _nonterminal_registry_coin_ids(conn)
+    if registry.intersection(outputs) or registry.intersection(sources):
+        return None
+    for coin_id in sources:
+        outcome = _authoritative_coin_outcome(conn, coin_id)
+        if outcome is not None and outcome["disposition"] == "spent":
+            return None
+    # The only active fence on each source is this operation's own claim.
+    claims_by_coin = _active_wallet_effect_claims_by_coin(conn, sources)
+    if any(
+        tokens - {str(row["effect_claim_token"])} for tokens in claims_by_coin.values()
+    ):
+        return None
+    return {
+        "wallet_type": target["wallet_type"],
+        "sources": sources,
+        "outputs": outputs,
+        "confirmed_evidence_sha256": hashlib.sha256(
+            str(row["outcome_evidence_json"]).encode("utf-8")
+        ).hexdigest(),
+    }
+
+
+def reconcile_unsettled_coin_prep_confirmations(view: Any) -> List[str]:
+    """Rule B: journal confirmed coin prep effects that provably never settled.
+
+    ``view`` is one fresh, complete, identity-verified selectable wallet view:
+    ``{"fresh": True, "complete": True, "observed_at": ISO-8601 UTC,
+    "wallet_fingerprint": int, "network": str,
+    "selectable_coin_ids": {"xch": [...], "cat": [...]}}``.
+
+    For a CONFIRMED operation finalized at least
+    ``COIN_PREP_REVERSION_MINIMUM_AGE_SECONDS`` before the view, whose every
+    consumed source is selectable again while every expected output is absent
+    and was never used by any durable operation of ours, this appends one
+    ``REVERTED_NOT_SETTLED`` journal row (which releases the claim cohort) and
+    restores the source coin rows to ``free``.  Idempotent and bounded; a stale
+    or incomplete view changes nothing.  Returns the reverted operation ids.
+    """
+
+    if (
+        type(view) is not dict
+        or view.get("fresh") is not True
+        or view.get("complete") is not True
+        or type(view.get("wallet_fingerprint")) is not int
+        or type(view.get("network")) is not str
+        or type(view.get("selectable_coin_ids")) is not dict
+    ):
+        return []
+    observed_at = _parse_utc_iso(view.get("observed_at"))
+    now = _parse_utc_iso(_stability_wall_clock())
+    if (
+        observed_at is None
+        or now is None
+        or observed_at > now + timedelta(seconds=5)
+        or now - observed_at
+        > timedelta(seconds=_COIN_PREP_REVERSION_VIEW_MAX_AGE_SECONDS)
+    ):
+        return []
+    selectable: dict[str, set[str]] = {}
+    for wallet_type in ("xch", "cat"):
+        values = view["selectable_coin_ids"].get(wallet_type)
+        if type(values) not in {list, tuple} or len(values) > (
+            _COIN_PREP_REVERSION_MAX_VIEW_COINS
+        ):
+            return []
+        try:
+            selectable[wallet_type] = {
+                norm_coin_id(_required_stability_text(value, "coin_id"))
+                for value in values
+            }
+        except (TypeError, ValueError):
+            return []
+    cutoff = _utc_iso(
+        observed_at - timedelta(seconds=COIN_PREP_REVERSION_MINIMUM_AGE_SECONDS)
+    )
+    query = (
+        "SELECT prep.operation_id, prep.source_coin_ids_json, "
+        "       prep.target_contract_json, prep.wallet_identity_json, "
+        "       prep.effect_claim_token, prep.effect_claim_generation, "
+        "       prep.outcome_evidence_json, prep.finalized_at "
+        "FROM coin_prep_operations AS prep "
+        "WHERE prep.outcome='CONFIRMED' "
+        "  AND prep.effect_claim_token IS NOT NULL "
+        "  AND prep.finalized_at IS NOT NULL AND prep.finalized_at<=? "
+        "  AND json_extract(prep.outcome_evidence_json, '$.reason_code')="
+        "      'AUTHORITATIVE_POST_VIEW_CONFIRMED' "
+        "  AND NOT EXISTS (SELECT 1 FROM coin_prep_operation_reversions AS rv "
+        "                  WHERE rv.operation_id=prep.operation_id) "
+        "ORDER BY prep.finalized_at DESC, prep.operation_id LIMIT ?"
+    )
+    params = (cutoff, _COIN_PREP_REVERSION_MAX_CANDIDATES)
+    conn = get_connection()
+    # Cheap read-only pre-scan: only take the writer lock when some old
+    # confirmed operation has every source selectable again.
+    every_selectable = set().union(*selectable.values())
+    prescan = [
+        row
+        for row in conn.execute(query, params).fetchall()
+        if _coin_prep_reversion_sources_reappeared(row, every_selectable)
+    ]
+    if not prescan:
+        return []
+    reverted: list[str] = []
+    started = not conn.in_transaction
+    if started:
+        conn.execute("BEGIN IMMEDIATE")
+    try:
+        for row in conn.execute(query, params).fetchall():
+            if parsed_finalized := _parse_utc_iso(row["finalized_at"]):
+                if observed_at - parsed_finalized < timedelta(
+                    seconds=COIN_PREP_REVERSION_MINIMUM_AGE_SECONDS
+                ):
+                    continue
+            else:
+                continue
+            proof = _coin_prep_reversion_candidate(
+                conn,
+                row,
+                selectable=selectable,
+                view_fingerprint=view["wallet_fingerprint"],
+                view_network=view["network"],
+            )
+            if proof is None:
+                continue
+            recorded_at = _stability_wall_clock()
+            evidence_json = _canonical_json_text(
+                {
+                    "reason_code": "REVERTED_NOT_SETTLED",
+                    "operation_id": row["operation_id"],
+                    "effect_claim_token": row["effect_claim_token"],
+                    "effect_claim_generation": row["effect_claim_generation"],
+                    "confirmed_evidence_sha256": proof["confirmed_evidence_sha256"],
+                    "confirmed_finalized_at": row["finalized_at"],
+                    "minimum_age_seconds": COIN_PREP_REVERSION_MINIMUM_AGE_SECONDS,
+                    "authoritative_view": {
+                        "fresh": True,
+                        "complete": True,
+                        "observed_at": _utc_iso(observed_at),
+                        "wallet_fingerprint": view["wallet_fingerprint"],
+                        "network": view["network"],
+                        "wallet_type": proof["wallet_type"],
+                        "selectable_coin_count": len(every_selectable),
+                        "reappeared_source_coin_ids": proof["sources"],
+                        "absent_output_coin_ids": proof["outputs"],
+                    },
+                },
+                "coin prep reversion evidence",
+                expected_type=dict,
+            )
+            conn.execute(
+                "INSERT INTO coin_prep_operation_reversions "
+                "(operation_id,claim_token,generation,outcome,evidence_json,"
+                "evidence_sha256,recorded_at) "
+                "VALUES (?,?,?,'REVERTED_NOT_SETTLED',?,?,?)",
+                (
+                    row["operation_id"],
+                    row["effect_claim_token"],
+                    row["effect_claim_generation"],
+                    evidence_json,
+                    hashlib.sha256(evidence_json.encode("utf-8")).hexdigest(),
+                    recorded_at,
+                ),
+            )
+            # Sources are unspent again: restore their rows exactly as a
+            # reappearing coin (designation re-derived by classification).
+            placeholders = ",".join("?" for _ in proof["sources"])
+            conn.execute(
+                "UPDATE coins SET status='free', designation='unknown', "
+                "assigned_tier='none', last_seen=? "
+                f"WHERE coin_id IN ({placeholders}) AND status IN ('spent','gone')",
+                (_now(), *proof["sources"]),
+            )
+            reverted.append(str(row["operation_id"]))
+        if started:
+            conn.commit()
+    except Exception:
+        if started:
+            conn.rollback()
+        raise
+    for operation_id in reverted:
+        log_event(
+            "warning",
+            "coin_prep_confirmation_reverted_not_settled",
+            "A confirmed Coin Prep effect never settled: its sources are "
+            "selectable again and its output vanished. The claim is released.",
+            data={"operation_id": operation_id[:32]},
+        )
+    return reverted
+
+
+def _coin_prep_reversion_sources_reappeared(
+    row: sqlite3.Row, every_selectable: set[str]
+) -> bool:
+    try:
+        sources = {
+            norm_coin_id(value) for value in json.loads(row["source_coin_ids_json"])
+        }
+    except (TypeError, ValueError, AttributeError):
+        return False
+    return bool(sources) and sources.issubset(every_selectable)
 
 
 def free_unreserved_locked_coin_for_reconciliation(coin_id: str) -> bool:
@@ -19304,6 +19798,54 @@ def get_fills(
     return [dict(row) for row in rows]
 
 
+def get_max_fill_id(cat_asset_id: str) -> int:
+    """Highest recorded fill id for this CAT pair (0 when there is none)."""
+    conn = get_connection()
+    row = conn.execute(
+        "SELECT MAX(fill_id) AS max_id FROM fills WHERE LOWER(cat_asset_id)=LOWER(?)",
+        (str(cat_asset_id or ""),),
+    ).fetchone()
+    return int(row["max_id"] or 0) if row else 0
+
+
+def get_fill_times(fill_ids) -> Dict[int, str]:
+    """``filled_at`` (on-chain time) for each recorded fill id given."""
+    ids = sorted({int(fid) for fid in (fill_ids or []) if fid is not None})
+    if not ids:
+        return {}
+    conn = get_connection()
+    marks = ",".join("?" for _ in ids)
+    rows = conn.execute(
+        f"SELECT fill_id, filled_at FROM fills WHERE fill_id IN ({marks})", ids
+    ).fetchall()
+    return {int(row["fill_id"]): row["filled_at"] for row in rows}
+
+
+def get_inner_fills_after(
+    cat_asset_id: str, after_fill_id: int, limit: int = 50
+) -> List[Dict]:
+    """Inner-tier fills of this CAT pair recorded after ``after_fill_id``.
+
+    Any recorded fill counts, whichever path recorded it (cycle fill
+    detection, startup recovery, cancel-retry reconciliation). The tier comes
+    from the fill row, or from its offer when the fill row does not say.
+    Oldest first.
+    """
+    conn = get_connection()
+    rows = conn.execute(
+        """SELECT f.fill_id, f.trade_id, f.side, f.price_xch, f.filled_at
+           FROM fills AS f
+           LEFT JOIN offers AS o ON o.trade_id = f.trade_id
+           WHERE LOWER(f.cat_asset_id) = LOWER(?)
+             AND f.fill_id > ?
+             AND LOWER(COALESCE(NULLIF(f.tier, 'unknown'), o.tier, '')) = 'inner'
+           ORDER BY f.fill_id ASC
+           LIMIT ?""",
+        (str(cat_asset_id or ""), int(after_fill_id or 0), int(limit)),
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
 def get_unmatched_fills(cat_asset_id: str, side: str, since: str = None) -> List[Dict]:
     """Get fills that haven't been matched into round-trips yet.
 
@@ -22087,6 +22629,8 @@ def _recheck_held_prep_fee_locked(conn, operation_id, claim_token, generation, c
         is not None
     ):
         raise ValueError("FEE_EFFECT_NOT_DISPATCHABLE")
+    # A DB 'reserve' designation is top-up fuel that fee-approved prep may
+    # spend; the reserve floors are enforced by value in plan and funding.
     claim = conn.execute(
         "SELECT claim.* FROM wallet_effect_claims AS claim "
         "LEFT JOIN wallet_effect_claim_resolutions AS resolution ON resolution.claim_token=claim.claim_token "
@@ -22095,16 +22639,7 @@ def _recheck_held_prep_fee_locked(conn, operation_id, claim_token, generation, c
         "AND resolution.claim_token IS NULL AND dispatch.claim_token IS NULL",
         (claim_token, generation, operation_id),
     ).fetchone()
-    if (
-        claim is None
-        or conn.execute(
-            "SELECT 1 FROM wallet_effect_claim_coins AS effect_coin "
-            "JOIN coins AS coin ON coin.coin_id=effect_coin.coin_id "
-            "WHERE effect_coin.claim_token=? AND coin.designation='reserve' LIMIT 1",
-            (claim_token,),
-        ).fetchone()
-        is not None
-    ):
+    if claim is None:
         raise ValueError("FEE_EFFECT_NOT_DISPATCHABLE")
     contract = json.loads(operation["target_contract_json"])
     if (
@@ -22209,19 +22744,8 @@ def reserve_coin_prep_fee_for_dispatch(
         ).fetchone()
         if claim is None:
             raise ValueError("FEE_EFFECT_NOT_DISPATCHABLE")
-        # Reserve designations may change after service inventory checks. Do
-        # not use availability-filtered get_reserve_coins here: own claimed
-        # roots are intentionally unavailable to unrelated planners.
-        if (
-            conn.execute(
-                "SELECT 1 FROM wallet_effect_claim_coins AS effect_coin "
-                "JOIN coins AS coin ON coin.coin_id=effect_coin.coin_id "
-                "WHERE effect_coin.claim_token=? AND coin.designation='reserve' LIMIT 1",
-                (claim["claim_token"],),
-            ).fetchone()
-            is not None
-        ):
-            raise ValueError("FEE_EFFECT_NOT_DISPATCHABLE")
+        # A later 'reserve' designation of an own claimed root is top-up fuel,
+        # not protection: the approved plan already keeps the floors by value.
         target = json.loads(operation["target_contract_json"])
         exact_fee = target.get(
             "fee_mojos", target.get("external_fee", {}).get("fee_mojos")
@@ -24482,7 +25006,7 @@ def _finalize_offer_cancel_in_transaction(
             "WHERE operation_id=? AND attempt=?",
             (safe_operation_id, safe_attempt),
         ).fetchone()
-        if effect_claim is not None:
+        if effect_claim is not None and not values.get("startup_unsent_proof"):
             latch = conn.execute(
                 "SELECT generation,state FROM runtime_safety_latch WHERE singleton_id=1"
             ).fetchone()
@@ -24558,6 +25082,90 @@ def finalize_offer_cancel(
     conn = _stability_connection()
     try:
         conn.execute("BEGIN IMMEDIATE")
+        row = _finalize_offer_cancel_in_transaction(conn, values)
+        conn.commit()
+        return row
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def finalize_unsent_claimed_cancel_at_startup(
+    *,
+    operation_id: str,
+    trade_id: str,
+    intent_id: Optional[str],
+    cancel_result: Any,
+    wallet_identity_json: Any,
+    evidence_json: Any,
+) -> Dict[str, Any]:
+    """Record a claimed cancel proven never delivered, before startup ownership.
+
+    The normal completion fence refuses a claimed cancel while the latch is
+    tripped so a stale runtime cannot race recovery. This recovery-only
+    boundary instead requires, in one transaction: no live mutation lease
+    (no runtime exists to race), the latch tripped and naming this exact
+    operation, exactly one PREPARED journal event, an effect claim, and a
+    non-blocking CANCEL_FAILED result. Wallet proof (offer still active,
+    nothing pending) is the caller's; see
+    offer_manager.recover_unsent_claimed_cancels_at_startup.
+    """
+
+    values = _offer_cancel_finalization_values(
+        operation_id=operation_id,
+        event_id=f"{operation_id}:attempt:1:finalized",
+        trade_id=trade_id,
+        intent_id=intent_id,
+        attempt=1,
+        cancel_result=cancel_result,
+        wallet_identity_json=wallet_identity_json,
+        evidence_json=evidence_json,
+        finalized_at=None,
+        require_unclaimed=False,
+    )
+    if values["outcome"] != "CANCEL_FAILED":
+        raise ValueError("unsent cancel recovery records only CANCEL_FAILED")
+    values["startup_unsent_proof"] = True
+    conn = _stability_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        now = _stability_wall_clock()
+        lease = conn.execute(
+            "SELECT active, expires_at FROM runtime_mutation_lease WHERE singleton_id=1"
+        ).fetchone()
+        if (
+            lease is not None
+            and int(lease["active"] or 0) == 1
+            and (lease["expires_at"] and str(lease["expires_at"]) > now)
+        ):
+            raise ValueError("unsent cancel recovery requires no live runtime lease")
+        latch = conn.execute(
+            "SELECT state, blocking_operation_ids_json FROM runtime_safety_latch "
+            "WHERE singleton_id=1"
+        ).fetchone()
+        if (
+            latch is None
+            or latch["state"] != "tripped"
+            or operation_id not in json.loads(latch["blocking_operation_ids_json"])
+        ):
+            raise ValueError("unsent cancel recovery requires its tripped latch")
+        events = conn.execute(
+            "SELECT phase FROM offer_operation_journal WHERE operation_id=?",
+            (operation_id,),
+        ).fetchall()
+        if [row["phase"] for row in events] != ["PREPARED"]:
+            raise ValueError("unsent cancel recovery requires only a PREPARED event")
+        if (
+            conn.execute(
+                "SELECT 1 FROM offer_cancel_effect_claims "
+                "WHERE operation_id=? AND attempt=1",
+                (operation_id,),
+            ).fetchone()
+            is None
+        ):
+            raise ValueError("unsent cancel recovery requires an effect claim")
         row = _finalize_offer_cancel_in_transaction(conn, values)
         conn.commit()
         return row
@@ -24811,6 +25419,128 @@ def reconcile_rejected_offer_cancel_cohort(
         )
         conn.commit()
         return {"manifest": manifest, "events": events}
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def resolve_cancel_superseded_by_terminal(operation_id: str) -> Dict[str, Any]:
+    """Close a submitted cancel whose offer already has terminal proof.
+
+    Live 2026-11-21 09:58: a buy cancel was submitted while a sweep filled
+    the offer in the next block. Task 9 recorded FILLED_PROVEN, but nothing
+    closed the cancel's CANCEL_SUBMITTED_UNCONFIRMED blocker, so the latch
+    never cleared. Once the offer is proven filled or expired its coins can
+    no longer be cancelled, so the cancel is recorded RECONCILED/CANCEL_FAILED
+    (non-blocking) and its latch blocker resolved. Database proof only.
+    """
+
+    op = _required_stability_text(operation_id, "cancel operation_id")
+    if not op.startswith("cancel:"):
+        raise ValueError("superseded cancel requires a cancel operation")
+    conn = _stability_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        rows = conn.execute(
+            "SELECT * FROM offer_operation_journal WHERE operation_id=? "
+            "ORDER BY sequence",
+            (op,),
+        ).fetchall()
+        events = [validate_offer_operation_event(dict(row)) for row in rows]
+        if (
+            len(events) != 2
+            or events[0]["phase"] != "PREPARED"
+            or events[1]["phase"] != "FINALIZED"
+            or events[1]["outcome"]
+            not in {"CANCEL_SUBMITTED_UNCONFIRMED", "CANCEL_UNKNOWN"}
+            or events[1]["blocks_mutation"] != 1
+        ):
+            conn.commit()
+            return {"resolved": False, "reason": "cancel_not_submitted_unconfirmed"}
+        finalized = events[1]
+        intent_id = finalized["intent_id"]
+        intent_row = conn.execute(
+            "SELECT * FROM offer_intents WHERE intent_id=?", (intent_id,)
+        ).fetchone()
+        terminal_row = conn.execute(
+            "SELECT * FROM offer_operation_journal WHERE intent_id=? "
+            "AND operation_type='RECONCILE' AND phase='FINALIZED' "
+            "AND outcome IN ('FILLED_PROVEN','EXPIRED_PROVEN') "
+            "ORDER BY sequence DESC LIMIT 1",
+            (intent_id,),
+        ).fetchone()
+        if (
+            intent_row is None
+            or dict(intent_row)["lifecycle_state"] != "terminal"
+            or terminal_row is None
+            or "cancel:" + str(dict(intent_row)["sage_trade_id"]) != op
+        ):
+            conn.commit()
+            return {"resolved": False, "reason": "offer_not_terminal"}
+        terminal = dict(terminal_row)
+        finalized_evidence = json.loads(finalized["evidence_json"])
+        from cancel_outcomes import cancellation_result
+
+        cancel_result = cancellation_result(
+            "CANCEL_FAILED",
+            method="superseded_by_terminal",
+            error="OFFER_ALREADY_TERMINAL",
+            raw_response={"terminal_outcome": terminal["outcome"]},
+        )
+        evidence = {
+            "trade_id": finalized_evidence.get("trade_id"),
+            "attempt": finalized["attempt"],
+            "cohort_id": finalized_evidence.get("cohort_id"),
+            "member_id": finalized_evidence.get("member_id"),
+            "effect_attempted": True,
+            "cancel_result": cancel_result,
+            "superseded_by": {
+                "terminal_event_id": terminal["event_id"],
+                "terminal_outcome": terminal["outcome"],
+            },
+        }
+        when = _stability_wall_clock()
+        journal = _journal_values(
+            event_id=f"{op}:attempt:{finalized['attempt']}:reconciled",
+            operation_id=op,
+            intent_id=intent_id,
+            operation_type="CANCEL",
+            attempt=finalized["attempt"],
+            phase="RECONCILED",
+            outcome="CANCEL_FAILED",
+            request_timestamp=when,
+            wallet_identity_json=json.loads(finalized["wallet_identity_json"]),
+            transaction_id=None,
+            spend_identity=None,
+            evidence_json=evidence,
+            evidence_sha256=None,
+            reason_code="CANCEL_SUPERSEDED_BY_TERMINAL",
+            blocks_mutation=False,
+            created_at=when,
+        )
+        event = _insert_offer_operation_event(conn, journal)
+        latch = conn.execute(
+            "SELECT wallet_fingerprint_hash, network FROM runtime_safety_latch "
+            "WHERE singleton_id=1"
+        ).fetchone()
+        intent = dict(intent_row)
+        _reconciliation_latch_update(
+            conn,
+            operation_id=op,
+            wallet_fingerprint_hash=str(
+                (latch["wallet_fingerprint_hash"] if latch else None)
+                or intent["wallet_fingerprint_hash"]
+            ),
+            network=str((latch["network"] if latch else None) or intent["network"]),
+            reason_code="CANCEL_SUPERSEDED_BY_TERMINAL",
+            reason="the offer was proven filled or expired before the cancel landed",
+            reconciled_at=when,
+            blocking=False,
+        )
+        conn.commit()
+        return {"resolved": True, "event": event}
     except Exception:
         conn.rollback()
         raise
@@ -25689,12 +26419,18 @@ def record_coin_prep_operation_outcome(
                 raise ValueError("coin prep no-effect wallet identity differs")
             claim = conn.execute(
                 "SELECT claim.*, resolution.outcome AS resolution_outcome, "
-                "       dispatch.dispatch_token "
+                "       dispatch.dispatch_token, "
+                "       (SELECT COUNT(*) FROM wallet_effect_dispatches AS any_dispatch "
+                "         WHERE any_dispatch.claim_token=claim.claim_token) "
+                "         AS dispatch_count, "
+                "       (SELECT COUNT(*) FROM wallet_effect_claim_resolutions AS any_res "
+                "         WHERE any_res.claim_token=claim.claim_token) "
+                "         AS resolution_count "
                 "FROM wallet_effect_claims AS claim "
-                "JOIN wallet_effect_claim_resolutions AS resolution "
+                "LEFT JOIN wallet_effect_claim_resolutions AS resolution "
                 "  ON resolution.claim_token=claim.claim_token "
                 " AND resolution.generation=claim.generation "
-                "JOIN wallet_effect_dispatches AS dispatch "
+                "LEFT JOIN wallet_effect_dispatches AS dispatch "
                 "  ON dispatch.claim_token=claim.claim_token "
                 " AND dispatch.generation=claim.generation "
                 "WHERE claim.claim_token=? AND claim.generation=? "
@@ -25712,10 +26448,26 @@ def record_coin_prep_operation_outcome(
             expected_claim_sources = sorted(
                 norm_coin_id(value) for value in stored_sources
             )
+            submitted_unknown = (
+                claim is not None
+                and current["outcome"] == "SUBMITTED_UNKNOWN"
+                and claim["dispatch_token"] is not None
+                and claim["resolution_outcome"] in {"SUBMITTED", "UNKNOWN"}
+            )
+            # An operation whose claim has no dispatch row and no resolution
+            # never reached the wallet adapter: dispatch is recorded durably
+            # before the adapter is called. Recovery may already have marked
+            # it SUBMITTED_UNKNOWN when observation was unavailable. Live
+            # 2026-11-20: a top-up refused by its authority recheck before
+            # dispatch was retained, and this proof path rejected it forever.
+            never_dispatched = (
+                claim is not None
+                and current["outcome"] in {"PREPARED", "SUBMITTED_UNKNOWN"}
+                and int(claim["dispatch_count"]) == 0
+                and int(claim["resolution_count"]) == 0
+            )
             if (
-                current["outcome"] != "SUBMITTED_UNKNOWN"
-                or claim is None
-                or claim["resolution_outcome"] not in {"SUBMITTED", "UNKNOWN"}
+                not (submitted_unknown or never_dispatched)
                 or json.loads(claim["source_coin_ids_json"]) != expected_claim_sources
                 or json.loads(claim["fee_coin_ids_json"]) != supplied_fees
                 or claim["wallet_fingerprint_hash"]
@@ -26017,6 +26769,42 @@ def get_coin_prep_operation_for_observation(operation_id: str) -> Dict[str, Any]
         return dict(row)
     finally:
         conn.close()
+
+
+def get_submitted_coin_prep_awaiting_confirmation() -> List[Dict[str, Any]]:
+    """Read-only: coin prep effects sent to the wallet and not yet proven.
+
+    Used to keep the bot running (read-only) while a top-up split confirms,
+    instead of a safety stop (live 2026-11-21 15:38).
+    """
+
+    rows = (
+        get_connection()
+        .execute(
+            """
+            SELECT prep.operation_id, prep.outcome,
+                   COALESCE(prep.finalized_at, res.resolved_at) AS finalized_at,
+                   prep.effect_claim_token AS claim_token,
+                   COALESCE(
+                       json_extract(prep.outcome_evidence_json, '$.dispatch_outcome'),
+                       CASE WHEN prep.outcome='PREPARED' THEN res.outcome END
+                   ) AS dispatch_outcome,
+                   (SELECT COUNT(*) FROM wallet_effect_dispatches AS d
+                     WHERE d.claim_token=prep.effect_claim_token) AS dispatch_count,
+                   res.outcome AS resolution_outcome
+              FROM coin_prep_operations AS prep
+              LEFT JOIN wallet_effect_claim_resolutions AS res
+                ON res.claim_token=prep.effect_claim_token
+             WHERE prep.outcome='SUBMITTED_UNKNOWN'
+                -- The claim resolution commits just before the coin-prep
+                -- outcome (two transactions); include that instant so a
+                -- reader between them still sees a submitted split.
+                OR (prep.outcome='PREPARED' AND res.outcome='SUBMITTED')
+            """
+        )
+        .fetchall()
+    )
+    return [dict(row) for row in rows]
 
 
 def get_recoverable_coin_prep_operations(*, limit: int = 128) -> List[Dict[str, Any]]:
@@ -27235,10 +28023,8 @@ def _validate_reconciliation_cancel_context(
                     or wallet_effect["fee_mojos"] < 0
                     or wallet_effect["fee_mojos"] != fee_mojos
                     or type(batch) is not dict
-                    or set(batch)
-                    != {"protocol", "trade_ids", "source_coin_ids", "fee_coin_id"}
-                    or batch.get("protocol")
-                    != "sage_native_cancel_offers_zero_plus_fee_v1"
+                    # Exact v1 (one fee coin) or v2 (several fee coins) shape.
+                    or batch_fee_coin_ids(batch, strict=False) is None
                     or type(batch.get("trade_ids")) is not list
                     or type(batch.get("source_coin_ids")) is not list
                     or len(batch["trade_ids"]) != len(context["members"])
@@ -27258,13 +28044,17 @@ def _validate_reconciliation_cancel_context(
                     )[0]
                     for value in batch["source_coin_ids"]
                 ]
-                batch_fee_id = _reconciliation_coin_identity(
-                    batch["fee_coin_id"], "Task 8 native bulk fee coin"
-                )[0]
+                batch_fee_ids = [
+                    _reconciliation_coin_identity(value, "Task 8 native bulk fee coin")[
+                        0
+                    ]
+                    for value in batch_fee_coin_ids(batch, strict=False)
+                ]
                 if (
                     len(set(batch_trade_ids)) != len(batch_trade_ids)
                     or len(set(batch_source_ids)) != len(batch_source_ids)
-                    or batch_fee_id in batch_source_ids
+                    or len(set(batch_fee_ids)) != len(batch_fee_ids)
+                    or set(batch_fee_ids).intersection(batch_source_ids)
                     or member_trade not in batch_trade_ids
                     or len(selected_bare) != 1
                     or batch_source_ids[batch_trade_ids.index(member_trade)]
@@ -27277,12 +28067,12 @@ def _validate_reconciliation_cancel_context(
                     "protocol": batch["protocol"],
                     "trade_ids": batch_trade_ids,
                     "source_coin_ids": batch_source_ids,
-                    "fee_coin_id": batch_fee_id,
+                    "fee_coin_ids": batch_fee_ids,
                     "fee_mojos": wallet_effect["fee_mojos"],
                 }
                 native_batch_claims.append(native_batch_for_member)
                 durable_auxiliary = (
-                    [batch_fee_id] if wallet_effect["fee_mojos"] > 0 else []
+                    sorted(batch_fee_ids) if wallet_effect["fee_mojos"] > 0 else []
                 )
         missing_prepared_auxiliary = bool(auxiliary_bare and durable_auxiliary is None)
         if durable_auxiliary is not None and durable_auxiliary != auxiliary_bare:
@@ -27535,7 +28325,8 @@ def _validate_reconciliation_cancel_context(
                     if native_batch_for_member is not None:
                         cancel_result = latest_evidence.get("cancel_result")
                         if (
-                            auxiliary_bare != [native_batch_for_member["fee_coin_id"]]
+                            auxiliary_bare
+                            != sorted(native_batch_for_member["fee_coin_ids"])
                             or type(cancel_result) is not dict
                             or cancel_result.get("method")
                             not in {
@@ -27695,7 +28486,7 @@ def _validate_reconciliation_cancel_context(
         if (
             native_batch["trade_ids"] != contextual_trade_ids
             or native_batch["source_coin_ids"] != contextual_source_ids
-            or auxiliary_bare != [native_batch["fee_coin_id"]]
+            or auxiliary_bare != sorted(native_batch["fee_coin_ids"])
             or native_batch["fee_mojos"] != fee_mojos
         ):
             raise ValueError("Task 8 native bulk cancellation context is not exact")
@@ -29348,6 +30139,85 @@ def record_offer_intent_visibility(
         conn.close()
 
 
+def release_terminal_refresh_child(parent_intent_id: str) -> Dict[str, Any]:
+    """Unbind a replacement child that Task 9 proved closed from its live parent.
+
+    A child can fill or expire before its parent is retired.  It can then
+    never prove visibility, so the lineage would wait forever (live
+    2026-11-22: one dead buy child froze every buy requote for nine hours).
+    The parent is still the slot's live offer, so it simply becomes an
+    ordinary ladder offer again.  No wallet or network effect is performed or
+    inferred; only an already-durable terminal child is released.
+    """
+
+    parent_id = _required_stability_text(parent_intent_id, "parent_intent_id")
+    conn = _stability_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        parent_row = conn.execute(
+            "SELECT * FROM offer_intents WHERE intent_id=?", (parent_id,)
+        ).fetchone()
+        if parent_row is None:
+            conn.commit()
+            return {"released": False, "reason": "parent_missing"}
+        parent = dict(parent_row)
+        child_id = parent.get("child_intent_id")
+        if not child_id:
+            conn.commit()
+            return {"released": False, "reason": "child_not_bound"}
+        if parent["lifecycle_state"] == "terminal":
+            conn.commit()
+            return {"released": False, "reason": "parent_terminal"}
+        try:
+            _parent, child = _refresh_lineage_rows(conn, parent_id, str(child_id))
+        except ValueError:
+            conn.commit()
+            return {"released": False, "reason": "invalid_lineage"}
+        if child["lifecycle_state"] != "terminal" or not child.get("terminal_at"):
+            conn.commit()
+            return {"released": False, "reason": "child_not_terminal"}
+        if conn.execute(
+            "SELECT 1 FROM offer_refresh_lineage_commits WHERE parent_intent_id=?",
+            (parent_id,),
+        ).fetchone():
+            conn.commit()
+            return {"released": False, "reason": "lineage_committed"}
+        cursor = conn.execute(
+            """
+            UPDATE offer_intents
+            SET child_intent_id=NULL, row_version=row_version+1, updated_at=?
+            WHERE intent_id=? AND child_intent_id=? AND row_version=?
+              AND lifecycle_state!='terminal'
+            """,
+            (
+                _stability_wall_clock(),
+                parent_id,
+                str(child_id),
+                int(parent["row_version"]),
+            ),
+        )
+        if cursor.rowcount != 1:
+            conn.rollback()
+            return {"released": False, "reason": "compare_and_set_failed"}
+        updated = dict(
+            conn.execute(
+                "SELECT * FROM offer_intents WHERE intent_id=?", (parent_id,)
+            ).fetchone()
+        )
+        conn.commit()
+        return {
+            "released": True,
+            "reason": "released",
+            "parent": updated,
+            "child_intent_id": str(child_id),
+        }
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
 def refresh_parent_cancel_eligibility(
     parent_intent_id: str, *, require_visible: bool = True
 ) -> Dict[str, Any]:
@@ -29544,6 +30414,46 @@ def commit_refresh_lineage_completion(parent_intent_id: str) -> Dict[str, Any]:
         conn.close()
 
 
+def refresh_parent_closed_without_cancel(parent_intent_id: str) -> bool:
+    """Whether a refresh parent expired or filled with no cancel of ours open.
+
+    Such a parent can never get a confirmed cancel, so its lineage can never
+    commit; its live child must not wait on it.
+    """
+
+    parent_id = _required_stability_text(parent_intent_id, "parent_intent_id")
+    conn = get_connection()
+    parent = conn.execute(
+        "SELECT lifecycle_state, sage_trade_id FROM offer_intents WHERE intent_id=?",
+        (parent_id,),
+    ).fetchone()
+    if parent is None or parent["lifecycle_state"] != "terminal":
+        return False
+    proven = conn.execute(
+        """
+        SELECT 1 FROM offer_operation_journal
+        WHERE intent_id=? AND operation_type='RECONCILE' AND phase='FINALIZED'
+          AND outcome IN ('FILLED_PROVEN','EXPIRED_PROVEN')
+        LIMIT 1
+        """,
+        (parent_id,),
+    ).fetchone()
+    if proven is None:
+        return False
+    trade_id = parent["sage_trade_id"]
+    if trade_id:
+        latest_cancel = conn.execute(
+            """
+            SELECT blocks_mutation FROM offer_operation_journal
+            WHERE operation_id=? ORDER BY sequence DESC LIMIT 1
+            """,
+            (f"cancel:{trade_id}",),
+        ).fetchone()
+        if latest_cancel is not None and int(latest_cancel["blocks_mutation"]) == 1:
+            return False
+    return True
+
+
 def get_pending_refresh_lineage_parent_ids(
     *, asset_id: str, side: str, limit: int = 64
 ) -> List[str]:
@@ -29569,9 +30479,53 @@ def get_pending_refresh_lineage_parent_ids(
         FROM offer_intents AS parent
         LEFT JOIN offer_refresh_lineage_commits AS committed
           ON committed.parent_intent_id=parent.intent_id
+        LEFT JOIN offer_intents AS child
+          ON child.intent_id=parent.child_intent_id
         WHERE parent.asset_id=? AND parent.side=?
           AND parent.child_intent_id IS NOT NULL
           AND committed.parent_intent_id IS NULL
+          -- A lineage whose parent and child both have authoritative
+          -- terminal proof (e.g. one sweep filled both) has nothing left
+          -- to protect; it can never commit, and holding it froze every
+          -- requote on that side (live 2026-11-20).
+          AND NOT (
+            parent.lifecycle_state='terminal'
+            AND child.lifecycle_state='terminal'
+            AND EXISTS (
+              SELECT 1 FROM offer_operation_journal AS pj
+              WHERE pj.intent_id=parent.intent_id
+                AND pj.operation_type='RECONCILE' AND pj.phase='FINALIZED'
+                AND pj.outcome IN ('FILLED_PROVEN','CANCELLED_PROVEN','EXPIRED_PROVEN')
+            )
+            AND EXISTS (
+              SELECT 1 FROM offer_operation_journal AS cj
+              WHERE cj.intent_id=child.intent_id
+                AND cj.operation_type='RECONCILE' AND cj.phase='FINALIZED'
+                AND cj.outcome IN ('FILLED_PROVEN','CANCELLED_PROVEN','EXPIRED_PROVEN')
+            )
+          )
+          -- A parent that expired or filled on its own can never get a
+          -- confirmed cancel, so the lineage can never commit. Once nothing
+          -- of ours is still in flight against it there is nothing left to
+          -- protect, and holding it froze every requote on that side.
+          AND NOT (
+            parent.lifecycle_state='terminal'
+            AND EXISTS (
+              SELECT 1 FROM offer_operation_journal AS pj2
+              WHERE pj2.intent_id=parent.intent_id
+                AND pj2.operation_type='RECONCILE' AND pj2.phase='FINALIZED'
+                AND pj2.outcome IN ('FILLED_PROVEN','EXPIRED_PROVEN')
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM offer_operation_journal AS cj2
+              WHERE cj2.operation_id='cancel:' || parent.sage_trade_id
+                AND cj2.blocks_mutation=1
+                AND cj2.sequence=(
+                  SELECT MAX(cj3.sequence) FROM offer_operation_journal AS cj3
+                  WHERE cj3.operation_id=cj2.operation_id
+                )
+            )
+          )
         ORDER BY parent.updated_at, parent.intent_id
         LIMIT ?
         """,
@@ -29764,6 +30718,50 @@ def record_refresh_lineage_blocker(
         conn.close()
 
 
+def get_refresh_lineage_blocker(operation_id: str) -> Optional[Dict[str, Any]]:
+    row = (
+        get_connection()
+        .execute(
+            "SELECT * FROM offer_refresh_lineage_blockers WHERE operation_id=?",
+            (str(operation_id),),
+        )
+        .fetchone()
+    )
+    return dict(row) if row is not None else None
+
+
+def try_resolve_refresh_lineage_blockers() -> int:
+    """Resolve every blocking refresh-lineage incident whose cohort is exact.
+
+    Database proof only, no wallet effect: safe at startup and between
+    cycles. Live 2026-11-20 the resolver had no caller, so one stale-snapshot
+    incident blocked startup and every cycle. Returns how many resolved.
+    """
+    rows = (
+        get_connection()
+        .execute(
+            "SELECT operation_id, cohort_trade_ids_json, snapshot_material_json "
+            "FROM offer_refresh_lineage_blockers WHERE state='blocking'"
+        )
+        .fetchall()
+    )
+    resolved = 0
+    for row in rows:
+        try:
+            result = resolve_refresh_lineage_blocker(
+                operation_id=row["operation_id"],
+                cohort_trade_ids=json.loads(row["cohort_trade_ids_json"]),
+                malformed_snapshot_entries=json.loads(
+                    row["snapshot_material_json"] or "[]"
+                ),
+            )
+        except Exception:
+            continue
+        if result.get("resolved"):
+            resolved += 1
+    return resolved
+
+
 def resolve_refresh_lineage_blocker(
     *,
     operation_id: str,
@@ -29844,6 +30842,23 @@ def resolve_refresh_lineage_blocker(
                 break
             intent = dict(intent_row)
             if (
+                intent["lifecycle_state"] == "terminal"
+                and intent["side"] == blocker["side"]
+                and intent["asset_id"] == blocker["asset_id"]
+                and conn.execute(
+                    """SELECT 1 FROM offer_operation_journal
+                       WHERE intent_id=? AND operation_type='RECONCILE'
+                         AND phase='FINALIZED'
+                         AND outcome IN ('FILLED_PROVEN','CANCELLED_PROVEN','EXPIRED_PROVEN')
+                       LIMIT 1""",
+                    (intent["intent_id"],),
+                ).fetchone()
+                is not None
+            ):
+                # Proven closed since the snapshot (live 2026-11-20): it has
+                # legitimately left the book and needs no further repair.
+                continue
+            if (
                 intent["side"] != blocker["side"]
                 or intent["asset_id"] != blocker["asset_id"]
                 or intent["wallet_fingerprint_hash"]
@@ -29853,7 +30868,18 @@ def resolve_refresh_lineage_blocker(
             ):
                 repaired = False
                 break
-            if intent["parent_intent_id"]:
+            parent_edge_committed = intent["parent_intent_id"] and (
+                conn.execute(
+                    "SELECT 1 FROM offer_refresh_lineage_commits "
+                    "WHERE parent_intent_id=? AND child_intent_id=?",
+                    (intent["parent_intent_id"], intent["intent_id"]),
+                ).fetchone()
+                is not None
+            )
+            # A committed parent edge is closed history: the child may since
+            # have been replaced itself (A->B->C), which the open-edge check
+            # below would wrongly reject.
+            if intent["parent_intent_id"] and not parent_edge_committed:
                 try:
                     _refresh_lineage_rows(
                         conn, intent["parent_intent_id"], intent["intent_id"]
@@ -29984,6 +31010,36 @@ def get_active_offer_market_identities(asset_id: str) -> frozenset[str]:
     return frozenset(identities)
 
 
+def get_all_offer_market_identities(asset_id: str) -> frozenset[str]:
+    """Return every public identity of any offer this bot ever created.
+
+    A locally cancelled offer can stay listed on Dexie until its cancel
+    confirms; it is still ours and must never be read as outside liquidity.
+    """
+
+    safe_asset_id = _required_stability_text(asset_id, "asset_id").lower()
+    conn = get_connection()
+    identities: set[str] = set()
+    for row in conn.execute(
+        "SELECT trade_id, dexie_id FROM offers WHERE lower(cat_asset_id)=?",
+        (safe_asset_id,),
+    ).fetchall():
+        for value in row:
+            text = str(value or "").strip()
+            if text:
+                identities.add(text)
+    for row in conn.execute(
+        "SELECT sage_trade_id, offer_text_sha256, publication_identity "
+        "FROM offer_intents WHERE asset_id=?",
+        (safe_asset_id,),
+    ).fetchall():
+        for value in row:
+            text = str(value or "").strip()
+            if text:
+                identities.add(text)
+    return frozenset(identities)
+
+
 def get_active_offer_slot_keys(*, asset_id: str, side: str) -> List[str]:
     """Return exact durable slot keys that still block new offer creation."""
 
@@ -30005,15 +31061,26 @@ def get_active_offer_slot_keys(*, asset_id: str, side: str) -> List[str]:
     try:
         rows = conn.execute(
             f"""
-            SELECT slot_key, COUNT(*) AS owner_count
-            FROM offer_intents
-            WHERE asset_id=? AND side=?
-              AND slot_key IS NOT NULL
-              AND lifecycle_state IN ({placeholders})
-            GROUP BY slot_key
-            ORDER BY slot_key
+            SELECT intent.slot_key, COUNT(*) AS owner_count
+            FROM offer_intents AS intent
+            WHERE intent.asset_id=? AND intent.side=?
+              AND intent.slot_key IS NOT NULL
+              AND intent.lifecycle_state IN ({placeholders})
+              -- A parent whose bound replacement child is already active in
+              -- the same slot is mid child-first refresh: the pair owns the
+              -- slot once (the unique index is per generation). Counting both
+              -- paused all replenishment on that side (live 2026-11-20).
+              AND NOT EXISTS (
+                SELECT 1 FROM offer_intents AS child
+                WHERE child.intent_id=intent.child_intent_id
+                  AND child.parent_intent_id=intent.intent_id
+                  AND child.slot_key=intent.slot_key
+                  AND child.lifecycle_state IN ({placeholders})
+              )
+            GROUP BY intent.slot_key
+            ORDER BY intent.slot_key
             """,
-            (safe_asset_id, safe_side, *active_states),
+            (safe_asset_id, safe_side, *active_states, *active_states),
         ).fetchall()
     finally:
         conn.close()
@@ -30625,7 +31692,13 @@ def get_stability_startup_recovery_snapshot() -> Dict[str, Any]:
             "offer_fingerprint,publication_epoch,publisher,payload_json,state,"
             "attempt_count,claim_owner_run_id,claim_expires_at,next_attempt_at,"
             "last_error_json,queued_at,succeeded_at,terminal_at,updated_at "
-            "FROM publication_outbox ORDER BY queued_at,publication_id LIMIT ?",
+            "FROM publication_outbox "
+            # Terminal rows (succeeded/suppressed/failed) carry no recovery
+            # work.  Scanning them made the outbox's normal growth brick
+            # startup once it passed the row cap (live 2026-11-26: 4214 rows,
+            # 36 non-terminal -> "startup publication claim limit exceeded").
+            "WHERE state IN ('queued','claimed','retryable','unresolved') "
+            "ORDER BY queued_at,publication_id LIMIT ?",
             (_MAX_STARTUP_RECOVERY_ROWS + 1,),
         ).fetchall()
         if len(publication_rows) > _MAX_STARTUP_RECOVERY_ROWS:
@@ -33153,6 +34226,33 @@ def get_valid_worker_delegation(
     return dict(row) if row is not None else None
 
 
+def count_live_worker_delegations(
+    *, parent_run_id: Optional[str] = None, now: Any = None
+) -> int:
+    """Count active, unexpired worker delegations (read-only).
+
+    A live delegation means a subprocess worker (e.g. Coin Prep) may be
+    running wallet effects outside this process's mutation permits. With
+    ``parent_run_id`` only that run's delegations count: a dead run's worker
+    cannot act without its parent's lease.
+    """
+    at = _stability_timestamp_or_now(now, "now timestamp")
+    sql = (
+        "SELECT COUNT(*) FROM runtime_worker_delegations "
+        "WHERE state='active' AND expires_at>?"
+    )
+    params: tuple = (at,)
+    if parent_run_id is not None:
+        sql += " AND parent_run_id=?"
+        params = (at, str(parent_run_id))
+    conn = _stability_read_only_connection()
+    try:
+        row = conn.execute(sql, params).fetchone()
+        return int(row[0] or 0) if row is not None else 0
+    finally:
+        conn.close()
+
+
 def expire_worker_delegations(*, now: Any = None) -> int:
     at = _stability_timestamp_or_now(now, "now timestamp")
     conn = _stability_connection()
@@ -33561,6 +34661,89 @@ def get_publication_outbox(publication_id: str) -> Optional[Dict[str, Any]]:
         .fetchone()
     )
     return dict(row) if row is not None else None
+
+
+def count_ready_publication_outbox(publisher: str) -> int:
+    """Count rows a publisher could claim now (queued or due for retry)."""
+
+    safe_publisher = _required_stability_text(publisher, "publisher")
+    if safe_publisher not in {"dexie", "splash"}:
+        raise ValueError("publisher is not canonical")
+    now = (
+        datetime.now(timezone.utc)
+        .isoformat(timespec="microseconds")
+        .replace("+00:00", "Z")
+    )
+    row = (
+        get_connection()
+        .execute(
+            "SELECT COUNT(*) FROM publication_outbox WHERE publisher=? AND ("
+            "state='queued' OR (state='retryable' AND "
+            "(next_attempt_at IS NULL OR next_attempt_at<=?)))",
+            (safe_publisher, now),
+        )
+        .fetchone()
+    )
+    return int(row[0])
+
+
+def count_undispatched_publication_outbox(publisher: str) -> int:
+    """Count rows still waiting to be sent (not yet dispatched to the provider)."""
+
+    safe_publisher = _required_stability_text(publisher, "publisher")
+    if safe_publisher not in {"dexie", "splash"}:
+        raise ValueError("publisher is not canonical")
+    row = (
+        get_connection()
+        .execute(
+            "SELECT COUNT(*) FROM publication_outbox WHERE publisher=? AND "
+            "state IN ('queued','retryable','claimed') AND "
+            "dispatch_started_at IS NULL",
+            (safe_publisher,),
+        )
+        .fetchone()
+    )
+    return int(row[0])
+
+
+def get_publication_dispatch_started(
+    publisher: str, offer_refs: List[str]
+) -> Dict[str, Optional[str]]:
+    """Map each offer with an outbox row to when it was last sent (None = not yet).
+
+    Offers without any outbox row are absent from the result.
+    """
+
+    safe_publisher = _required_stability_text(publisher, "publisher")
+    if safe_publisher not in {"dexie", "splash"}:
+        raise ValueError("publisher is not canonical")
+    wanted = {str(ref) for ref in offer_refs or [] if ref}
+    if not wanted:
+        return {}
+    result: Dict[str, Optional[str]] = {}
+    rows = (
+        get_connection()
+        .execute(
+            "SELECT payload_json,state,dispatch_started_at FROM publication_outbox "
+            "WHERE publisher=? ORDER BY queued_at,publication_id",
+            (safe_publisher,),
+        )
+        .fetchall()
+    )
+    for payload_json, state, dispatch_started_at in rows:
+        try:
+            offer_ref = json.loads(payload_json or "{}").get("offer_ref")
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if offer_ref not in wanted:
+            continue
+        if state in {"queued", "retryable", "claimed"} and dispatch_started_at is None:
+            result[offer_ref] = None
+        elif dispatch_started_at is not None and (
+            offer_ref not in result or result[offer_ref] is not None
+        ):
+            result[offer_ref] = dispatch_started_at
+    return result
 
 
 def list_publication_outbox(
