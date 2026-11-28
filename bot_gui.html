@@ -39812,6 +39812,14 @@ async function splashGateStart() {
     splashGateShowProgress(null);
     splashGateSetPhase('starting', 'Starting Splash Node', 'Launching P2P node process...', '');
 
+    // Running Splash from the startup step opts in to using it. The node
+    // refuses to start while the setting is off, so turn it on first.
+    if (!(await splashGateEnableSetting())) {
+        splashGateShowError('Could not turn on the Splash setting. Open Settings and enable Splash, or skip for now.');
+        document.getElementById('splashGateStartingFeedback').style.display = 'none';
+        return;
+    }
+
     try {
         const resp = await apiFetch(API_URL + '/splash/node/start', {
             method: 'POST',
@@ -39821,8 +39829,6 @@ async function splashGateStart() {
         const result = await resp.json();
 
         if (result.success) {
-            // Running Splash from the startup step opts in to using it.
-            await splashGateEnableSetting();
             document.getElementById('splashGateStartingText').textContent = 'Splash node start requested — checking P2P connection...';
             // Poll until node is confirmed running
             splashGatePollUntilRunning();
@@ -39841,7 +39847,8 @@ async function splashGateStart() {
 // Turn the optional Splash setting on after the operator starts Splash from
 // the startup step, so the node they chose to run is actually used.
 async function splashGateEnableSetting() {
-    if (DEXIE_ONLY_BETA || _splashGateSettingEnabled) return;
+    if (DEXIE_ONLY_BETA) return false;
+    if (_splashGateSettingEnabled) return true;
     try {
         const resp = await apiFetch(API_URL + '/config', {
             method: 'POST',
@@ -39854,12 +39861,13 @@ async function splashGateEnableSetting() {
             _splashGateSettingEnabled = true;
             const toggle = document.getElementById('configSplashEnabled');
             if (toggle) toggle.checked = true;
-        } else {
-            debugWarn('[SPLASH GATE] Could not turn on the Splash setting:', result);
+            return true;
         }
+        debugWarn('[SPLASH GATE] Could not turn on the Splash setting:', result);
     } catch (err) {
         debugWarn('[SPLASH GATE] Could not turn on the Splash setting:', err);
     }
+    return false;
 }
 
 function splashGatePollUntilRunning() {

@@ -72,11 +72,51 @@ def test_splash_step_appears_even_when_the_setting_is_off(app_page):
 
 def test_starting_splash_from_the_step_turns_the_setting_on(app_page):
     posted = []
+    order = []
 
     def handle_config(route):
         if route.request.method == "POST":
             posted.append(route.request.post_data_json)
+            order.append("enable")
             route.fulfill(status=200, json={"success": True})
+        else:
+            route.fulfill(status=200, json={"SPLASH_ENABLED": False})
+
+    def handle_start(route):
+        order.append("start")
+        route.fulfill(status=200, json={"success": True})
+
+    app_page.route("**/api/config", handle_config)
+    app_page.route(
+        "**/api/splash/setup/check",
+        lambda route: route.fulfill(
+            status=200, json={"installed": True, "version": "0.2.0"}
+        ),
+    )
+    app_page.route(
+        "**/api/splash/node",
+        lambda route: route.fulfill(status=200, json={"process_running": False}),
+    )
+    app_page.route("**/api/splash/node/start", handle_start)
+
+    app_page.evaluate("splashGateBegin()")
+    app_page.wait_for_timeout(300)
+    assert app_page.locator("#splashGateStartSection").is_visible()
+
+    app_page.evaluate("splashGateStart()")
+    app_page.wait_for_timeout(500)
+
+    assert {"key": "SPLASH_ENABLED", "value": "true"} in posted
+    # The node refuses to start while Splash is off, so enable must come first.
+    assert order[:2] == ["enable", "start"]
+
+
+def test_splash_start_stops_if_the_setting_cannot_be_turned_on(app_page):
+    started = []
+
+    def handle_config(route):
+        if route.request.method == "POST":
+            route.fulfill(status=500, json={"success": False})
         else:
             route.fulfill(status=200, json={"SPLASH_ENABLED": False})
 
@@ -93,17 +133,18 @@ def test_starting_splash_from_the_step_turns_the_setting_on(app_page):
     )
     app_page.route(
         "**/api/splash/node/start",
-        lambda route: route.fulfill(status=200, json={"success": True}),
+        lambda route: (
+            started.append(1) or route.fulfill(status=200, json={"success": True})
+        ),
     )
 
     app_page.evaluate("splashGateBegin()")
     app_page.wait_for_timeout(300)
-    assert app_page.locator("#splashGateStartSection").is_visible()
-
     app_page.evaluate("splashGateStart()")
     app_page.wait_for_timeout(500)
 
-    assert {"key": "SPLASH_ENABLED", "value": "true"} in posted
+    assert not started
+    assert app_page.locator("#splashGateError").is_visible()
 
 
 def test_skipping_the_splash_step_leaves_the_setting_off(app_page):
