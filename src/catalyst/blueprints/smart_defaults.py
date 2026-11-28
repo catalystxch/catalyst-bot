@@ -1124,6 +1124,41 @@ def api_smart_defaults():
         ), 500
 
 
+def _independent_depth_decision(
+    offer_book_policy: dict,
+    *,
+    thin_market_mode: bool,
+    market_confidence_state: str,
+) -> tuple[dict | None, str | None]:
+    """Refuse a shallow outside book, unless thin-market mode is on.
+
+    Returns ``(refusal_payload, warning)``. Thin-market mode sizes a ladder
+    for whatever market exists, so shallow independent depth is a warning
+    there, never a refusal.
+    """
+
+    if offer_book_policy.get("independent_depth_sufficient"):
+        return None, None
+    if thin_market_mode:
+        return None, (
+            "Thin market: the outside Dexie book is shallower than this risk "
+            "profile prefers, so the ladder is sized for the market that exists. "
+            "Check the offer sizes before starting."
+        )
+    return (
+        {
+            "error": (
+                "Smart Settings cannot safely size this ladder from the "
+                "current independent offer-book depth"
+            ),
+            "code": "INSUFFICIENT_INDEPENDENT_DEPTH",
+            "market_confidence": market_confidence_state,
+            "offer_book_policy": offer_book_policy,
+        },
+        None,
+    )
+
+
 def _calculate_smart_defaults(
     xch_reserve=0.0,
     cat_reserve=0.0,
@@ -4262,21 +4297,15 @@ def _calculate_smart_defaults(
             str(getattr(cfg, "MINIMUM_PROFIT_XCH", Decimal("0.0001")))
         ),
     )
-    if not _offer_book_policy["independent_depth_sufficient"]:
-        return (
-            jsonify(
-                {
-                    "error": (
-                        "Smart Settings cannot safely size this ladder from the "
-                        "current independent offer-book depth"
-                    ),
-                    "code": "INSUFFICIENT_INDEPENDENT_DEPTH",
-                    "market_confidence": market_confidence.state,
-                    "offer_book_policy": _offer_book_policy,
-                }
-            ),
-            409,
-        )
+    _depth_refusal, _depth_warning = _independent_depth_decision(
+        _offer_book_policy,
+        thin_market_mode=thin_market_mode,
+        market_confidence_state=market_confidence.state,
+    )
+    if _depth_refusal is not None:
+        return jsonify(_depth_refusal), 409
+    if _depth_warning:
+        messages.append(_depth_warning)
     _policy_spread_bps = Decimal(_offer_book_policy["recommended_spread_bps"])
     if _policy_spread_bps > Decimal(str(base_spread_bps)):
         base_spread_bps = float(_policy_spread_bps)
