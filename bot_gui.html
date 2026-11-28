@@ -39570,6 +39570,9 @@ async function splashGateRetry() {
     await splashGateBegin();
 }
 
+// Whether the optional Splash setting was on when the startup step opened.
+let _splashGateSettingEnabled = false;
+
 async function splashGateBegin() {
     let splashEnabled = false;
     if (!DEXIE_ONLY_BETA) {
@@ -39585,7 +39588,8 @@ async function splashGateBegin() {
             debugWarn('[SPLASH GATE] Could not read optional Splash setting:', err);
         }
     }
-    if (!splashEnabled) {
+    _splashGateSettingEnabled = splashEnabled;
+    if (DEXIE_ONLY_BETA) {
         const overlay = document.getElementById('splashGateOverlay');
         if (overlay) {
             overlay.classList.add('hidden');
@@ -39594,6 +39598,9 @@ async function splashGateBegin() {
         spacescanGateBegin();
         return;
     }
+    // The Splash step always appears on startup (Risk -> Sage -> Splash ->
+    // Spacescan) so it can offer to install, update or run Splash. Skipping
+    // it leaves the optional Splash setting as it was.
     debugLog('[SPLASH GATE] Beginning Splash startup gate...');
 
     // Show the overlay
@@ -39814,6 +39821,8 @@ async function splashGateStart() {
         const result = await resp.json();
 
         if (result.success) {
+            // Running Splash from the startup step opts in to using it.
+            await splashGateEnableSetting();
             document.getElementById('splashGateStartingText').textContent = 'Splash node start requested — checking P2P connection...';
             // Poll until node is confirmed running
             splashGatePollUntilRunning();
@@ -39826,6 +39835,30 @@ async function splashGateStart() {
         debugError('[SPLASH GATE] Start error:', err);
         splashGateShowError('Could not start Splash node: ' + (err.message || ''));
         document.getElementById('splashGateStartingFeedback').style.display = 'none';
+    }
+}
+
+// Turn the optional Splash setting on after the operator starts Splash from
+// the startup step, so the node they chose to run is actually used.
+async function splashGateEnableSetting() {
+    if (DEXIE_ONLY_BETA || _splashGateSettingEnabled) return;
+    try {
+        const resp = await apiFetch(API_URL + '/config', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ key: 'SPLASH_ENABLED', value: 'true' }),
+            signal: AbortSignal.timeout(10000)
+        });
+        const result = await resp.json().catch(() => ({}));
+        if (resp.ok && result.success !== false) {
+            _splashGateSettingEnabled = true;
+            const toggle = document.getElementById('configSplashEnabled');
+            if (toggle) toggle.checked = true;
+        } else {
+            debugWarn('[SPLASH GATE] Could not turn on the Splash setting:', result);
+        }
+    } catch (err) {
+        debugWarn('[SPLASH GATE] Could not turn on the Splash setting:', err);
     }
 }
 

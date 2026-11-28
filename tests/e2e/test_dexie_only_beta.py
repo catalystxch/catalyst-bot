@@ -43,17 +43,21 @@ def test_splash_startup_gate_checks_node_before_continuing(app_page):
     assert app_page.locator("#splashGateOverlay").is_visible()
 
 
-def test_disabled_optional_splash_skips_startup_install_gate(app_page):
+def test_splash_step_appears_even_when_the_setting_is_off(app_page):
     app_page.route(
         "**/api/config",
         lambda route: route.fulfill(status=200, json={"SPLASH_ENABLED": False}),
     )
-    splash_requests = []
+    app_page.route(
+        "**/api/splash/setup/check",
+        lambda route: route.fulfill(status=200, json={"installed": False}),
+    )
+    spacescan_requests = []
     app_page.on(
         "request",
         lambda request: (
-            splash_requests.append(request.url)
-            if "/api/splash/setup/check" in request.url
+            spacescan_requests.append(request.url)
+            if "/api/spacescan" in request.url
             else None
         ),
     )
@@ -61,8 +65,69 @@ def test_disabled_optional_splash_skips_startup_install_gate(app_page):
     app_page.evaluate("splashGateBegin()")
     app_page.wait_for_timeout(300)
 
-    assert not splash_requests
-    assert app_page.locator("#splashGateOverlay").is_hidden()
+    assert app_page.locator("#splashGateOverlay").is_visible()
+    assert app_page.locator("#splashGateInstallSection").is_visible()
+    assert not spacescan_requests
+
+
+def test_starting_splash_from_the_step_turns_the_setting_on(app_page):
+    posted = []
+
+    def handle_config(route):
+        if route.request.method == "POST":
+            posted.append(route.request.post_data_json)
+            route.fulfill(status=200, json={"success": True})
+        else:
+            route.fulfill(status=200, json={"SPLASH_ENABLED": False})
+
+    app_page.route("**/api/config", handle_config)
+    app_page.route(
+        "**/api/splash/setup/check",
+        lambda route: route.fulfill(
+            status=200, json={"installed": True, "version": "0.2.0"}
+        ),
+    )
+    app_page.route(
+        "**/api/splash/node",
+        lambda route: route.fulfill(status=200, json={"process_running": False}),
+    )
+    app_page.route(
+        "**/api/splash/node/start",
+        lambda route: route.fulfill(status=200, json={"success": True}),
+    )
+
+    app_page.evaluate("splashGateBegin()")
+    app_page.wait_for_timeout(300)
+    assert app_page.locator("#splashGateStartSection").is_visible()
+
+    app_page.evaluate("splashGateStart()")
+    app_page.wait_for_timeout(500)
+
+    assert {"key": "SPLASH_ENABLED", "value": "true"} in posted
+
+
+def test_skipping_the_splash_step_leaves_the_setting_off(app_page):
+    posted = []
+
+    def handle_config(route):
+        if route.request.method == "POST":
+            posted.append(route.request.post_data_json)
+            route.fulfill(status=200, json={"success": True})
+        else:
+            route.fulfill(status=200, json={"SPLASH_ENABLED": False})
+
+    app_page.route("**/api/config", handle_config)
+    app_page.route(
+        "**/api/splash/setup/check",
+        lambda route: route.fulfill(status=200, json={"installed": False}),
+    )
+
+    app_page.evaluate("splashGateBegin()")
+    app_page.wait_for_timeout(300)
+    app_page.evaluate("splashGateDismiss()")
+    app_page.wait_for_timeout(300)
+
+    assert not posted
 
 
 def test_running_splash_node_does_not_claim_peer_broadcast(app_page):
