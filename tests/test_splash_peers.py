@@ -57,7 +57,10 @@ def test_unreachable_resolvers_fall_back_to_known_peers(monkeypatch):
 def test_restart_rotates_to_another_peer():
     peers = ["a", "b", "c"]
     assert [splash_peers.choose_known_peer(peers, n) for n in range(4)] == [
-        "a", "b", "c", "a"
+        "a",
+        "b",
+        "c",
+        "a",
     ]
     assert splash_peers.choose_known_peer([], 0) is None
 

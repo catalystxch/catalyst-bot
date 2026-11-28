@@ -34,10 +34,13 @@ def test_queued_offer_is_posted_while_cancel_pending():
 
 def test_posting_waits_when_an_offer_needs_reclaim_first():
     loop = _loop(["claim"])
-    with _cfg(), patch.object(
-        database,
-        "get_oversized_locked_offers",
-        return_value=[{"trade_id": "abc"}],
+    with (
+        _cfg(),
+        patch.object(
+            database,
+            "get_oversized_locked_offers",
+            return_value=[{"trade_id": "abc"}],
+        ),
     ):
         loop._post_queued_offers_while_cancel_pending()
     loop._flush_public_offer_queues.assert_not_called()
@@ -69,9 +72,13 @@ def test_durable_outbox_offer_is_posted_while_cancel_pending():
     # Live 2026-11-23 08:16: durable publishers keep their work in the
     # database, so an empty in-memory queue hid two new buys for 2 minutes.
     loop = _durable_loop()
-    with _cfg(), patch.object(
-        database, "count_ready_publication_outbox", return_value=2
-    ) as count, patch.object(database, "get_oversized_locked_offers", return_value=[]):
+    with (
+        _cfg(),
+        patch.object(
+            database, "count_ready_publication_outbox", return_value=2
+        ) as count,
+        patch.object(database, "get_oversized_locked_offers", return_value=[]),
+    ):
         loop._post_queued_offers_while_cancel_pending()
     count.assert_called_once_with("dexie")
     loop._flush_public_offer_queues.assert_called_once_with()
@@ -79,9 +86,11 @@ def test_durable_outbox_offer_is_posted_while_cancel_pending():
 
 def test_empty_durable_outbox_does_nothing():
     loop = _durable_loop()
-    with _cfg(), patch.object(
-        database, "count_ready_publication_outbox", return_value=0
-    ), patch.object(database, "get_oversized_locked_offers") as scan:
+    with (
+        _cfg(),
+        patch.object(database, "count_ready_publication_outbox", return_value=0),
+        patch.object(database, "get_oversized_locked_offers") as scan,
+    ):
         loop._post_queued_offers_while_cancel_pending()
     scan.assert_not_called()
     loop._flush_public_offer_queues.assert_not_called()
@@ -182,8 +191,6 @@ def test_health_monitor_counts_durable_outbox_as_unsent(monkeypatch):
         _durable_outbox_owner="publication-worker:test",
     )
     monitor._bot = SimpleNamespace(dexie_manager=manager)
-    monkeypatch.setattr(
-        database, "count_undispatched_publication_outbox", lambda _p: 2
-    )
+    monkeypatch.setattr(database, "count_undispatched_publication_outbox", lambda _p: 2)
 
     assert monitor._dexie_unsent_count() == 3

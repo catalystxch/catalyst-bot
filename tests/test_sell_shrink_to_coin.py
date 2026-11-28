@@ -28,7 +28,11 @@ def _manager(monkeypatch, rows):
 def test_picks_the_largest_inner_coin_that_covers_most_of_the_sell(monkeypatch):
     manager = _manager(
         monkeypatch,
-        [_coin("aa", 21_586_878), _coin("bb", 22_648_784), _coin("cc", 30_000_000, "mid")],
+        [
+            _coin("aa", 21_586_878),
+            _coin("bb", 22_648_784),
+            _coin("cc", 30_000_000, "mid"),
+        ],
     )
     spendable = {"aa": 21_586_878, "bb": 22_648_784, "cc": 30_000_000}
 

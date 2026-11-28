@@ -1435,14 +1435,18 @@ def test_trim_pass_waits_quietly_for_cancel_proof():
     block = source[guard : guard + 1200]
     assert "_only_submitted_cancels_await_proof()" in block
     assert '"trim_deferred"' in block
-    assert block.index("_trim_waits_for_proof") < block.index("elif _bootstrap_cycle_policy")
+    assert block.index("_trim_waits_for_proof") < block.index(
+        "elif _bootstrap_cycle_policy"
+    )
     trim = source.index('"trim_excess_error"')
     assert "except mutation_gate.MutationBlocked" in source[trim - 600 : trim]
 
 
 def _prove_terminal(intent_id: str, classification: str = "EXPIRED_PROVEN"):
     evidence = {"source": "task-9-authoritative-test-proof", "intent": intent_id}
-    text = json.dumps(evidence, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+    text = json.dumps(
+        evidence, ensure_ascii=True, sort_keys=True, separators=(",", ":")
+    )
     return database.commit_offer_reconciliation(
         intent_id=intent_id,
         operation_id=f"reconcile:{intent_id}",
@@ -1494,9 +1498,12 @@ def test_lineage_with_both_offers_proven_terminal_is_no_longer_pending(
     _prove_terminal("swept-parent")
     _prove_terminal("swept-child")
 
-    assert database.get_pending_refresh_lineage_parent_ids(
-        asset_id=_sha("asset-a"), side="buy", limit=8
-    ) == []
+    assert (
+        database.get_pending_refresh_lineage_parent_ids(
+            asset_id=_sha("asset-a"), side="buy", limit=8
+        )
+        == []
+    )
 
 
 def test_lineage_with_only_the_child_terminal_stays_pending(isolated_database):
@@ -1518,9 +1525,12 @@ def test_lineage_whose_parent_closed_on_its_own_is_no_longer_pending(
     _bound_lineage()
     _prove_terminal("swept-parent", outcome)
 
-    assert database.get_pending_refresh_lineage_parent_ids(
-        asset_id=_sha("asset-a"), side="buy", limit=8
-    ) == []
+    assert (
+        database.get_pending_refresh_lineage_parent_ids(
+            asset_id=_sha("asset-a"), side="buy", limit=8
+        )
+        == []
+    )
 
 
 def test_a_live_child_does_not_wait_for_a_parent_that_closed_on_its_own(
@@ -1532,14 +1542,22 @@ def test_a_live_child_does_not_wait_for_a_parent_that_closed_on_its_own(
     slot_key = f"ladder:{_sha('asset-a')}:buy:0"
     for name in ("swept-parent", "swept-child"):
         assert database.upsert_coin(
-            _sha(f"coin:{name}"), "xch", 100, tier="inner",
-            designation="tier_active", assigned_tier="inner", purpose="lifecycle",
+            _sha(f"coin:{name}"),
+            "xch",
+            100,
+            tier="inner",
+            designation="tier_active",
+            assigned_tier="inner",
+            purpose="lifecycle",
         )
     _prepare("swept-parent", slot_key=slot_key, reserve_selected_coins=True)
     _confirm("swept-parent", finalize_selected_coin_reservations=True)
     _prepare(
-        "swept-child", slot_key=slot_key, parent_intent_id="swept-parent",
-        generation=1, reserve_selected_coins=True,
+        "swept-child",
+        slot_key=slot_key,
+        parent_intent_id="swept-parent",
+        generation=1,
+        reserve_selected_coins=True,
     )
     _confirm("swept-child", finalize_selected_coin_reservations=True)
     database.bind_refresh_lineage("swept-parent", "swept-child")
@@ -1761,11 +1779,14 @@ def test_requote_holds_the_side_when_the_lineage_cancel_is_refused(monkeypatch):
 
     manager = OfferManager.__new__(OfferManager)
     monkeypatch.setattr(
-        "offer_manager.get_open_offers", lambda **_kw: [{"trade_id": "t", "tier": "mid"}]
+        "offer_manager.get_open_offers",
+        lambda **_kw: [{"trade_id": "t", "tier": "mid"}],
     )
 
     def refuse(_offers, _side):
-        raise mutation_gate.MutationBlocked("UNRESOLVED_OPERATIONS", "wallet:cancel_offer")
+        raise mutation_gate.MutationBlocked(
+            "UNRESOLVED_OPERATIONS", "wallet:cancel_offer"
+        )
 
     manager._advance_pending_refresh_lineage = refuse
     result = manager.requote_side("buy", Decimal("0.0001"))
@@ -1832,9 +1853,12 @@ def test_terminal_child_is_released_from_its_live_parent(isolated_database):
 
     assert released["released"] is True
     assert database.get_offer_intent("dead-parent")["child_intent_id"] is None
-    assert database.get_pending_refresh_lineage_parent_ids(
-        asset_id=_sha("asset-a"), side="buy", limit=8
-    ) == []
+    assert (
+        database.get_pending_refresh_lineage_parent_ids(
+            asset_id=_sha("asset-a"), side="buy", limit=8
+        )
+        == []
+    )
     again = database.release_terminal_refresh_child("dead-parent")
     assert again["released"] is False
     assert again["reason"] == "child_not_bound"
@@ -1861,9 +1885,7 @@ def test_terminal_parent_keeps_its_lineage(isolated_database):
     assert released == {"released": False, "reason": "parent_terminal"}
 
 
-def test_requote_reuses_a_live_parent_whose_child_died(
-    isolated_database, monkeypatch
-):
+def test_requote_reuses_a_live_parent_whose_child_died(isolated_database, monkeypatch):
     _live_parent_with_terminal_child()
 
     from offer_manager import OfferManager
@@ -1899,4 +1921,3 @@ def test_refresh_slots_are_offered_coins_oldest_offer_first():
     ]
 
     assert OfferManager._refresh_slot_order(staged) == [7, 8, 9, 1, 0]
-

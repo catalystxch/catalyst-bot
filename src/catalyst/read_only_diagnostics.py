@@ -939,9 +939,7 @@ def _handler(
                 and self._restart_request_is_authentic()
             ):
                 if restart_started.is_set():
-                    self._json(
-                        409, {"success": False, "reason": "RESTART_IN_PROGRESS"}
-                    )
+                    self._json(409, {"success": False, "reason": "RESTART_IN_PROGRESS"})
                     return
                 restart_started.set()
                 self._json(202, {"success": True, "status": "restarting"})

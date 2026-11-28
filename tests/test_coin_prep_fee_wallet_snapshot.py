@@ -407,9 +407,9 @@ def _next_collect(state):
     service = _service()
     state["monkeypatch"].setattr(service, "cfg", state["config"])
     collector = getattr(service, "read_next_prep_fee_snapshot", None)
-    assert callable(
-        collector
-    ), "runtime funding and unsigned cost collection are missing"
+    assert callable(collector), (
+        "runtime funding and unsigned cost collection are missing"
+    )
     return collector({})
 
 

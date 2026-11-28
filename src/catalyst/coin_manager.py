@@ -986,8 +986,10 @@ class FeeCoinPool:
                 ),
                 key=lambda item: (-item[0], item[1]),
             )
-            limit = len(candidates) if max_coins is None else min(
-                max_coins, len(candidates)
+            limit = (
+                len(candidates)
+                if max_coins is None
+                else min(max_coins, len(candidates))
             )
             total = 0
             for count in range(1, limit + 1):
@@ -2363,7 +2365,6 @@ def _format_amount_cat(mojos: int, decimals: int) -> str:
     return f"{Decimal(mojos) / scale:.2f}"
 
 
-
 def _only_cancels_block_wallet_changes() -> bool:
     """True when every unresolved wallet operation is one of our cancels.
 
@@ -2410,7 +2411,12 @@ def _combine_failure_log(name: str, result) -> tuple:
                 "cancel confirms; top-up retries later",
             )
     suffix = f" ({reason})" if reason else ""
-    return ("warning", f"consolidate_{name.lower()}_fail", f"/combine failed: {error}{suffix}")
+    return (
+        "warning",
+        f"consolidate_{name.lower()}_fail",
+        f"/combine failed: {error}{suffix}",
+    )
+
 
 class CoinManager:
     """Manages coin health and preparation for offer creation.
@@ -6586,8 +6592,7 @@ class CoinManager:
             log_event(
                 "debug",
                 "topup_deferred_unresolved_operation",
-                "Live coin top-up deferred until a pending offer operation "
-                "confirms.",
+                "Live coin top-up deferred until a pending offer operation confirms.",
             )
             return False
         with self._lock:

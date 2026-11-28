@@ -3755,8 +3755,7 @@ def test_start_safety_expiry_timer_fetches_fresh_status(page):
 
 
 def _stale_then_fresh_start_safety_script(fresh_after_recheck):
-    return (
-        """async () => {
+    return """async () => {
             const safety = (observed) => ({
                 allowed: true,
                 reason_code: '',
@@ -3787,9 +3786,7 @@ def _stale_then_fresh_start_safety_script(fresh_after_recheck):
             _resumeSessionNeedsVerification = false;
             await startBot();
             return {calls, toasts};
-        }"""
-        % ("true" if fresh_after_recheck else "false")
-    )
+        }""" % ("true" if fresh_after_recheck else "false")
 
 
 def test_start_bot_runs_a_fresh_safety_check_and_continues(page):

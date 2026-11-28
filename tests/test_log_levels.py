@@ -52,12 +52,16 @@ def test_safety_gate_refusal_is_not_logged_as_an_error(monkeypatch):
 
     levels = []
     monkeypatch.setattr(
-        super_log, "slog", lambda cat, msg, data=None, level="info": levels.append(level)
+        super_log,
+        "slog",
+        lambda cat, msg, data=None, level="info": levels.append(level),
     )
 
     @super_log.timed("OFFER")
     def cancel():
-        raise mutation_gate.MutationBlocked("UNRESOLVED_OPERATIONS", "wallet:cancel_offer")
+        raise mutation_gate.MutationBlocked(
+            "UNRESOLVED_OPERATIONS", "wallet:cancel_offer"
+        )
 
     try:
         cancel()
@@ -157,7 +161,9 @@ def test_missing_offer_is_noted_once_not_every_cycle(monkeypatch):
     import bot_loop
 
     events = []
-    monkeypatch.setattr(bot_loop, "log_event", lambda lvl, ev, msg, **k: events.append((lvl, ev)))
+    monkeypatch.setattr(
+        bot_loop, "log_event", lambda lvl, ev, msg, **k: events.append((lvl, ev))
+    )
     bot = _unproven_bot()
     for age in (120, 150, 180, 210):
         bot._note_db_only_offer_unproven("buy", "aa" * 32, age, 90.0)
@@ -168,7 +174,9 @@ def test_missing_offer_warns_once_after_thirty_minutes(monkeypatch):
     import bot_loop
 
     events = []
-    monkeypatch.setattr(bot_loop, "log_event", lambda lvl, ev, msg, **k: events.append(lvl))
+    monkeypatch.setattr(
+        bot_loop, "log_event", lambda lvl, ev, msg, **k: events.append(lvl)
+    )
     bot = _unproven_bot()
     for age in (120, 1900, 1930, 5000):
         bot._note_db_only_offer_unproven("buy", "bb" * 32, age, 90.0)
@@ -179,8 +187,12 @@ def test_missing_offer_with_cancel_in_flight_never_warns(monkeypatch):
     import bot_loop
 
     events = []
-    monkeypatch.setattr(bot_loop, "log_event", lambda lvl, ev, msg, **k: events.append(lvl))
+    monkeypatch.setattr(
+        bot_loop, "log_event", lambda lvl, ev, msg, **k: events.append(lvl)
+    )
     bot = _unproven_bot()
     for age in (120, 4000):
-        bot._note_db_only_offer_unproven("buy", "cc" * 32, age, 90.0, cancel_in_flight=True)
+        bot._note_db_only_offer_unproven(
+            "buy", "cc" * 32, age, 90.0, cancel_in_flight=True
+        )
     assert events == ["info"]

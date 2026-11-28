@@ -788,7 +788,9 @@ def test_stale_wallet_recovery_still_reads_recovering_without_stop_button():
     loop._emit_alert = lambda *a, **k: alerts.append((a, k))
     loop._wallet_sync_stale_cycle = True
 
-    for _ in range(max(loop._recovery_wallet_stale_cycles, loop._recovery_under_target_cycles)):
+    for _ in range(
+        max(loop._recovery_wallet_stale_cycles, loop._recovery_under_target_cycles)
+    ):
         loop._evaluate_recovery_mode(Decimal("1.0"), 27, 35)
 
     assert loop._recovery_state["active"]

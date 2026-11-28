@@ -97,7 +97,9 @@ def test_unproved_abort_keeps_the_fence(monkeypatch):
         lambda operation_id: released.append(operation_id),
     )
 
-    assert not coin_manager._prove_aborted_topup_no_effect({"operation_id": "coin-prep:x"})
+    assert not coin_manager._prove_aborted_topup_no_effect(
+        {"operation_id": "coin-prep:x"}
+    )
     assert not coin_manager._prove_aborted_topup_no_effect(None)
     assert released == []
 

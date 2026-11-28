@@ -104,7 +104,6 @@ class TestHealthyReverseLadder:
         assert "ladder_size_taper_violated" not in codes
         assert result.summary["tier_source"] == "offer"
 
-
     def test_db_tier_labels_are_trusted_when_a_tier_runs_over_its_count(self):
         # A requote stages a replacement beside the offer it replaces, and a
         # reduced live target caps the tier counts the audit receives. Either

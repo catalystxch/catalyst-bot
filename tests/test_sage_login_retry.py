@@ -20,7 +20,9 @@ def _setup(monkeypatch, results):
     events = []
     monkeypatch.setattr(wallet, "sage_login", fake_login)
     monkeypatch.setattr(sage_node.time, "sleep", lambda s: None)
-    monkeypatch.setattr(sage_node, "log_event", lambda lvl, ev, msg, *a, **k: events.append((lvl, msg)))
+    monkeypatch.setattr(
+        sage_node, "log_event", lambda lvl, ev, msg, *a, **k: events.append((lvl, msg))
+    )
     monkeypatch.setenv("WALLET_TYPE", "sage")
     monkeypatch.setattr(sage_node, "_sage_startup_phase", "starting")
     return calls, events
@@ -34,7 +36,9 @@ def test_login_retries_connection_error_then_succeeds(monkeypatch):
 
 
 def test_login_does_not_retry_non_connection_failure(monkeypatch):
-    calls, events = _setup(monkeypatch, [{"success": False, "error": "BAD_FINGERPRINT"}])
+    calls, events = _setup(
+        monkeypatch, [{"success": False, "error": "BAD_FINGERPRINT"}]
+    )
     assert sage_node._log_in_fingerprint("1") is False
     assert len(calls) == 1
 

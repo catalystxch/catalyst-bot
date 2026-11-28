@@ -498,7 +498,6 @@ def _extract_wallet_balance_or_defer(raw):
     return bal
 
 
-
 def _cat_prep_tier_sizes_mojos() -> dict:
     """CAT coin sizes coin prep splits per tier, from cached prices only."""
     try:
@@ -3128,8 +3127,7 @@ class BotLoop:
                     age_secs,
                     grace,
                     cancel_in_flight=bool(
-                        submitted_cancel_trade_ids
-                        and tid in submitted_cancel_trade_ids
+                        submitted_cancel_trade_ids and tid in submitted_cancel_trade_ids
                     ),
                 )
         return retired
@@ -4010,9 +4008,11 @@ class BotLoop:
                         raw = Decimal(str(offer.get("size_xch")))
                     except (ArithmeticError, TypeError, ValueError):
                         raw = None
-                    if raw is None or not raw.is_finite() or abs(
-                        by_coin - inner_xch
-                    ) < abs(raw - inner_xch):
+                    if (
+                        raw is None
+                        or not raw.is_finite()
+                        or abs(by_coin - inner_xch) < abs(raw - inner_xch)
+                    ):
                         offer = {**offer, "size_xch": by_coin}
             out.append(offer)
         return out
@@ -4290,9 +4290,7 @@ class BotLoop:
         # same live price every tick (live 2026-11-26: a warning every 8 s).
         held_key = (
             tuple(limited),
-            tuple(
-                f"{(buy if side == 'buy' else sell):.10f}" for side in limited
-            ),
+            tuple(f"{(buy if side == 'buy' else sell):.10f}" for side in limited),
         )
         log_hold = bool(limited) and held_key != getattr(
             self, "_close_gap_step_limit_logged", None
@@ -4337,9 +4335,7 @@ class BotLoop:
             ):
                 if self._close_gap_live_at_target(live.get(side), target, side):
                     healed[side] = str(target)
-                elif self._close_gap_side_due(
-                    new, side, target, edge, now
-                ) or (
+                elif self._close_gap_side_due(new, side, target, edge, now) or (
                     # last_priced can claim the target while the live inner
                     # offers sit elsewhere (live 2026-11-27 15:53: holding,
                     # buy recorded at target but live 4% below it, never due
@@ -11095,7 +11091,9 @@ class BotLoop:
                 return False
             blocker_ids.add(operation_id)
         try:
-            latched_ids = set(json.loads(latch.get("blocking_operation_ids_json") or "[]"))
+            latched_ids = set(
+                json.loads(latch.get("blocking_operation_ids_json") or "[]")
+            )
         except (TypeError, ValueError):
             return False
         return bool(latched_ids) and latched_ids.issubset(blocker_ids)

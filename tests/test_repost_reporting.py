@@ -239,7 +239,12 @@ def test_incomplete_splash_repost_warns_only_when_node_took_nothing(
     )
     loop.dexie_manager = SimpleNamespace(
         queue_post=lambda *_a, **_k: None,
-        flush_queue=lambda **_k: {"posted": 10, "failed": 0, "skipped": 0, "requeued": 0},
+        flush_queue=lambda **_k: {
+            "posted": 10,
+            "failed": 0,
+            "skipped": 0,
+            "requeued": 0,
+        },
     )
     loop.splash_manager = SimpleNamespace(
         queue_post=lambda *_a, **_k: None,
@@ -252,7 +257,12 @@ def test_incomplete_splash_repost_warns_only_when_node_took_nothing(
         database,
         "get_offers_for_repost",
         lambda **_k: [
-            {"trade_id": f"t{i}", "side": "buy", "offer_bech32": "offer1x", "dexie_id": None}
+            {
+                "trade_id": f"t{i}",
+                "side": "buy",
+                "offer_bech32": "offer1x",
+                "dexie_id": None,
+            }
             for i in range(10)
         ],
     )

@@ -11326,25 +11326,51 @@ def _same_block_cancel_evidence(*, merged_amount=5020, return_amount=990):
         {"coin_id": _DUST, "asset_id": "xch", "amount": 30, "address_kind": "own"},
     ]
     created = [
-        {"coin_id": RETURN, "asset_id": "xch", "amount": return_amount,
-         "address_kind": "own"},
-        {"coin_id": _MERGED, "asset_id": "xch", "amount": merged_amount,
-         "address_kind": "own"},
+        {
+            "coin_id": RETURN,
+            "asset_id": "xch",
+            "amount": return_amount,
+            "address_kind": "own",
+        },
+        {
+            "coin_id": _MERGED,
+            "asset_id": "xch",
+            "amount": merged_amount,
+            "address_kind": "own",
+        },
     ]
     return _evidence(
         offers=[_offer(status=3)],
         transactions=[_transaction(spent=spent, created=created)],
         coins={
-            COIN: _coin(COIN, asset_id="xch", amount=1000, spent_height=42,
-                        transaction_id=TX, offer_id=TRADE),
-            _POOL: _coin(_POOL, asset_id="xch", amount=5000, spent_height=42,
-                         transaction_id=TX),
-            _DUST: _coin(_DUST, asset_id="xch", amount=30, spent_height=42,
-                         transaction_id=TX),
-            RETURN: _coin(RETURN, asset_id="xch", amount=return_amount,
-                          created_height=42, transaction_id=TX),
-            _MERGED: _coin(_MERGED, asset_id="xch", amount=merged_amount,
-                           created_height=42, transaction_id=TX),
+            COIN: _coin(
+                COIN,
+                asset_id="xch",
+                amount=1000,
+                spent_height=42,
+                transaction_id=TX,
+                offer_id=TRADE,
+            ),
+            _POOL: _coin(
+                _POOL, asset_id="xch", amount=5000, spent_height=42, transaction_id=TX
+            ),
+            _DUST: _coin(
+                _DUST, asset_id="xch", amount=30, spent_height=42, transaction_id=TX
+            ),
+            RETURN: _coin(
+                RETURN,
+                asset_id="xch",
+                amount=return_amount,
+                created_height=42,
+                transaction_id=TX,
+            ),
+            _MERGED: _coin(
+                _MERGED,
+                asset_id="xch",
+                amount=merged_amount,
+                created_height=42,
+                transaction_id=TX,
+            ),
         },
     )
 
@@ -11357,8 +11383,12 @@ def test_cancel_with_unrelated_same_block_spend_is_proven():
     assert result["classification"] == CANCELLED_PROVEN
     assert result["fee_mojos"] == 10  # only the cancel's own fee
     assert result["coin_rebindings"] == [
-        {"input_coin_id": COIN, "return_coin_id": RETURN, "asset_id": "xch",
-         "amount": 990}
+        {
+            "input_coin_id": COIN,
+            "return_coin_id": RETURN,
+            "asset_id": "xch",
+            "amount": 990,
+        }
     ]
 
 
@@ -11380,7 +11410,6 @@ def test_same_block_return_beyond_the_fee_bound_stays_unproven(monkeypatch):
         cancel_context=_cancel_context(),
     )
     assert result["classification"] != CANCELLED_PROVEN
-
 
 
 def test_unrelated_same_block_coins_are_never_bound_to_the_cancel():
@@ -11406,13 +11435,21 @@ def test_cancel_proven_when_another_offer_fills_in_the_same_block(monkeypatch):
     monkeypatch.setattr(offer_reconciliation, "_MAX_CANCEL_FEE_MOJOS", 50)
     spent = [
         {"coin_id": COIN, "asset_id": "xch", "amount": 1000, "address_kind": "own"},
-        {"coin_id": _OTHER_OFFER_COIN, "asset_id": "xch", "amount": 1100,
-         "address_kind": "own"},
+        {
+            "coin_id": _OTHER_OFFER_COIN,
+            "asset_id": "xch",
+            "amount": 1100,
+            "address_kind": "own",
+        },
     ]
     created = [
         {"coin_id": RETURN, "asset_id": "xch", "amount": 990, "address_kind": "own"},
-        {"coin_id": _CAT_RECEIPT, "asset_id": ASSET, "amount": 7,
-         "address_kind": "own"},
+        {
+            "coin_id": _CAT_RECEIPT,
+            "asset_id": ASSET,
+            "amount": 7,
+            "address_kind": "own",
+        },
         {"coin_id": _MERGED, "asset_id": "xch", "amount": 100, "address_kind": "own"},
     ]
     other = _offer(
@@ -11422,17 +11459,39 @@ def test_cancel_proven_when_another_offer_fills_in_the_same_block(monkeypatch):
         offers=[_offer(status=3), other],
         transactions=[_transaction(spent=spent, created=created)],
         coins={
-            COIN: _coin(COIN, asset_id="xch", amount=1000, spent_height=42,
-                        transaction_id=TX, offer_id=TRADE),
-            _OTHER_OFFER_COIN: _coin(_OTHER_OFFER_COIN, asset_id="xch", amount=1100,
-                                     spent_height=42, transaction_id=TX,
-                                     offer_id=_OTHER_TRADE),
-            RETURN: _coin(RETURN, asset_id="xch", amount=990, created_height=42,
-                          transaction_id=TX),
-            _CAT_RECEIPT: _coin(_CAT_RECEIPT, asset_id=ASSET, amount=7,
-                                created_height=42, transaction_id=TX),
-            _MERGED: _coin(_MERGED, asset_id="xch", amount=100, created_height=42,
-                           transaction_id=TX),
+            COIN: _coin(
+                COIN,
+                asset_id="xch",
+                amount=1000,
+                spent_height=42,
+                transaction_id=TX,
+                offer_id=TRADE,
+            ),
+            _OTHER_OFFER_COIN: _coin(
+                _OTHER_OFFER_COIN,
+                asset_id="xch",
+                amount=1100,
+                spent_height=42,
+                transaction_id=TX,
+                offer_id=_OTHER_TRADE,
+            ),
+            RETURN: _coin(
+                RETURN, asset_id="xch", amount=990, created_height=42, transaction_id=TX
+            ),
+            _CAT_RECEIPT: _coin(
+                _CAT_RECEIPT,
+                asset_id=ASSET,
+                amount=7,
+                created_height=42,
+                transaction_id=TX,
+            ),
+            _MERGED: _coin(
+                _MERGED,
+                asset_id="xch",
+                amount=100,
+                created_height=42,
+                transaction_id=TX,
+            ),
         },
     )
     result = _classify(evidence, cancel_context=_cancel_context())
@@ -11443,8 +11502,12 @@ def test_cancel_proven_when_another_offer_fills_in_the_same_block(monkeypatch):
 def test_unrelated_input_linked_to_this_offer_is_refused():
     spent = [
         {"coin_id": COIN, "asset_id": "xch", "amount": 1000, "address_kind": "own"},
-        {"coin_id": _OTHER_OFFER_COIN, "asset_id": "xch", "amount": 1100,
-         "address_kind": "own"},
+        {
+            "coin_id": _OTHER_OFFER_COIN,
+            "asset_id": "xch",
+            "amount": 1100,
+            "address_kind": "own",
+        },
     ]
     created = [
         {"coin_id": RETURN, "asset_id": "xch", "amount": 990, "address_kind": "own"},
@@ -11453,13 +11516,25 @@ def test_unrelated_input_linked_to_this_offer_is_refused():
         offers=[_offer(status=3)],
         transactions=[_transaction(spent=spent, created=created)],
         coins={
-            COIN: _coin(COIN, asset_id="xch", amount=1000, spent_height=42,
-                        transaction_id=TX, offer_id=TRADE),
-            _OTHER_OFFER_COIN: _coin(_OTHER_OFFER_COIN, asset_id="xch", amount=1100,
-                                     spent_height=42, transaction_id=TX,
-                                     offer_id=TRADE),
-            RETURN: _coin(RETURN, asset_id="xch", amount=990, created_height=42,
-                          transaction_id=TX),
+            COIN: _coin(
+                COIN,
+                asset_id="xch",
+                amount=1000,
+                spent_height=42,
+                transaction_id=TX,
+                offer_id=TRADE,
+            ),
+            _OTHER_OFFER_COIN: _coin(
+                _OTHER_OFFER_COIN,
+                asset_id="xch",
+                amount=1100,
+                spent_height=42,
+                transaction_id=TX,
+                offer_id=TRADE,
+            ),
+            RETURN: _coin(
+                RETURN, asset_id="xch", amount=990, created_height=42, transaction_id=TX
+            ),
         },
     )
     result = _classify(evidence, cancel_context=_cancel_context())

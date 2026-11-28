@@ -410,7 +410,9 @@ def test_a_mirrored_fence_clears_once_reconciliation_resolves_the_latch(
 
     _append_event(operation_id, blocks=False, suffix="reconciled")
     assert database.resolve_runtime_safety_latch(
-        expected_generation=1, resolved_operation_ids=[operation_id], resolved_at=clock()
+        expected_generation=1,
+        resolved_operation_ids=[operation_id],
+        resolved_at=clock(),
     )["resolved"]
 
     assert gate.status().allowed is True
@@ -8373,9 +8375,7 @@ def test_desktop_resolves_latch_behind_dead_predecessor_lease(monkeypatch):
         "_retire_expired_dead_startup_lease",
         lambda: events.append("retire_lease") or next(retirements),
     )
-    monkeypatch.setattr(
-        desktop_app, "_startup_lease_owner_proven_dead", lambda: True
-    )
+    monkeypatch.setattr(desktop_app, "_startup_lease_owner_proven_dead", lambda: True)
     monkeypatch.setattr(
         api_server,
         "initialize_mutation_runtime",
@@ -8415,9 +8415,7 @@ def test_desktop_skips_proof_pass_when_lease_owner_may_be_alive(monkeypatch):
         "_retire_expired_dead_startup_lease",
         lambda: {"retired": False, "reason": "safety_latch_not_resolved"},
     )
-    monkeypatch.setattr(
-        desktop_app, "_startup_lease_owner_proven_dead", lambda: False
-    )
+    monkeypatch.setattr(desktop_app, "_startup_lease_owner_proven_dead", lambda: False)
     monkeypatch.setattr(
         api_server,
         "initialize_mutation_runtime",

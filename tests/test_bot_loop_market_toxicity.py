@@ -276,7 +276,9 @@ def test_toxicity_warning_fires_on_change_not_every_cycle(monkeypatch):
     loop = _loop()
     events = []
     monkeypatch.setattr(
-        bot_loop, "log_event", lambda level, event, *a, **k: events.append((level, event))
+        bot_loop,
+        "log_event",
+        lambda level, event, *a, **k: events.append((level, event)),
     )
     monkeypatch.setattr(bot_loop.time, "time", lambda: 1000.0)
 
@@ -286,8 +288,13 @@ def test_toxicity_warning_fires_on_change_not_every_cycle(monkeypatch):
         )
         events.clear()
         loop._update_market_toxicity(
-            price_data={}, mid_price=Decimal("0.01"), arb_gap=Decimal("0"),
-            open_buys=[], open_sells=[], buy_fills=[], sell_fills=[],
+            price_data={},
+            mid_price=Decimal("0.01"),
+            arb_gap=Decimal("0"),
+            open_buys=[],
+            open_sells=[],
+            buy_fills=[],
+            sell_fills=[],
         )
         return [lvl for lvl, ev in events if ev == "market_toxicity_guard"]
 

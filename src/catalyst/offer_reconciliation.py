@@ -3755,7 +3755,9 @@ def _derive_single_cancel_context(
                         "asset_id": exact_intent["asset_id"],
                         "side": exact_intent["side"],
                         "offered_amount_atomic": str(exact_intent["offered_amount"]),
-                        "requested_amount_atomic": str(exact_intent["requested_amount"]),
+                        "requested_amount_atomic": str(
+                            exact_intent["requested_amount"]
+                        ),
                         "offer_text_sha256": exact_intent["offer_text_sha256"],
                         "transaction_id": _hex_id(transaction.get("transaction_id"))
                         or None,

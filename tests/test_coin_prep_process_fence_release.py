@@ -7,8 +7,12 @@ import mutation_gate
 
 
 def _status(**kw):
-    base = dict(allowed=False, reason_code="COIN_PREP_EFFECT_UNKNOWN", source="process",
-                latch_generation=927)
+    base = dict(
+        allowed=False,
+        reason_code="COIN_PREP_EFFECT_UNKNOWN",
+        source="process",
+        latch_generation=927,
+    )
     base.update(kw)
     return mutation_gate.GateStatus(**base)
 

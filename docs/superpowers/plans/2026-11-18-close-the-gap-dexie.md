@@ -184,24 +184,34 @@ git commit -m "Add Close the Gap state, progress and target maths"
 
 ```python
 def test_inner_slots_use_close_gap_edge_other_tiers_unchanged(monkeypatch):
-    m = _manager_with_thin_edges(buy=D("0.00004605"), sell=D("0.00017927"))  # helper sets cfg tier counts inner=7 of 24
+    m = _manager_with_thin_edges(
+        buy=D("0.00004605"), sell=D("0.00017927")
+    )  # helper sets cfg tier counts inner=7 of 24
     m.set_close_gap_inner_edges(D("0.00008"), D("0.00014"), refill_at_edge=False)
     assert m._get_ladder_price(0, "sell", MID, HALF, 24) == D("0.00014")
     assert m._get_ladder_price(0, "buy", MID, HALF, 24) == D("0.00008")
     # slot 6 (last inner) keeps its spacing relative to the new start
-    assert m._get_ladder_price(6, "sell", MID, HALF, 24) == D("0.00014") * (1 + D("0.1") * 6 / 23)
+    assert m._get_ladder_price(6, "sell", MID, HALF, 24) == D("0.00014") * (
+        1 + D("0.1") * 6 / 23
+    )
     # slot 7 (first mid) is priced from the outside edge as today
-    assert m._get_ladder_price(7, "sell", MID, HALF, 24) == D("0.00017927") * (1 + D("0.1") * 7 / 23)
+    assert m._get_ladder_price(7, "sell", MID, HALF, 24) == D("0.00017927") * (
+        1 + D("0.1") * 7 / 23
+    )
+
 
 def test_paused_refill_uses_edge_but_requote_uses_close_gap_price():
-    m = ...; m.set_close_gap_inner_edges(D("0.00008"), D("0.00014"), refill_at_edge=True)
+    m = ...
+    m.set_close_gap_inner_edges(D("0.00008"), D("0.00014"), refill_at_edge=True)
     assert m._get_ladder_price(0, "sell", MID, HALF, 24) == D("0.00017927")
     m._close_gap_requote_in_progress = True
     assert m._get_ladder_price(0, "sell", MID, HALF, 24) == D("0.00014")
 
+
 def test_clearing_returns_inner_to_edges():
     m.set_close_gap_inner_edges(None, None, refill_at_edge=False)
     assert m._get_ladder_price(0, "buy", MID, HALF, 24) == D("0.00004605")
+
 
 def test_close_gap_edges_ignored_outside_thin_market_mode(monkeypatch): ...
 ```

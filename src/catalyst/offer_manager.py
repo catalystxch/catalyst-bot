@@ -678,9 +678,7 @@ class OfferManager:
                 issues.append(("registry_parent_conflict", intent))
                 continue
             if intent.get("child_intent_id"):
-                released = database.release_terminal_refresh_child(
-                    intent["intent_id"]
-                )
+                released = database.release_terminal_refresh_child(intent["intent_id"])
                 if released.get("released"):
                     log_event(
                         "info",
@@ -742,12 +740,10 @@ class OfferManager:
                 )
                 continue
             if intent.get("parent_intent_id"):
-                if (
-                    database.get_refresh_lineage_commit_for_child(intent["intent_id"])
-                    is None
-                    and not database.refresh_parent_closed_without_cancel(
-                        intent["parent_intent_id"]
-                    )
+                if database.get_refresh_lineage_commit_for_child(
+                    intent["intent_id"]
+                ) is None and not database.refresh_parent_closed_without_cancel(
+                    intent["parent_intent_id"]
                 ):
                     resume_actions.append(
                         ("wait", intent, "awaiting_parent_completion")
@@ -844,7 +840,9 @@ class OfferManager:
                 parent["intent_id"], require_visible=True
             )
             if not eligibility.get("eligible"):
-                deferred_pause = deferred_pause or "awaiting_visibility_or_terminal_proof"
+                deferred_pause = (
+                    deferred_pause or "awaiting_visibility_or_terminal_proof"
+                )
                 continue
             trade_id = parent.get("sage_trade_id")
             events = database.get_offer_operation_events(f"cancel:{trade_id}")
@@ -6394,8 +6392,11 @@ class OfferManager:
                     f"Requote {side}: {at_target} inner offer(s) already at "
                     f"their Close the Gap price left alone; "
                     f"{target_count} to replace",
-                    data={"side": side, "at_target": at_target,
-                          "to_replace": target_count},
+                    data={
+                        "side": side,
+                        "at_target": at_target,
+                        "to_replace": target_count,
+                    },
                 )
                 if not refresh_by_parent:
                     return {
@@ -6943,9 +6944,7 @@ class OfferManager:
         member_count = len(trade_ids)
 
         def required_fee(fee_coin_count: int) -> Optional[int]:
-            if not sage_cancel_contract.within_cost_cap(
-                member_count + fee_coin_count
-            ):
+            if not sage_cancel_contract.within_cost_cap(member_count + fee_coin_count):
                 return None
             return self._sage_bulk_cancel_fee_mojos(
                 member_count,
@@ -7719,7 +7718,9 @@ class OfferManager:
                 finalized["phase"] == "RECONCILED"
                 and finalized["reason_code"] == "CANCEL_SUPERSEDED_BY_TERMINAL"
             )
-            is_relay_rejection = finalized["phase"] == "RECONCILED" and not is_superseded
+            is_relay_rejection = (
+                finalized["phase"] == "RECONCILED" and not is_superseded
+            )
             if is_relay_rejection:
                 final_evidence_keys.add("relay_rejection")
             if is_superseded:
@@ -7740,7 +7741,9 @@ class OfferManager:
                 or finalized["operation_type"] != "CANCEL"
                 or finalized["attempt"] != latest_attempt
                 or finalized["phase"]
-                != ("RECONCILED" if is_relay_rejection or is_superseded else "FINALIZED")
+                != (
+                    "RECONCILED" if is_relay_rejection or is_superseded else "FINALIZED"
+                )
                 or finalized["outcome"] != result["outcome"]
                 or finalized["transaction_id"] != (result["transaction_id"] or None)
                 or finalized["spend_identity"] != (result["spend_identity"] or None)
@@ -8742,9 +8745,7 @@ class OfferManager:
                                 ),
                             }
                         )
-                    with mutation_gate.offer_operation_admission(
-                        "wallet:cancel_offer"
-                    ):
+                    with mutation_gate.offer_operation_admission("wallet:cancel_offer"):
                         cohort_prepare = database.prepare_offer_cancel_cohort(
                             manifest_json=manifest,
                             member_requests_json=requests,
@@ -10690,7 +10691,9 @@ class OfferManager:
                 result.get("outcome") if type(result) is dict else None
                 for result in (results.get(tid) for tid in due_trade_ids)
             ]
-            if any(outcome is None or outcome == CANCEL_UNKNOWN for outcome in outcomes):
+            if any(
+                outcome is None or outcome == CANCEL_UNKNOWN for outcome in outcomes
+            ):
                 return -1
             if CANCEL_SUBMITTED_UNCONFIRMED in outcomes:
                 # The cohort's blockers settle together through the bulk
@@ -11205,8 +11208,7 @@ def recover_unsent_claimed_cancels_at_startup(
     active = {
         str(offer.get("trade_id") or offer.get("offer_id") or "").lower()
         for offer in offers
-        if type(offer) is dict
-        and str(offer.get("status") or "").lower() == "active"
+        if type(offer) is dict and str(offer.get("status") or "").lower() == "active"
     }
     for operation_id in candidates:
         result["examined"] += 1

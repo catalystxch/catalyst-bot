@@ -524,7 +524,9 @@ def update_startup_settlement(authorization: Any) -> None:
         _startup_settlement["pending_actions"] = _settlement_pending_count(
             authorization
         )
-        _startup_settlement["attempts"] = int(_startup_settlement.get("attempts", 0)) + 1
+        _startup_settlement["attempts"] = (
+            int(_startup_settlement.get("attempts", 0)) + 1
+        )
         _startup_settlement["last_checked_at"] = now
 
 
@@ -5252,7 +5254,7 @@ def _reset_fresh_run_session(
         Coin prep can still request coin and offer cleanup, but the same
         authority guard preserves every protected row and lock. This is the
         default Prepare Coins flow.
-    
+
     * ``keep_fill_history=True`` (the UI's "Start Fresh"):
         A fresh run that explicitly keeps the durable fill and round-trip
         history instead of asking to delete it. Authoritative fills can

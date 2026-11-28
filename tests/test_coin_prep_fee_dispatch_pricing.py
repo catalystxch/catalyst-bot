@@ -237,9 +237,9 @@ def _reserve(state):
     boundary = getattr(
         import_module("coin_prep_fee_dispatch"), "reserve_approved_prep_dispatch", None
     )
-    assert callable(
-        boundary
-    ), "validated exact pricing is not connected to the atomic dispatch hold"
+    assert callable(boundary), (
+        "validated exact pricing is not connected to the atomic dispatch hold"
+    )
     return boundary(
         approval_id=state["approval"]["approval_id"],
         operation_id=state["operation_id"],

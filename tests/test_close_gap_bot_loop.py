@@ -980,9 +980,13 @@ def test_overlapping_inner_counts_only_offers_above_the_template(monkeypatch):
     loop = _loop(monkeypatch)
     offers = [{"tier": "inner"}] * 11 + [{"tier": "outer"}] * 4
     monkeypatch.setattr(database, "get_open_offers", lambda **_k: offers)
-    assert loop._close_gap_overlapping_inner("buy") == 11 - loop._close_gap_inner_count("buy")
+    assert loop._close_gap_overlapping_inner("buy") == 11 - loop._close_gap_inner_count(
+        "buy"
+    )
 
-    monkeypatch.setattr(database, "get_open_offers", lambda **_k: [{"tier": "inner"}] * 3)
+    monkeypatch.setattr(
+        database, "get_open_offers", lambda **_k: [{"tier": "inner"}] * 3
+    )
     assert loop._close_gap_overlapping_inner("buy") == 0
 
 
@@ -1260,8 +1264,8 @@ def _drift_loop(monkeypatch, severity_name):
     loop._probe_state = {}
     loop._recent_same_price_shock_requote_guard = lambda side, mid: None
     severity = getattr(RequoteSeverity, severity_name)
-    loop.offer_manager.should_requote_graduated = (
-        lambda side, mid, last: severity if side == "buy" else RequoteSeverity.NONE
+    loop.offer_manager.should_requote_graduated = lambda side, mid, last: (
+        severity if side == "buy" else RequoteSeverity.NONE
     )
     loop._close_gap_engaged = lambda: True
     loop._handle_close_gap_requotes = lambda *a, **k: None
@@ -1350,16 +1354,26 @@ def _sizing_loop(edge):
 def _sell(tier, price, size_cat):
     price = D(price)
     size_cat = D(size_cat)
-    return {"tier": tier, "price": price, "size_cat": str(size_cat),
-            "size_xch": size_cat * price, "trade_id": f"{tier}-{price}"}
+    return {
+        "tier": tier,
+        "price": price,
+        "size_cat": str(size_cat),
+        "size_xch": size_cat * price,
+        "trade_id": f"{tier}-{price}",
+    }
 
 
 def test_without_a_prep_coin_size_offers_are_left_unchanged(monkeypatch):
-    monkeypatch.setattr(bot_loop, "_cat_prep_tier_sizes_mojos", lambda: {}, raising=False)
+    monkeypatch.setattr(
+        bot_loop, "_cat_prep_tier_sizes_mojos", lambda: {}, raising=False
+    )
     loop = _sizing_loop(None)
     offers = [_sell("inner", "0.000121", "21596"), _sell("mid", "0.0002", "12800")]
 
-    assert loop._close_gap_sell_sizes_by_prep_coin(offers, {"inner": D("3.0717")}) == offers
+    assert (
+        loop._close_gap_sell_sizes_by_prep_coin(offers, {"inner": D("3.0717")})
+        == offers
+    )
 
 
 # Live 2026-11-25 18:05: the Dexie sell edge sat at ~0.000195 while inner CAT
@@ -1372,12 +1386,17 @@ def test_inner_sells_are_judged_against_the_coin_size_prep_makes(monkeypatch):
 
     prep_cat_mojos = 21596396  # what coin prep splits for an inner sell coin
     monkeypatch.setattr(
-        bot_loop, "_cat_prep_tier_sizes_mojos",
-        lambda: {"inner": prep_cat_mojos}, raising=False,
+        bot_loop,
+        "_cat_prep_tier_sizes_mojos",
+        lambda: {"inner": prep_cat_mojos},
+        raising=False,
     )
     monkeypatch.setattr(bot_loop.cfg, "CAT_DECIMALS", 3, raising=False)
     loop = _sizing_loop(D("0.0001947"))
-    offers = [_sell("inner", "0.0001210", "21596.396"), _sell("inner", "0.0001242", "21596.396")]
+    offers = [
+        _sell("inner", "0.0001210", "21596.396"),
+        _sell("inner", "0.0001242", "21596.396"),
+    ]
 
     adjusted = loop._close_gap_sell_sizes_by_prep_coin(offers, {"inner": D("3.0717")})
     result = audit_ladder_shape(
@@ -1394,8 +1413,10 @@ def test_an_inner_sell_coin_far_from_the_prep_size_is_still_flagged(monkeypatch)
     from ladder_watchdog import audit_ladder_shape
 
     monkeypatch.setattr(
-        bot_loop, "_cat_prep_tier_sizes_mojos",
-        lambda: {"inner": 21596396}, raising=False,
+        bot_loop,
+        "_cat_prep_tier_sizes_mojos",
+        lambda: {"inner": 21596396},
+        raising=False,
     )
     monkeypatch.setattr(bot_loop.cfg, "CAT_DECIMALS", 3, raising=False)
     loop = _sizing_loop(D("0.0001947"))
@@ -1438,7 +1459,9 @@ def _zero_progress_loop(monkeypatch):
 def test_a_requote_that_creates_no_offers_leaves_the_settle_wait_alone(monkeypatch):
     loop = _zero_progress_loop(monkeypatch)
     loop.offer_manager.result = {
-        "offers": [], "replaced_count": 0, "target_count": 6,
+        "offers": [],
+        "replaced_count": 0,
+        "target_count": 6,
         "original_target_count": 7,
     }
 
@@ -1463,8 +1486,10 @@ def test_an_inner_sell_that_spends_only_part_of_its_coin_is_not_flagged(monkeypa
     from ladder_watchdog import audit_ladder_shape
 
     monkeypatch.setattr(
-        bot_loop, "_cat_prep_tier_sizes_mojos",
-        lambda: {"inner": 21596396}, raising=False,
+        bot_loop,
+        "_cat_prep_tier_sizes_mojos",
+        lambda: {"inner": 21596396},
+        raising=False,
     )
     monkeypatch.setattr(bot_loop.cfg, "CAT_DECIMALS", 3, raising=False)
     loop = _sizing_loop(None)
@@ -1490,10 +1515,15 @@ def test_a_requote_paused_on_its_staged_children_is_not_a_failure(monkeypatch):
     loop._force_requote = {"buy": True, "sell": False}
     loop._requote_failure_backoff_until = {}
     loop.offer_manager.result = {
-        "offers": [], "fully_replaced": False, "replaced_count": 0,
-        "target_count": 3, "original_target_count": 3,
-        "pending_cancel_count": 0, "failed_cancel_count": 0,
-        "tier_filter_drained": False, "refresh_paused": True,
+        "offers": [],
+        "fully_replaced": False,
+        "replaced_count": 0,
+        "target_count": 3,
+        "original_target_count": 3,
+        "pending_cancel_count": 0,
+        "failed_cancel_count": 0,
+        "tier_filter_drained": False,
+        "refresh_paused": True,
     }
 
     loop._handle_requoting(D("0.00007200"), {"b1"}, {"s1"})

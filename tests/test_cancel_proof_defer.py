@@ -50,7 +50,9 @@ def test_submitted_cancel_awaiting_proof_defers_stop(monkeypatch):
     _patch(
         monkeypatch,
         latched=[CANCEL_A],
-        blockers=[{"operation_id": CANCEL_A, "outcome": "CANCEL_SUBMITTED_UNCONFIRMED"}],
+        blockers=[
+            {"operation_id": CANCEL_A, "outcome": "CANCEL_SUBMITTED_UNCONFIRMED"}
+        ],
     )
     assert _loop().can_defer_mutation_safety_stop("UNRESOLVED_OPERATIONS") is True
 
@@ -81,7 +83,9 @@ def test_latched_blocker_outside_awaiting_set_still_stops(monkeypatch):
     _patch(
         monkeypatch,
         latched=[CANCEL_A, CANCEL_B],
-        blockers=[{"operation_id": CANCEL_A, "outcome": "CANCEL_SUBMITTED_UNCONFIRMED"}],
+        blockers=[
+            {"operation_id": CANCEL_A, "outcome": "CANCEL_SUBMITTED_UNCONFIRMED"}
+        ],
     )
     assert _loop().can_defer_mutation_safety_stop("UNRESOLVED_OPERATIONS") is False
 
@@ -90,7 +94,9 @@ def test_other_latch_reasons_still_stop(monkeypatch):
     _patch(
         monkeypatch,
         latched=[CANCEL_A],
-        blockers=[{"operation_id": CANCEL_A, "outcome": "CANCEL_SUBMITTED_UNCONFIRMED"}],
+        blockers=[
+            {"operation_id": CANCEL_A, "outcome": "CANCEL_SUBMITTED_UNCONFIRMED"}
+        ],
         reason="INVALID_LINEAGE",
     )
     assert _loop().can_defer_mutation_safety_stop("UNRESOLVED_OPERATIONS") is False
@@ -253,7 +259,9 @@ def _pending(op="coin-prep:" + "1" * 64, claim="2" * 64, **overrides):
 def test_sent_coin_split_waits_instead_of_stopping(monkeypatch):
     """Live 2026-11-21 15:38: a submitted top-up split stopped the bot."""
     row = _pending()
-    _coin_latch(monkeypatch, [row["operation_id"], "wallet-effect:" + row["claim_token"]], [row])
+    _coin_latch(
+        monkeypatch, [row["operation_id"], "wallet-effect:" + row["claim_token"]], [row]
+    )
     assert _loop().can_defer_mutation_safety_stop("COIN_PREP_EFFECT_UNKNOWN") is True
 
 
@@ -264,7 +272,9 @@ def test_unsent_or_old_coin_action_still_stops(monkeypatch):
         _pending(finalized_at="2020-01-01T00:00:00Z"),
     ):
         _coin_latch(monkeypatch, [row["operation_id"]], [row])
-        assert _loop().can_defer_mutation_safety_stop("COIN_PREP_EFFECT_UNKNOWN") is False
+        assert (
+            _loop().can_defer_mutation_safety_stop("COIN_PREP_EFFECT_UNKNOWN") is False
+        )
 
 
 def test_coin_latch_naming_something_else_still_stops(monkeypatch):
@@ -279,8 +289,9 @@ def test_coin_latch_naming_something_else_still_stops(monkeypatch):
 # PREPARED. That reader must still recognise a submitted, confirming split.
 
 
-def _pending_query_db(monkeypatch, *, prep_outcome, resolution, evidence=None,
-                      finalized_at=None):
+def _pending_query_db(
+    monkeypatch, *, prep_outcome, resolution, evidence=None, finalized_at=None
+):
     import sqlite3
 
     conn = sqlite3.connect(":memory:")
@@ -298,8 +309,13 @@ def _pending_query_db(monkeypatch, *, prep_outcome, resolution, evidence=None,
     claim = "9" * 64
     conn.execute(
         "INSERT INTO coin_prep_operations VALUES (?,?,?,?,?)",
-        ("coin-prep:" + "8" * 64, prep_outcome, finalized_at, claim,
-         None if evidence is None else json.dumps(evidence)),
+        (
+            "coin-prep:" + "8" * 64,
+            prep_outcome,
+            finalized_at,
+            claim,
+            None if evidence is None else json.dumps(evidence),
+        ),
     )
     conn.execute("INSERT INTO wallet_effect_dispatches VALUES (?)", (claim,))
     if resolution is not None:
@@ -314,7 +330,9 @@ def _pending_query_db(monkeypatch, *, prep_outcome, resolution, evidence=None,
 def test_split_between_claim_resolution_and_outcome_counts_as_confirming(
     monkeypatch,
 ):
-    claim = _pending_query_db(monkeypatch, prep_outcome="PREPARED", resolution="SUBMITTED")
+    claim = _pending_query_db(
+        monkeypatch, prep_outcome="PREPARED", resolution="SUBMITTED"
+    )
 
     rows = database.get_submitted_coin_prep_awaiting_confirmation()
 
@@ -352,7 +370,9 @@ def test_finalized_submitted_split_keeps_its_own_evidence(monkeypatch):
 def test_wallet_effect_submitted_latch_defers_the_stop_mid_write(monkeypatch):
     """The intermediate latch reason reaches the deferral and passes it."""
 
-    claim = _pending_query_db(monkeypatch, prep_outcome="PREPARED", resolution="SUBMITTED")
+    claim = _pending_query_db(
+        monkeypatch, prep_outcome="PREPARED", resolution="SUBMITTED"
+    )
     pending = database.get_submitted_coin_prep_awaiting_confirmation()
     _coin_latch(
         monkeypatch,
@@ -364,9 +384,10 @@ def test_wallet_effect_submitted_latch_defers_the_stop_mid_write(monkeypatch):
 
     sent = datetime.fromisoformat("2026-11-27T09:06:00.186+00:00").timestamp()
     monkeypatch.setattr(bot_loop.time, "time", lambda: sent + 5)
-    assert _loop().can_defer_mutation_safety_stop(
-        "WALLET_EFFECT_SUBMITTED_UNRECONCILED"
-    ) is True
+    assert (
+        _loop().can_defer_mutation_safety_stop("WALLET_EFFECT_SUBMITTED_UNRECONCILED")
+        is True
+    )
 
 
 def test_gate_keeps_wallet_effect_reason_codes():

@@ -11,14 +11,18 @@ _REFUSED = {
 
 
 def _blockers(monkeypatch, rows):
-    monkeypatch.setattr(database, "get_unresolved_offer_operation_blockers", lambda: rows)
+    monkeypatch.setattr(
+        database, "get_unresolved_offer_operation_blockers", lambda: rows
+    )
 
 
 def test_combine_refused_while_a_cancel_is_prepared_is_a_deferral(monkeypatch):
     # Live 2026-11-25 20:13, 20:22, 20:31: each top-up pool rebuild combine
     # landed within 0.2s of an old offer's cancel being prepared, was refused
     # by the safety gate as designed, and logged two WARNINGs.
-    _blockers(monkeypatch, [{"operation_id": "cancel:" + "a" * 64, "outcome": "PREPARED"}])
+    _blockers(
+        monkeypatch, [{"operation_id": "cancel:" + "a" * 64, "outcome": "PREPARED"}]
+    )
 
     level, event, _msg = coin_manager._combine_failure_log("XCH-extreme", _REFUSED)
 
@@ -28,7 +32,12 @@ def test_combine_refused_while_a_cancel_is_prepared_is_a_deferral(monkeypatch):
 def test_combine_refused_while_a_cancel_confirms_is_a_deferral(monkeypatch):
     _blockers(
         monkeypatch,
-        [{"operation_id": "cancel:" + "b" * 64, "outcome": "CANCEL_SUBMITTED_UNCONFIRMED"}],
+        [
+            {
+                "operation_id": "cancel:" + "b" * 64,
+                "outcome": "CANCEL_SUBMITTED_UNCONFIRMED",
+            }
+        ],
     )
 
     level, _event, _msg = coin_manager._combine_failure_log("XCH-extreme", _REFUSED)

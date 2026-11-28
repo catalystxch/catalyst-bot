@@ -11028,7 +11028,9 @@ def _acquire_wallet_effect_process_authority(
         return state
     except Exception as exc:
         _log_wallet_effect_claim_refused(
-            operation_id, "process_authority_error", type(exc).__name__ + ": " + str(exc)[:160]
+            operation_id,
+            "process_authority_error",
+            type(exc).__name__ + ": " + str(exc)[:160],
         )
         if permit is not None:
             try:
@@ -11109,7 +11111,11 @@ def _log_wallet_effect_claim_refused(
         slog(
             "WALLET_EFFECT",
             f"claim refused: {reason}",
-            {"operation_id": str(operation_id)[:96], "reason": reason, "detail": detail},
+            {
+                "operation_id": str(operation_id)[:96],
+                "reason": reason,
+                "detail": detail,
+            },
             level="warn",
         )
     except Exception:
@@ -11149,7 +11155,9 @@ def claim_wallet_effect(
     when = _stability_timestamp_or_now(claimed_at, "claimed_at")
     process_authority = _acquire_wallet_effect_process_authority(safe_operation)
     if process_authority is None:
-        _log_wallet_effect_claim_refused(safe_operation, "process_authority_unavailable")
+        _log_wallet_effect_claim_refused(
+            safe_operation, "process_authority_unavailable"
+        )
         return None
     conn = _stability_connection()
     retained = False
@@ -25127,8 +25135,10 @@ def finalize_unsent_claimed_cancel_at_startup(
         lease = conn.execute(
             "SELECT active, expires_at FROM runtime_mutation_lease WHERE singleton_id=1"
         ).fetchone()
-        if lease is not None and int(lease["active"] or 0) == 1 and (
-            lease["expires_at"] and str(lease["expires_at"]) > now
+        if (
+            lease is not None
+            and int(lease["active"] or 0) == 1
+            and (lease["expires_at"] and str(lease["expires_at"]) > now)
         ):
             raise ValueError("unsent cancel recovery requires no live runtime lease")
         latch = conn.execute(
@@ -25443,7 +25453,8 @@ def resolve_cancel_superseded_by_terminal(operation_id: str) -> Dict[str, Any]:
             len(events) != 2
             or events[0]["phase"] != "PREPARED"
             or events[1]["phase"] != "FINALIZED"
-            or events[1]["outcome"] not in {"CANCEL_SUBMITTED_UNCONFIRMED", "CANCEL_UNKNOWN"}
+            or events[1]["outcome"]
+            not in {"CANCEL_SUBMITTED_UNCONFIRMED", "CANCEL_UNKNOWN"}
             or events[1]["blocks_mutation"] != 1
         ):
             conn.commit()
@@ -34658,8 +34669,10 @@ def count_ready_publication_outbox(publisher: str) -> int:
     safe_publisher = _required_stability_text(publisher, "publisher")
     if safe_publisher not in {"dexie", "splash"}:
         raise ValueError("publisher is not canonical")
-    now = datetime.now(timezone.utc).isoformat(timespec="microseconds").replace(
-        "+00:00", "Z"
+    now = (
+        datetime.now(timezone.utc)
+        .isoformat(timespec="microseconds")
+        .replace("+00:00", "Z")
     )
     row = (
         get_connection()

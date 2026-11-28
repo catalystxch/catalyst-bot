@@ -621,9 +621,7 @@ class CoinManagerTopupFailClosedTests(unittest.TestCase):
                     },
                 ],
             ),
-            patch.object(
-                manager, "_confirm_runtime_topup_prep", return_value=False
-            ),
+            patch.object(manager, "_confirm_runtime_topup_prep", return_value=False),
             patch.object(coin_manager, "log_event"),
             patch.object(coin_manager.time, "sleep", return_value=None),
         ):

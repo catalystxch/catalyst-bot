@@ -422,9 +422,9 @@ def test_post_effect_observer_receives_journal_bound_constructed_additions(
     ):
         _submit(active_worker)
     assert len(observed) == 1
-    assert isinstance(
-        observed[0].get("constructed_outputs_json"), str
-    ), "worker lost exact additions bound by fee service"
+    assert isinstance(observed[0].get("constructed_outputs_json"), str), (
+        "worker lost exact additions bound by fee service"
+    )
     assert observed[0]["outcome"] == "SUBMITTED_UNKNOWN"
     plan = active_worker["priced"]["pricing"]["plan"]
     assert [

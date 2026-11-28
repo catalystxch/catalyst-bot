@@ -1536,7 +1536,9 @@ def _restart_catalyst_from_diagnostics() -> None:
             and owner_pid != os.getpid()
             and _process_is_catalyst(owner_pid)
         ):
-            print(f"  Closing the running CATalyst (process {owner_pid})...", flush=True)
+            print(
+                f"  Closing the running CATalyst (process {owner_pid})...", flush=True
+            )
             _terminate_process_tree(owner_pid)
         env = dict(os.environ)
         env[_RESTARTED_FROM_DIAGNOSTICS_ENV] = "1"
@@ -2138,7 +2140,9 @@ def _initialize_startup_ownership(*, initialize_storage: bool = True) -> dict:
             import json as _json
 
             latched_cancel = False
-            for _op in _json.loads(latch_now.get("blocking_operation_ids_json") or "[]"):
+            for _op in _json.loads(
+                latch_now.get("blocking_operation_ids_json") or "[]"
+            ):
                 if type(_op) is str and _op.startswith("cancel:"):
                     latched_cancel = True
                     try:
@@ -2265,9 +2269,7 @@ def _startup_lease_owner_proven_dead() -> bool:
         owner_pid = int(lease.get("owner_pid") or 0)
         if not bool(lease.get("active")) or owner_pid <= 0 or owner_pid == os.getpid():
             return False
-        return (
-            pid_liveness(owner_pid, str(lease.get("owner_host") or "")) is False
-        )
+        return pid_liveness(owner_pid, str(lease.get("owner_host") or "")) is False
     except Exception:
         return False
 

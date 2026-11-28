@@ -848,8 +848,8 @@ class ProbeAnchorTests(unittest.TestCase):
             "xch": {"inner": 0, "mid": 0, "outer": 0, "extreme": 0},
             "cat": {"inner": 0, "mid": 0, "outer": 0, "extreme": 0},
         }
-        loop.offer_manager.get_suspended_slot_count = (
-            lambda side: 2 if side == "sell" else 0
+        loop.offer_manager.get_suspended_slot_count = lambda side: (
+            2 if side == "sell" else 0
         )
         full = fake_config.cfg.MAX_ACTIVE_SELL_OFFERS
 
@@ -864,8 +864,8 @@ class ProbeAnchorTests(unittest.TestCase):
 
     def test_suspended_empty_slots_still_lower_the_target(self):
         loop = bot_loop.BotLoop()
-        loop.offer_manager.get_suspended_slot_count = (
-            lambda side: 2 if side == "sell" else 0
+        loop.offer_manager.get_suspended_slot_count = lambda side: (
+            2 if side == "sell" else 0
         )
         full = fake_config.cfg.MAX_ACTIVE_SELL_OFFERS
 

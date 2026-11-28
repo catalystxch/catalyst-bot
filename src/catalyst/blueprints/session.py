@@ -23,7 +23,9 @@ def api_session_fresh_start():
     body = request.get_json(silent=True)
     if body is None:
         body = {}
-    keep_fill_history = body.get("keep_fill_history", False) if type(body) is dict else None
+    keep_fill_history = (
+        body.get("keep_fill_history", False) if type(body) is dict else None
+    )
     if (
         type(body) is not dict
         or set(body) - {"keep_fill_history"}

@@ -2147,9 +2147,7 @@ def _confirmed_sage_bulk_cancel_evidence(
     prepared_evidence = json.loads(
         [
             event
-            for event in database.get_offer_operation_events(
-                f"cancel:{trade_ids[0]}"
-            )
+            for event in database.get_offer_operation_events(f"cancel:{trade_ids[0]}")
             if event["phase"] == "PREPARED"
         ][-1]["evidence_json"]
     )
@@ -6441,18 +6439,24 @@ def test_submitted_cancel_overtaken_by_a_proven_fill_is_closed(isolated_database
         intent_id=INTENT_ID,
         attempt=1,
         wallet_identity_json={"snapshot_sha256": "b" * 64},
-        evidence_json={"trade_id": TRADE_ID, "effect_claim_protocol": "durable_cohort_claim_v1"},
+        evidence_json={
+            "trade_id": TRADE_ID,
+            "effect_claim_protocol": "durable_cohort_claim_v1",
+        },
         prepared_at=AT,
     )
     # Not terminal yet: refuse.
-    assert database.resolve_cancel_superseded_by_terminal(OPERATION_ID)["resolved"] is False
+    assert (
+        database.resolve_cancel_superseded_by_terminal(OPERATION_ID)["resolved"]
+        is False
+    )
 
 
 def test_resolver_refuses_a_cancel_that_is_not_submitted(isolated_database):
     assert (
-        database.resolve_cancel_superseded_by_terminal(OPERATION_ID)["resolved"] is False
+        database.resolve_cancel_superseded_by_terminal(OPERATION_ID)["resolved"]
+        is False
     )
-
 
 
 SAGE_CANCEL_V2 = "sage_native_cancel_offers_zero_plus_fees_v2"
