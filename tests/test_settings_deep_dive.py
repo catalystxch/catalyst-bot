@@ -437,3 +437,71 @@ def test_sticky_toast_message_cannot_block_setup_controls():
     assert close_rule is not None
     assert "pointer-events: none" in toast_rule.group("body")
     assert "pointer-events: auto" in close_rule.group("body")
+
+
+def test_config_get_returns_pending_restart_values():
+    # Live 2026-11-28 07:09: a Setup save while running went to .env only,
+    # but GET /api/config kept returning the running values, so reopening
+    # Setup showed Balanced and saving again would overwrite the pending
+    # Aggressive plan.
+    sys.path.insert(0, str(ROOT))
+    api_server = pytest.importorskip("api_server")
+
+    api_server.app.testing = True
+    client = api_server.app.test_client()
+    api_server._rate_limit_log.clear()
+
+    fake_cfg = MagicMock()
+    fake_cfg.to_dict.return_value = {
+        "SPREAD_BPS": 2580,
+        "BUY_INNER_SIZE_XCH": "0.5493",
+        "MARKET_RISK_PRESET": "balanced",
+        "AUTO_REQUOTE": True,
+        "LOOP_SECONDS": 45,
+    }
+    fake_cfg.pending_restart_values.return_value = {
+        "SPREAD_BPS": "1920",
+        "BUY_INNER_SIZE_XCH": "0.5467",
+        "MARKET_RISK_PRESET": "aggressive",
+        "AUTO_REQUOTE": "false",
+    }
+
+    with patch.object(api_server, "cfg", fake_cfg):
+        resp = client.get(
+            "/api/config",
+            headers={"X-Bot-Local-Token": api_server._LOCAL_API_TOKEN},
+            environ_base={"REMOTE_ADDR": "127.0.0.1"},
+        )
+
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert body["SPREAD_BPS"] == 1920
+    assert body["BUY_INNER_SIZE_XCH"] == "0.5467"
+    assert body["MARKET_RISK_PRESET"] == "aggressive"
+    assert body["AUTO_REQUOTE"] is False
+    assert body["LOOP_SECONDS"] == 45
+    assert body["pending_restart_keys"] == [
+        "AUTO_REQUOTE",
+        "BUY_INNER_SIZE_XCH",
+        "MARKET_RISK_PRESET",
+        "SPREAD_BPS",
+    ]
+
+
+def test_pending_restart_values_read_disk_and_skip_secrets(tmp_path, monkeypatch):
+    sys.path.insert(0, str(ROOT))
+    config = pytest.importorskip("config")
+    env = tmp_path / ".env"
+    env.write_text(
+        "SPREAD_BPS='1920'\nSAGE_FINGERPRINT='123'\nLOOP_SECONDS='45'\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(config, "_ENV_PATH", str(env))
+    monkeypatch.setattr(
+        config.cfg, "_pending_restart_keys", {"SPREAD_BPS", "SAGE_FINGERPRINT"}
+    )
+
+    assert config.cfg.pending_restart_values() == {"SPREAD_BPS": "1920"}
+
+    monkeypatch.setattr(config.cfg, "_pending_restart_keys", set())
+    assert config.cfg.pending_restart_values() == {}

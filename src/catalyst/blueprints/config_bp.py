@@ -357,9 +357,42 @@ def _with_coherent_trade_bounds(data: dict, current_cfg) -> dict:
 
 @bp.route("/api/config")
 def api_config_get():
-    """Get all configuration (excludes secrets)."""
+    """Get all configuration (excludes secrets).
+
+    Setup saves made while the bot runs are written to .env only and apply
+    on the next restart. They are returned here in place of the running
+    values, listed in ``pending_restart_keys``, so the Setup form shows what
+    was saved: reloading the form from the running values and saving again
+    silently overwrote the pending changes (live 2026-11-28 07:09).
+    """
     cfg = api_server.cfg
-    return jsonify(cfg.to_dict())
+    result = cfg.to_dict()
+    pending_reader = getattr(cfg, "pending_restart_values", None)
+    pending = pending_reader() if callable(pending_reader) else {}
+    if not isinstance(pending, dict):
+        pending = {}
+    for key, raw in pending.items():
+        result[key] = _coerce_like(result.get(key), raw)
+    result["pending_restart_keys"] = sorted(pending)
+    return jsonify(result)
+
+
+def _coerce_like(current, raw: str):
+    """Give a pending .env string the JSON type the running value has."""
+    text = str(raw).strip().strip("'\"")
+    if isinstance(current, bool):
+        return text.lower() in ("true", "1", "yes", "on")
+    if isinstance(current, int):
+        try:
+            return int(text)
+        except ValueError:
+            return text
+    if isinstance(current, float):
+        try:
+            return float(text)
+        except ValueError:
+            return text
+    return text
 
 
 @bp.route("/api/fees/status")

@@ -10994,7 +10994,7 @@
                                 <label id="riskProfileBtn_aggressive" style="flex:1; cursor:pointer; padding:8px 4px; text-align:center; font-size:0.82em; background:rgba(255,255,255,0.04); transition:background 0.2s;">
                                     <input type="radio" name="riskProfile" value="aggressive" style="display:none;" onchange="onRiskProfileChange()">
                                     <span style="display:block; font-weight:600; color:var(--orange-400);">Aggressive</span>
-                                    <span style="display:block; font-size:0.78em; opacity:0.65; margin-top:2px;">larger · more risk</span>
+                                    <span style="display:block; font-size:0.78em; opacity:0.65; margin-top:2px;">tighter · more risk</span>
                                 </label>
                             </div>
                         </div>
@@ -16376,21 +16376,33 @@
                 const slider = document.getElementById('lcSpreadSlider');
                 slider.min = minBps;
                 slider.max = maxBps;
-                slider.value = baseBps;
                 _lcSpreadAppliedBps = baseBps;
-                document.getElementById('lcSpreadVal').textContent = (baseBps / 100).toFixed(1) + '%';
-                lcUpdateSpreadPreview(baseBps);
-                lcMarkSpreadDirty(false, '');
+                // A move the operator has not applied yet survives the
+                // periodic refresh (live 2026-11-28 07:02: a 20% move was
+                // reset to 25.8% before Apply, and Apply then did nothing).
+                if (_lcSpreadDirty || _lcApplying) {
+                    lcMarkSpreadDirty(parseInt(slider.value, 10) !== baseBps);
+                } else {
+                    slider.value = baseBps;
+                    document.getElementById('lcSpreadVal').textContent = (baseBps / 100).toFixed(1) + '%';
+                    lcUpdateSpreadPreview(baseBps);
+                    lcMarkSpreadDirty(false, '');
+                }
             }
 
             // Skew slider
             if (s.inventory) {
                 const intensity = parseFloat(s.inventory.skew_intensity) || 0;
                 const raw = Math.round(intensity * 100);
-                document.getElementById('lcSkewSlider').value = raw;
+                const skewSlider = document.getElementById('lcSkewSlider');
                 _lcSkewAppliedRaw = raw;
-                document.getElementById('lcSkewVal').textContent = intensity.toFixed(2);
-                lcMarkSkewDirty(false, '');
+                if (_lcSkewDirty || _lcApplying) {
+                    lcMarkSkewDirty(parseInt(skewSlider.value, 10) !== raw);
+                } else {
+                    skewSlider.value = raw;
+                    document.getElementById('lcSkewVal').textContent = intensity.toFixed(2);
+                    lcMarkSkewDirty(false, '');
+                }
             }
 
             // Inventory position from performance data
@@ -35402,9 +35414,18 @@
             };
             config = normalizeConfigForLiquidityMode(config);
 
-            const activeOffers = (bot_state && bot_state.offers)
-                ? (bot_state.offers.buy_count || 0) + (bot_state.offers.sell_count || 0)
-                : 0;
+            // bot_state.offers carries the live lists (buy/sell arrays), not
+            // counts; reading only *_count saw 0 with 100 live offers and sent
+            // a running-bot save into Coin Prep with a false "Re-preparation
+            // Required" (live 2026-11-28 07:09).
+            const _savedOffers = (bot_state && bot_state.offers) || {};
+            const activeOffers =
+                (Array.isArray(_savedOffers.buy)
+                    ? _savedOffers.buy.length
+                    : Math.max(0, Number(_savedOffers.buy_count) || 0))
+                + (Array.isArray(_savedOffers.sell)
+                    ? _savedOffers.sell.length
+                    : Math.max(0, Number(_savedOffers.sell_count) || 0));
             const shouldPreopenCoinPrepLoading = activeOffers === 0;
             let preopenedCoinPrepLoading = false;
 

@@ -223,6 +223,24 @@ def _bool(key: str, default: bool = False) -> bool:
     return val in ("true", "1", "yes", "on")
 
 
+# Wallet credentials and paths never leave the process through the API.
+_TO_DICT_EXCLUDED = frozenset(
+    {
+        "CHIA_WALLET_CERT",
+        "CHIA_WALLET_KEY",
+        "WALLET_FINGERPRINT",
+        "SPACESCAN_API_KEY",
+        "SAGE_CERT_PATH",
+        "SAGE_KEY_PATH",
+        "SAGE_FINGERPRINT",
+        "SAGE_EXE_PATH",
+        "SAGE_DATA_DIR",
+        "FULL_NODE_CERT_PATH",
+        "FULL_NODE_KEY_PATH",
+    }
+)
+
+
 class Config:
     """Typed configuration with hot-reload support.
 
@@ -272,6 +290,27 @@ class Config:
         """Return whether disk-only Setup saves need a bot restart/reload."""
         with self._lock:
             return bool(self._pending_restart_changes)
+
+    def pending_restart_values(self) -> dict:
+        """Disk values of Setup saves that wait for the next bot restart.
+
+        ``{env_key: raw .env string}`` for every key saved through
+        ``update_persisted`` since the last reload; secrets are never
+        included.
+        """
+        with self._lock:
+            keys = set(getattr(self, "_pending_restart_keys", set()) or set())
+            if not keys:
+                return {}
+            try:
+                disk_values = dotenv_values(_ENV_PATH)
+            except Exception:
+                return {}
+        return {
+            key: str(disk_values[key])
+            for key in sorted(keys)
+            if key not in _TO_DICT_EXCLUDED and disk_values.get(key) is not None
+        }
 
     def sage_connection_settings(self) -> tuple[str, str, str, str]:
         """Return the typed Sage RPC and TLS settings used by its adapter."""
@@ -1867,19 +1906,7 @@ class Config:
 
         Excludes sensitive wallet credentials.
         """
-        excluded = {
-            "CHIA_WALLET_CERT",
-            "CHIA_WALLET_KEY",
-            "WALLET_FINGERPRINT",
-            "SPACESCAN_API_KEY",
-            "SAGE_CERT_PATH",
-            "SAGE_KEY_PATH",
-            "SAGE_FINGERPRINT",
-            "SAGE_EXE_PATH",
-            "SAGE_DATA_DIR",
-            "FULL_NODE_CERT_PATH",
-            "FULL_NODE_KEY_PATH",
-        }
+        excluded = _TO_DICT_EXCLUDED
         result = {}
         for key, value in self.__dict__.items():
             if key.startswith("_") or key in excluded:

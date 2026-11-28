@@ -1478,3 +1478,36 @@ def test_recovery_resolution_requires_deliberate_fresh_budget_review(
         call["method"] == "GET" or call["path"].endswith("/fee-preview")
         for call in calls
     ), calls
+
+
+def test_saving_with_live_offers_does_not_open_coin_prep(page):
+    # Live 2026-11-28 07:09: bot_state.offers holds buy/sell lists, not
+    # counts, so a running-bot save saw 0 offers and opened Coin Prep with a
+    # false "Re-preparation Required" (the 100 prepared coins were locked).
+    _open_gui(page)
+    result = page.evaluate(
+        """async () => {
+            bot_state = {
+                running: true,
+                offers: {buy: Array(50).fill({}), sell: Array(50).fill({}), history: []},
+            };
+            const calls = {loading: 0, check: 0};
+            window.showCoinPrepConfirmLoading = () => { calls.loading += 1; };
+            window.checkIfCoinPrepNeeded = () => { calls.check += 1; };
+            window.showStyledConfirm = async () => true;
+            window.apiFetch = async (path) => {
+                const p = String(path);
+                if (p.endsWith('/settings/validate')) {
+                    return new Response(JSON.stringify({valid: true, errors: [], warnings: []}), {status: 200});
+                }
+                if (p.endsWith('/config')) {
+                    return new Response(JSON.stringify({success: true}), {status: 200});
+                }
+                return new Response(JSON.stringify({}), {status: 200});
+            };
+            try { await saveConfig(); } catch (e) { calls.error = String(e); }
+            return calls;
+        }"""
+    )
+    assert result["loading"] == 0
+    assert result["check"] == 0
