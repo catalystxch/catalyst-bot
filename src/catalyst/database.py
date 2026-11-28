@@ -7140,6 +7140,15 @@ def _upgrade_legacy_fee_ledger_schema(conn: sqlite3.Connection) -> None:
         raise
 
 
+class UnsupportedSchemaError(RuntimeError):
+    """The data file holds a schema object this build cannot upgrade.
+
+    Raised when a guard trigger matches neither the current definition nor a
+    known legacy one, which happens when the profile was last opened by a
+    newer or unreleased CATalyst build.
+    """
+
+
 def _upgrade_fee_session_generation_guard(conn: sqlite3.Connection) -> None:
     """Replace only the known generation-one guard after completion schema exists."""
 
@@ -7170,7 +7179,7 @@ def _upgrade_fee_session_generation_guard(conn: sqlite3.Connection) -> None:
     BEGIN SELECT RAISE(ABORT, 'fee session completion evidence required'); END
     """
     if _normalized_schema_sql(actual_sql) != _normalized_schema_sql(legacy_sql):
-        raise RuntimeError("fee session generation guard has unknown schema")
+        raise UnsupportedSchemaError("fee session generation guard has unknown schema")
     conn.execute("DROP TRIGGER coin_prep_fee_sessions_generation_guard")
     conn.execute(expected_sql)
 
@@ -7242,7 +7251,7 @@ def _upgrade_fee_outcome_journal_guard(conn: sqlite3.Connection) -> None:
     END
     """
     if _normalized_schema_sql(actual_sql) != _normalized_schema_sql(legacy_sql):
-        raise RuntimeError("fee outcome journal guard has unknown schema")
+        raise UnsupportedSchemaError("fee outcome journal guard has unknown schema")
     conn.execute("DROP TRIGGER approved_fee_outcomes_journal_guard")
     conn.execute(expected_sql)
 

@@ -12587,6 +12587,7 @@
                         <div class="v4-modal-panel-copy">
                             <strong>Dexie offer book only</strong> - CATalyst prices from the Dexie offer book only. The old AMM pricing and arbitrage features are retired; Splash is optional and off by default.<br>
                             <strong>Close the Gap is back</strong> - An optional test in Settings &gt; Live. Pick a duration and the bot slowly walks its innermost offers in from the outside Dexie bid and ask towards the target spread. A fill on an inner offer pauses both sides until you resume; Stop returns the inner offers to the edge.<br>
+                            <strong>Clearer startup safety screen</strong> - If CATalyst cannot start, the screen says why, startup errors go to crash.log, and Start fresh can set an unreadable data folder aside as a dated backup.<br>
                             <strong>Restart Sage</strong> - If Sage stops responding, the Restart Sage button by the wallet badge closes and reopens it and signs back in to the same wallet.<br>
                             <strong>Steadier cancels and settings</strong> - Retried cancels go out together in one Sage bulk transaction, and settings changed while the bot runs are kept.<br>
                             <strong>Coin Prep batching</strong> - Every batch stays under the mempool cost limit, and a fragmented CAT wallet can be prepared over several batches.<br>
@@ -13091,6 +13092,9 @@
 
                     <h4 style="color: var(--status-warning); margin-bottom: 4px;">Logs show RPC errors</h4>
                     <p>The Sage RPC is not responding cleanly. Make sure Sage is open, the selected wallet fingerprint is loaded, and the app has not fallen into a watch-only or degraded wallet state. After repeated RPC timeouts, stop the bot and use Restart Sage next to the wallet badge. If that does not help, restart CATalyst.</p>
+
+                    <h4 style="color: var(--status-warning); margin-bottom: 4px;">"CATalyst could not start normally"</h4>
+                    <p>This startup safety screen appears instead of the app when a safety check fails. Trading stays paused and the screen does not change any offer or coin. It shows what happened, what to do and a safety code to include in a bug report; startup errors are also written to <code>crash.log</code> in your CATalyst data folder. If the data folder cannot be opened, for example because a newer or test version of CATalyst last used it, <strong>Start fresh</strong> renames the folder to a dated backup (nothing is deleted) and opens CATalyst with a new profile. It is not offered while a wallet action is still waiting for confirmation.</p>
 
                     <h4 style="color: var(--status-warning); margin-bottom: 4px;">Mass disappearance warning</h4>
                     <p>The bot detected many offers vanishing at once. It requires 3 confirmations before treating them as fills (safety feature). This can happen during wallet restarts or network issues.</p>
