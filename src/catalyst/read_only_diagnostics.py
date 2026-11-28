@@ -713,6 +713,28 @@ def merge_startup_denial(
     return merged
 
 
+# Startup failures where moving the data folder aside is a safe way out.
+# Never offered while a wallet action is unconfirmed or the database itself
+# needs repair: those must be settled against the existing records.
+FRESH_PROFILE_REASONS = frozenset(
+    {"DATABASE_SCHEMA_UNSUPPORTED", "STARTUP_INITIALIZATION_FAILED"}
+)
+
+
+def fresh_profile_allowed(status: dict[str, Any]) -> bool:
+    """True when the page may offer, and the server may honour, Start fresh."""
+
+    if not isinstance(status, dict) or status.get("allowed") is not False:
+        return False
+    if status.get("reason_code") not in FRESH_PROFILE_REASONS:
+        return False
+    lease = status.get("lease")
+    if isinstance(lease, dict) and lease.get("active") is True:
+        # Another CATalyst may still own this folder.
+        return lease.get("owner_alive") is False
+    return True
+
+
 _DIAGNOSTICS_HTML = b"""<!doctype html>
 <html lang="en">
 <head>
@@ -755,14 +777,18 @@ _DIAGNOSTICS_HTML = b"""<!doctype html>
     </dl>
     <div class="actions">
       <button type="button" id="restart" hidden>Restart CATalyst</button>
+      <button type="button" id="fresh" class="secondary" hidden>Start fresh</button>
       <button type="button" id="retry" class="secondary">Check again</button>
     </div>
     <p id="status" role="status"></p>
+    <p id="freshNote" hidden>Start fresh renames your current CATalyst data folder to a dated backup next to it (nothing is deleted) and opens CATalyst with a new, empty profile. You then connect your wallet again. Offers already in your wallet stay there; check them in Sage.</p>
+    <p id="logNote" hidden>Details of the error are in <code>crash.log</code> in your CATalyst data folder.</p>
     <small>This page is served locally by CATalyst's read-only diagnostics mode.</small>
   </main>
   <script>
     const RESTART_TOKEN = '__CATALYST_RESTART_TOKEN__';
     const RESTART_ENABLED = RESTART_TOKEN.length > 0 && RESTART_TOKEN.indexOf('CATALYST_RESTART') === -1;
+    const FRESH_ENABLED = RESTART_ENABLED && '__CATALYST_FRESH_ENABLED__' === 'yes';
     const setText = (id, value) => {
       document.getElementById(id).textContent = value;
     };
@@ -771,6 +797,7 @@ _DIAGNOSTICS_HTML = b"""<!doctype html>
       DATABASE_RECOVERY_REQUIRED: "CATalyst's data file needs repair before it can open.",
       DATABASE_INTEGRITY_FAILED: "CATalyst's data file failed its integrity check.",
       STARTUP_INITIALIZATION_FAILED: 'CATalyst hit an error while starting up.',
+      DATABASE_SCHEMA_UNSUPPORTED: 'Your CATalyst data folder was last used by a newer or test version of CATalyst, and this version cannot open it.',
       DURABLE_STATE_UNAVAILABLE: 'CATalyst could not read its safety records.',
     };
     let otherRunning = false;
@@ -785,6 +812,7 @@ _DIAGNOSTICS_HTML = b"""<!doctype html>
         otherRunning = lease.active === true && lease.owner_alive === true;
         const staleOwner = lease.active === true && lease.owner_alive === false;
         const restart = document.getElementById('restart');
+        const offerFresh = FRESH_ENABLED && payload.fresh_profile_allowed === true;
         if (otherRunning) {
           const pid = lease.owner_pid ? ' (process ' + lease.owner_pid + ')' : '';
           setText('title', 'CATalyst is already running');
@@ -800,14 +828,29 @@ _DIAGNOSTICS_HTML = b"""<!doctype html>
           setText('owner', 'The previous CATalyst process has already closed.');
           setText('action', 'Restart CATalyst. It clears the old session and checks any unfinished wallet actions.');
           restart.textContent = 'Restart CATalyst';
+        } else if (reason === 'DATABASE_SCHEMA_UNSUPPORTED') {
+          setText('title', 'CATalyst could not open your data');
+          setText('summary', REASONS[reason]);
+          setText('owner', 'No other CATalyst is running.');
+          setText('action', offerFresh
+            ? 'Press Start fresh to keep the old folder as a backup and begin again, or install the newer CATalyst version that last used this folder.'
+            : 'Install the newer CATalyst version that last used this folder.');
+          restart.textContent = 'Restart CATalyst';
         } else {
           setText('title', 'CATalyst could not start normally');
           setText('summary', REASONS[reason] || 'A startup safety check failed before the trading screen could open.');
           setText('owner', 'No other CATalyst is running.');
-          setText('action', 'Restart CATalyst. If this keeps happening, include the safety code in a bug report.');
+          setText('action', offerFresh
+            ? 'Restart CATalyst. If it keeps happening, press Start fresh to keep the old data folder as a backup and begin again, and include the safety code in a bug report.'
+            : 'Restart CATalyst. If this keeps happening, include the safety code in a bug report.');
           restart.textContent = 'Restart CATalyst';
         }
-        restart.hidden = !RESTART_ENABLED;
+        // Restarting cannot help when the data itself is from a newer build.
+        restart.hidden = !RESTART_ENABLED || (reason === 'DATABASE_SCHEMA_UNSUPPORTED' && offerFresh);
+        document.getElementById('fresh').className = restart.hidden ? '' : 'secondary';
+        document.getElementById('fresh').hidden = !offerFresh;
+        document.getElementById('freshNote').hidden = !offerFresh;
+        document.getElementById('logNote').hidden = !(reason === 'STARTUP_INITIALIZATION_FAILED' || reason === 'DATABASE_SCHEMA_UNSUPPORTED');
       } catch (_error) {
         setText('reason', 'DIAGNOSTICS_UNAVAILABLE');
         setText('owner', 'Unknown');
@@ -835,7 +878,28 @@ _DIAGNOSTICS_HTML = b"""<!doctype html>
         setText('status', 'Restart failed. Close this window and start CATalyst again.');
       }
     }
+    async function startFresh() {
+      if (!window.confirm('Start CATalyst with a fresh profile? Your current data folder is renamed to a dated backup (nothing is deleted) and you will need to connect your wallet again.')) {
+        return;
+      }
+      const button = document.getElementById('fresh');
+      button.disabled = true;
+      setText('status', 'Setting the old profile aside and restarting...');
+      try {
+        const response = await fetch('/api/diagnostics/start-fresh', {
+          method: 'POST',
+          cache: 'no-store',
+          headers: {'X-Catalyst-Restart-Token': RESTART_TOKEN},
+        });
+        if (!response.ok) throw new Error('fresh start refused');
+        setText('status', 'CATalyst is starting with a fresh profile. It opens in a new window in a few seconds; you can close this one.');
+      } catch (_error) {
+        button.disabled = false;
+        setText('status', 'Start fresh was refused. Press Check again, then try once more.');
+      }
+    }
     document.getElementById('retry').addEventListener('click', refresh);
+    document.getElementById('fresh').addEventListener('click', startFresh);
     document.getElementById('restart').addEventListener('click', restartApp);
     refresh();
   </script>
@@ -848,11 +912,13 @@ def _handler(
     database: Path,
     startup_denial: dict[str, Any] | None = None,
     restart_callback=None,
+    fresh_profile_callback=None,
 ):
     restart_token = secrets.token_urlsafe(32) if callable(restart_callback) else ""
+    fresh_enabled = bool(restart_token) and callable(fresh_profile_callback)
     page = _DIAGNOSTICS_HTML.replace(
         b"__CATALYST_RESTART_TOKEN__", restart_token.encode("ascii")
-    )
+    ).replace(b"__CATALYST_FRESH_ENABLED__", b"yes" if fresh_enabled else b"no")
     restart_started = threading.Event()
 
     class Handler(BaseHTTPRequestHandler):
@@ -897,7 +963,15 @@ def _handler(
                 safety = merge_startup_denial(
                     read_safety_status(database), startup_denial
                 )
-                self._json(200, {"success": True, "safety": safety})
+                self._json(
+                    200,
+                    {
+                        "success": True,
+                        "safety": safety,
+                        "fresh_profile_allowed": fresh_enabled
+                        and fresh_profile_allowed(safety),
+                    },
+                )
                 return
             self._locked()
 
@@ -928,10 +1002,11 @@ def _handler(
             return str(self.client_address[0]) in {"127.0.0.1", "::1"}
 
         def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
-            # The only write is the operator's explicit restart request. It
-            # never touches offers or coins: it closes a CATalyst process and
-            # launches a fresh one whose normal startup recovery decides what
-            # may run.
+            # The only writes are the operator's explicit restart and
+            # start-fresh requests. Neither touches offers or coins: restart
+            # closes a CATalyst process and launches a new one whose normal
+            # startup recovery decides what may run; start-fresh relaunches
+            # CATalyst so it renames the data folder to a backup first.
             request_path = self.path.partition("?")[0]
             if (
                 self.command == "POST"
@@ -946,6 +1021,31 @@ def _handler(
                 threading.Thread(
                     target=restart_callback,
                     name="DiagnosticsRestart",
+                    daemon=True,
+                ).start()
+                return
+            if (
+                self.command == "POST"
+                and request_path == "/api/diagnostics/start-fresh"
+                and fresh_enabled
+                and self._restart_request_is_authentic()
+            ):
+                safety = merge_startup_denial(
+                    read_safety_status(database), startup_denial
+                )
+                if not fresh_profile_allowed(safety):
+                    self._json(
+                        409, {"success": False, "reason": "FRESH_PROFILE_NOT_ALLOWED"}
+                    )
+                    return
+                if restart_started.is_set():
+                    self._json(409, {"success": False, "reason": "RESTART_IN_PROGRESS"})
+                    return
+                restart_started.set()
+                self._json(202, {"success": True, "status": "starting_fresh"})
+                threading.Thread(
+                    target=fresh_profile_callback,
+                    name="DiagnosticsFreshProfile",
                     daemon=True,
                 ).start()
                 return
@@ -979,6 +1079,7 @@ def serve(
     lifetime_seconds: float | None = None,
     startup_denial: dict[str, Any] | None = None,
     restart_callback=None,
+    fresh_profile_callback=None,
 ) -> None:
     if reservation is None:
         if port is None:
@@ -987,7 +1088,7 @@ def serve(
     target = Path(path) if path is not None else database_path()
     try:
         server = reservation.into_http_server(
-            _handler(target, startup_denial, restart_callback)
+            _handler(target, startup_denial, restart_callback, fresh_profile_callback)
         )
     except BaseException:
         reservation.release()

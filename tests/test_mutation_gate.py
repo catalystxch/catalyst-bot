@@ -9726,6 +9726,9 @@ def test_diagnostics_server_never_constructs_bot_or_acquires_lease(monkeypatch):
                 "ready_callback": None,
                 "lifetime_seconds": 300,
                 "restart_callback": desktop_app._restart_catalyst_from_diagnostics,
+                "fresh_profile_callback": (
+                    desktop_app._start_fresh_profile_from_diagnostics
+                ),
             },
         )
     ]

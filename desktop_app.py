@@ -1430,6 +1430,7 @@ def run_read_only_diagnostics_mode(
     if denial is not None:
         serve_kwargs["startup_denial"] = denial
     serve_kwargs["restart_callback"] = _restart_catalyst_from_diagnostics
+    serve_kwargs["fresh_profile_callback"] = _start_fresh_profile_from_diagnostics
     read_only_diagnostics.serve(**serve_kwargs)
 
 
@@ -1560,6 +1561,46 @@ def _restart_catalyst_from_diagnostics() -> None:
         print(f"  CATalyst restart failed: {exc}", flush=True)
         return
     # Give the HTTP response time to reach the page, then hand over.
+    time.sleep(1.0)
+    os._exit(0)
+
+
+def _start_fresh_profile_from_diagnostics() -> None:
+    """Relaunch CATalyst so it sets the current data folder aside first.
+
+    Runs only on the operator's explicit, token-authenticated request, and
+    only for startup failures the diagnostics server allows. This process
+    cannot rename the folder itself while it still has files open in it, so
+    the relaunched process waits for this one to exit, renames the folder to
+    a dated backup (nothing is deleted) and then starts with a new profile.
+    """
+
+    import subprocess
+
+    import read_only_diagnostics
+
+    try:
+        env = dict(os.environ)
+        env[_RESTARTED_FROM_DIAGNOSTICS_ENV] = "1"
+        env[_FRESH_PROFILE_FROM_PID_ENV] = str(os.getpid())
+        env[_FRESH_PROFILE_DIR_ENV] = str(read_only_diagnostics._data_directory())
+        kwargs = {
+            "cwd": os.getcwd(),
+            "env": env,
+            "stdin": subprocess.DEVNULL,
+            "close_fds": True,
+        }
+        if sys.platform == "win32":
+            kwargs["creationflags"] = getattr(
+                subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+            ) | getattr(subprocess, "DETACHED_PROCESS", 0)
+        else:
+            kwargs["start_new_session"] = True
+        subprocess.Popen(_relaunch_command(), **kwargs)
+        print("  Starting CATalyst with a fresh profile...", flush=True)
+    except Exception as exc:
+        print(f"  CATalyst fresh start failed: {exc}", flush=True)
+        return
     time.sleep(1.0)
     os._exit(0)
 
@@ -2420,11 +2461,20 @@ def _authorize_desktop_startup() -> bool:
             authorization
         )
         return False
-    except Exception:
+    except Exception as exc:
+        _record_startup_exception(exc)
+        reason_code = "STARTUP_INITIALIZATION_FAILED"
+        try:
+            from database import UnsupportedSchemaError
+
+            if isinstance(exc, UnsupportedSchemaError):
+                reason_code = "DATABASE_SCHEMA_UNSUPPORTED"
+        except Exception:
+            pass
         _startup_diagnostics_status = _diagnostics_status_from_authorization(
             {
                 "allowed": False,
-                "reason_code": "STARTUP_INITIALIZATION_FAILED",
+                "reason_code": reason_code,
                 "failed_check": "startup_initialization",
                 "blocker_counts": {},
             }
@@ -2432,6 +2482,119 @@ def _authorize_desktop_startup() -> bool:
         return False
     finally:
         arbiter.release()
+
+
+def _record_startup_exception(exc: BaseException) -> None:
+    """Write a startup failure's traceback to crash.log; never raises.
+
+    The diagnostics page only shows a bounded reason code, so this file is
+    where the operator (or a bug report) finds what actually went wrong.
+    """
+
+    import traceback
+
+    try:
+        from user_paths import crash_log_file
+
+        with open(crash_log_file(), "w", encoding="utf-8", errors="replace") as f:
+            f.write("CATalyst - Startup Failure Report\n")
+            f.write("=" * 50 + "\n")
+            f.write(f"Time:    {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+            f.write(f"Version: {APP_VERSION}\n")
+            f.write(f"Error:   {type(exc).__name__}: {exc}\n\n")
+            f.write(
+                "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+            )
+    except Exception:
+        pass
+    try:
+        from super_log import slog
+
+        slog(
+            "SAFETY",
+            "Startup initialization failed",
+            {"error": f"{type(exc).__name__}: {exc}"},
+            level="error",
+        )
+    except Exception:
+        pass
+
+
+_FRESH_PROFILE_FROM_PID_ENV = "CATALYST_FRESH_PROFILE_FROM_PID"
+_FRESH_PROFILE_DIR_ENV = "CATALYST_FRESH_PROFILE_DIR"
+
+
+def _fresh_profile_backup_path(data_dir: str) -> str:
+    """First unused '<data dir>-backup-YYYYMMDD-HHMMSS[-N]' sibling path."""
+
+    base = f"{os.path.normpath(data_dir)}-backup-{time.strftime('%Y%m%d-%H%M%S')}"
+    candidate = base
+    suffix = 2
+    while os.path.exists(candidate):
+        candidate = f"{base}-{suffix}"
+        suffix += 1
+    return candidate
+
+
+def _set_aside_profile_for_fresh_start(
+    data_dir: str, old_pid: int, timeout_seconds: float = 60.0
+) -> str | None:
+    """Wait for the old process, then rename its data folder to a backup.
+
+    Nothing is deleted. Returns the backup path, or None when the folder
+    could not be moved (normal startup then shows the safety page again).
+    """
+
+    import socket
+
+    from mutation_gate import pid_liveness
+
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        try:
+            if pid_liveness(int(old_pid), socket.gethostname()) is False:
+                break
+        except Exception:
+            break
+        time.sleep(0.25)
+    if not os.path.isdir(data_dir):
+        return None
+    while True:
+        backup = _fresh_profile_backup_path(data_dir)
+        try:
+            os.rename(data_dir, backup)
+            return backup
+        except OSError:
+            # Windows keeps a folder locked for a moment after its last
+            # handle closes (antivirus, search indexer). Retry until the
+            # deadline, then give up without touching anything.
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(0.5)
+
+
+def _consume_fresh_profile_request() -> None:
+    """Honour a 'Start fresh' handoff from the diagnostics page, once."""
+
+    old_pid = os.environ.pop(_FRESH_PROFILE_FROM_PID_ENV, "")
+    data_dir = os.environ.pop(_FRESH_PROFILE_DIR_ENV, "")
+    if not old_pid or not data_dir:
+        return
+    try:
+        pid = int(old_pid)
+    except ValueError:
+        return
+    import read_only_diagnostics
+
+    # Only ever move the folder this process would itself open.
+    expected = os.path.normcase(
+        os.path.normpath(str(read_only_diagnostics._data_directory()))
+    )
+    if os.path.normcase(os.path.normpath(data_dir)) != expected:
+        return
+    backup = _set_aside_profile_for_fresh_start(data_dir, pid)
+    if backup:
+        print(f"  Previous profile kept at: {backup}", flush=True)
 
 
 def _diagnostics_status_from_authorization(authorization) -> dict:
@@ -2505,6 +2668,10 @@ def main(argv=None):
     if not args.flask and not args.dev and not args.show_console:
         if _respawn_under_pythonw():
             return 0
+
+    # A 'Start fresh' request from the diagnostics page moves the old data
+    # folder aside before anything opens files in it.
+    _consume_fresh_profile_request()
 
     # Durable ownership outranks port and file-lock heuristics. This
     # stdlib-only preflight cannot create/migrate SQLite or import user_paths.
