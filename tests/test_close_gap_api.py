@@ -354,3 +354,15 @@ def test_state_live_prices_without_targets_and_read_failure(client, monkeypatch)
     monkeypatch.setattr(database, "get_open_offers", boom)
     body = _get(client, "/api/close-gap/state").get_json()
     assert body["success"] is True and body["inner_buy"] is None
+
+
+def test_unexpected_error_does_not_send_exception_text(client, monkeypatch):
+    def boom(_asset):
+        raise RuntimeError("secret internal detail")
+
+    monkeypatch.setattr(close_gap, "load_state", boom)
+    resp = _post(client, "/api/close-gap/stop")
+    assert resp.status_code == 500
+    body = resp.get_json()
+    assert body == {"success": False, "reason": "ERROR"}
+    assert "secret internal detail" not in resp.get_data(as_text=True)

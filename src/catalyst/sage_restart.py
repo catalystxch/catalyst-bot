@@ -228,6 +228,18 @@ def _wait_until(
 
 
 def _pid_alive(pid: int) -> bool:
+    # A child CATalyst launched stays a zombie until reaped, and os.kill(pid, 0)
+    # still succeeds for zombies, so reap it first when it is our own child.
+    wnohang = getattr(os, "WNOHANG", None)
+    if wnohang is not None:
+        try:
+            reaped_pid, _status = os.waitpid(pid, wnohang)
+            if reaped_pid == pid:
+                return False
+        except ChildProcessError:
+            pass
+        except OSError:
+            pass
     try:
         os.kill(pid, 0)
         return True

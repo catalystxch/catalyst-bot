@@ -44,6 +44,17 @@ def _refuse(reason: str, status: int = 200):
     return jsonify({"success": False, "reason": reason}), status
 
 
+def _internal_error(exc: Exception):
+    """Log the failure locally; never send exception text to the client."""
+    slog(
+        "CLOSE_GAP",
+        f"Close the Gap request failed: {type(exc).__name__}",
+        {"error": str(exc)},
+        level="error",
+    )
+    return jsonify({"success": False, "reason": "ERROR"}), 500
+
+
 def _audit(action: str, state) -> None:
     slog(
         "CLOSE_GAP",
@@ -159,7 +170,7 @@ def api_close_gap_start():
         _audit("start", state)
         return jsonify({"success": True, "state": _state_dict(state)})
     except Exception as exc:
-        return jsonify({"success": False, "reason": "ERROR", "error": str(exc)}), 500
+        return _internal_error(exc)
 
 
 @bp.route("/api/close-gap/resume", methods=["POST"])
@@ -177,7 +188,7 @@ def api_close_gap_resume():
         _audit("resume", state)
         return jsonify({"success": True, "state": _state_dict(state)})
     except Exception as exc:
-        return jsonify({"success": False, "reason": "ERROR", "error": str(exc)}), 500
+        return _internal_error(exc)
 
 
 @bp.route("/api/close-gap/stop", methods=["POST"])
@@ -190,7 +201,7 @@ def api_close_gap_stop():
         _audit("stop", state)
         return jsonify({"success": True, "state": _state_dict(state)})
     except Exception as exc:
-        return jsonify({"success": False, "reason": "ERROR", "error": str(exc)}), 500
+        return _internal_error(exc)
 
 
 @bp.route("/api/close-gap/state")
@@ -274,4 +285,4 @@ def api_close_gap_state():
             }
         )
     except Exception as exc:
-        return jsonify({"success": False, "reason": "ERROR", "error": str(exc)}), 500
+        return _internal_error(exc)

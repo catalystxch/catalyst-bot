@@ -427,3 +427,23 @@ def test_route_restarts_mocked_sage_end_to_end(harness, monkeypatch):
     assert [e[0] for e in harness.sage.events] == ["taskkill", "launch"]
     assert cleared == [True]
     assert harness.gate.active == set()
+
+
+@pytest.mark.skipif(not hasattr(__import__("os"), "WNOHANG"), reason="POSIX only")
+def test_pid_alive_reaps_an_exited_child_instead_of_seeing_a_zombie():
+    import subprocess
+    import sys as _sys
+    import time as _time
+
+    proc = subprocess.Popen([_sys.executable, "-c", "pass"])
+    pid = proc.pid
+    deadline = _time.monotonic() + 10
+    while sage_restart._pid_alive(pid) and _time.monotonic() < deadline:
+        _time.sleep(0.05)
+    assert sage_restart._pid_alive(pid) is False
+
+
+def test_pid_alive_is_true_for_a_running_process():
+    import os as _os
+
+    assert sage_restart._pid_alive(_os.getpid()) is True
