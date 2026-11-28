@@ -37026,8 +37026,13 @@ function closeCtgErrorModal() {
             } finally {
                 _coinPrepFeeConfirmBusy = false;
                 const confirmView = document.getElementById('coinPrepConfirmView');
-                if (confirmView && confirmView.style.display !== 'none' && _coinPrepFeePreview) {
-                    validateCoinPrepFeeMaximum();
+                if (confirmView && confirmView.style.display !== 'none') {
+                    // Still on the approval view: nothing started. Drop the
+                    // in-flight label ("Starting...") even if the button stays
+                    // disabled, e.g. the estimate expired while the history
+                    // choice was open (live 2026-11-28 06:39).
+                    if (btn) btn.textContent = _coinPrepConfirmReadyText;
+                    if (_coinPrepFeePreview) validateCoinPrepFeeMaximum();
                 }
             }
         }

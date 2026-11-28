@@ -555,7 +555,8 @@ def test_quote_expiring_during_history_choice_does_not_record_approval(page):
                 await refreshCoinPrepFeePreview({coin_multiplier: '1'});
                 await startCoinPrepFromModal();
                 return {calls: window.__feeCalls,
-                        disabled: document.getElementById('cpConfirmBtn').disabled};
+                        disabled: document.getElementById('cpConfirmBtn').disabled,
+                        label: document.getElementById('cpConfirmBtn').textContent};
             } finally {
                 Date.now = originalDateNow;
             }
@@ -564,6 +565,9 @@ def test_quote_expiring_during_history_choice_does_not_record_approval(page):
     )
     assert result["calls"] == ["/api/coin-prep/fee-preview"]
     assert result["disabled"] is True
+    # Nothing started: the button must not keep saying "Starting..." (live
+    # 2026-11-28 06:39 it stayed stuck there after the refusal).
+    assert "Starting" not in result["label"]
 
 
 def test_fee_endpoints_have_native_desktop_bridge_equivalence(page):
