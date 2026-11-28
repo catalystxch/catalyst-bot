@@ -601,7 +601,7 @@ def test_pnl_explains_v14_sage_only_fill_authority_truthfully():
         "Observed and Probable activity remains non-economic until Sage confirms it."
         in html
     )
-    assert "Exact external fill proof is unavailable in v1.4." in html
+    assert "Exact external fill proof is unavailable in this release." in html
     assert "until Sage or exact dual-chain evidence confirms it" not in html
 
 

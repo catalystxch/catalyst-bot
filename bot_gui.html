@@ -9296,7 +9296,7 @@
                                 <span id="walletTypeLabel">Sage</span>
                             </div>
                             <span id="sageNotRespondingHint" class="sage-not-responding" role="status" hidden>Sage is not responding — <button type="button" data-action="restart-sage">Restart Sage</button></span>
-                            <button type="button" id="restartSageBtn" class="sage-restart-btn" data-action="restart-sage" title="Close Sage and open it again with the same wallet. Stop the bot first.">↻ <span id="restartSageLabel">Restart Sage</span></button>
+                            <button type="button" id="restartSageBtn" class="sage-restart-btn" data-action="restart-sage" title="Closes Sage, opens it again and signs back in to the same wallet. Not available while the bot is running, Coin Prep is working or a wallet action is unfinished.">↻ <span id="restartSageLabel">Restart Sage</span></button>
                             <button type="button" id="fingerprintDisplay" aria-label="Change wallet fingerprint" onclick="showWalletPickerModal()" style="display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px; border-radius: 6px; font-family: var(--font-mono); font-size: var(--text-xs); font-weight: 600; background: rgba(148,163,184,0.1); color: var(--text-tertiary); border: 1px solid rgba(148,163,184,0.2); cursor: pointer; transition: all 0.2s;" onmouseover="this.style.borderColor='rgba(245,158,11,0.5)'; this.style.background='rgba(245,158,11,0.08)'" onmouseout="this.style.borderColor='rgba(148,163,184,0.2)'; this.style.background='rgba(148,163,184,0.1)'">🔑 <span id="fingerprintValue">—</span> <span class="cc-help">?<span class="cc-tooltip">Click to change your active wallet or fingerprint</span></span></button>
                         </div>
                     </div>
@@ -9921,7 +9921,7 @@
 
                 <div class="lc-manual-panel cg-panel" id="cgPanel">
                     <div class="cg-head">
-                        <div class="lc-slider-title">Close the Gap <span class="cc-help">?<span class="cc-tooltip">Narrows your inner offers towards the middle of the Dexie book, slowly, over the time you choose. Only the inner tier moves; the outer tiers stay where they are. A fill pauses it. Needs thin-market mode and Auto-Requote.</span></span></div>
+                        <div class="lc-slider-title">Close the Gap <span class="cc-help">?<span class="cc-tooltip">Slowly walks your innermost buy and sell offers in from the outside Dexie bid and ask towards the target spread, over the time you choose. Only the inner tier moves; the outer tiers stay where they are. Each step is capped. If an inner offer fills, both sides pause until you press Resume. Stop returns the inner offers to the edge. Needs the bot running with thin-market mode and Auto-Requote on.</span></span></div>
                         <span class="cg-chip" id="cgStatus">Off</span>
                     </div>
                     <div class="lc-slider-preview" style="text-align:left;">Narrows your inner offers towards the middle of the Dexie book.</div>
@@ -10129,7 +10129,7 @@
                         </div>
                     </div>
                 </div>
-                <div id="fillEvidenceActivity" class="panel-context-note">PnL and fill totals include Confirmed evidence only. Observed and Probable activity remains non-economic until Sage confirms it. Exact external fill proof is unavailable in v1.4.</div>
+                <div id="fillEvidenceActivity" class="panel-context-note">PnL and fill totals include Confirmed evidence only. Observed and Probable activity remains non-economic until Sage confirms it. Exact external fill proof is unavailable in this release.</div>
 
                 <div class="pnl-terms-panel" aria-label="PnL summary">
                     <div class="pnl-term">
@@ -11193,7 +11193,7 @@
                         </div>
                         <div style="background: rgba(59,130,246,0.08); border: 1px solid rgba(59,130,246,0.22); border-radius: 8px; padding: 10px; margin-bottom: 8px;">
                             <div style="font-size: 0.85em; font-weight: 600;">Offer-book confidence thresholds are derived automatically</div>
-                            <div class="v4-settings-hint">Smart Settings derives minimum attributable depth, movement persistence, churn, manipulation, and profitability limits from the selected risk preset. They are visible in Market Intel and intentionally read-only in v1.4.</div>
+                            <div class="v4-settings-hint">Smart Settings derives minimum attributable depth, movement persistence, churn, manipulation, and profitability limits from the selected risk preset. They are visible in Market Intel and intentionally read-only in this release.</div>
                             <input type="hidden" id="configTibetShockCancelPct" value="0">
                             <input type="hidden" id="configArbThreshold" value="0">
                         </div>
@@ -11638,7 +11638,7 @@
                             </div>
                         </div>
                         <div class="mode-hide-on-two-sided" hidden style="display: none; margin-bottom: 10px; padding: 8px 12px; background: rgba(100,116,139,0.08); border: 1px solid rgba(100,116,139,0.2); border-radius: 6px; font-size: 0.82em; color: var(--text-tertiary); line-height: 1.5;">
-                            <strong>Legacy opportunity probes retired</strong> — v1.4 uses attributable offer-book confidence and does not prepare or launch the former AMM probe pool.
+                            <strong>Legacy opportunity probes retired</strong> — CATalyst prices from the Dexie offer book and no longer prepares or launches the old AMM probe pool.
                         </div>
                         <!-- Re-arm fields + hint are sniper knobs; hide them
                              together with the rest of the sniper block when
@@ -12585,6 +12585,11 @@
                     <div class="v4-modal-panel">
                         <div class="v4-modal-panel-title">What's current - public beta</div>
                         <div class="v4-modal-panel-copy">
+                            <strong>Dexie offer book only</strong> - CATalyst prices from the Dexie offer book only. The old AMM pricing and arbitrage features are retired; Splash is optional and off by default.<br>
+                            <strong>Close the Gap is back</strong> - An optional test in Settings &gt; Live. Pick a duration and the bot slowly walks its innermost offers in from the outside Dexie bid and ask towards the target spread. A fill on an inner offer pauses both sides until you resume; Stop returns the inner offers to the edge.<br>
+                            <strong>Restart Sage</strong> - If Sage stops responding, the Restart Sage button by the wallet badge closes and reopens it and signs back in to the same wallet.<br>
+                            <strong>Steadier cancels and settings</strong> - Retried cancels go out together in one Sage bulk transaction, and settings changed while the bot runs are kept.<br>
+                            <strong>Coin Prep batching</strong> - Every batch stays under the mempool cost limit, and a fragmented CAT wallet can be prepared over several batches.<br>
                             <strong>Public beta release flow</strong> - The website, installer metadata, and in-app update badge now track the current release so testers can download the latest build from one place.<br>
                             <strong>Sage wallet selection</strong> - Startup asks testers to choose the Sage signing wallet/fingerprint on every launch, then runs RPC, version, Spacescan, Splash, Smart Settings, coin prep, and start-guard checks against that wallet.<br>
                             <strong>Offer-book Smart Settings</strong> - Smart Settings derives spread, attributable depth, movement persistence, manipulation limits, reserves, tier sizes, fees, and profitability floors from Dexie, Splash, Sage, and corroborating chain evidence.<br>
@@ -12721,6 +12726,7 @@
                 <button class="help-tab-btn" onclick="switchHelpTab('coins')" id="helpTab_coins">Coin Management</button>
                 <button class="help-tab-btn" onclick="switchHelpTab('intel')" id="helpTab_intel">Market Intel</button>
                 <button class="help-tab-btn" onclick="switchHelpTab('sniper')" id="helpTab_sniper">Book Opportunities</button>
+                <button class="help-tab-btn" onclick="switchHelpTab('close-gap')" id="helpTab_close-gap">Close the Gap</button>
                 <button class="help-tab-btn" onclick="switchHelpTab('gap-closer')" id="helpTab_gap-closer">Confidence Recovery</button>
                 <button class="help-tab-btn" onclick="switchHelpTab('wallet')" id="helpTab_wallet">Sage Wallet</button>
                 <button class="help-tab-btn" onclick="switchHelpTab('config')" id="helpTab_config">Config Guide</button>
@@ -12780,7 +12786,7 @@
 
                 <!-- DASHBOARD -->
                 <div id="help_dashboard" class="help-panel" style="display: none;">
-                    <h3 style="color: var(--accent-primary-hover); margin-top: 0;">Dashboard layout (May 2026 beta refresh)</h3>
+                    <h3 style="color: var(--accent-primary-hover); margin-top: 0;">Dashboard layout</h3>
                     <p>Top-to-bottom order is tuned so bot state and market context are visible without scrolling:</p>
                     <ol style="padding-left: 20px;">
                         <li><strong>Token pill</strong> — the active CAT / XCH pair.</li>
@@ -12807,7 +12813,7 @@
                         <li><strong>Wallet &amp; Performance</strong> (right) — Sage balances, coin breakdown, reserves, and session uptime / fills / PnL / errors.</li>
                     </ul>
                     <h3 style="color: var(--accent-primary-hover);">Where did Live Controls go?</h3>
-                    <p>Live Controls (Dynamic Spreads, Inventory Mgmt, Competitor Aware, Base Spread, and Skew) live under <strong>Settings → Live</strong>. Legacy AMM probe controls are retired and hidden.</p>
+                    <p>Live Controls (Dynamic Spreads, Inventory Mgmt, Competitor Aware, Base Spread, Skew and Close the Gap) live under <strong>Settings → Live</strong>. The old AMM probe controls have been removed.</p>
                 </div>
 
                 <!-- OFFERS & FILLS -->
@@ -12876,6 +12882,7 @@
                         <li>Tracks split landing checks through Sage and Coinset where available</li>
                         <li>Labels outputs immediately as reserve, tier spare, fee, or topup coins so they do not get mistaken for dust</li>
                     </ol>
+                    <p>Large preparations run in several batches, each kept under the mempool cost limit, so a fragmented CAT wallet can be prepared over more than one batch. If Coin Prep stops, it shows why.</p>
                     <h3 style="color: var(--accent-primary-hover);">Adaptive live topup</h3>
                     <p>While running, the bot monitors coin counts and tops up automatically based on trading pace and per-tier spare levels. The topup pool is working fuel, not a safety reserve; the true reserve is the XCH/CAT amount held back from trading in Settings.</p>
                     <ul style="padding-left: 20px;">
@@ -12933,6 +12940,25 @@
                 </div>
 
                 <!-- CLOSE THE GAP -->
+                <div id="help_close-gap" class="help-panel" style="display: none;">
+                    <h3 style="color: var(--accent-primary-hover); margin-top: 0;">Close the Gap</h3>
+                    <p>An optional, operator-started test that narrows the gap between your best buy and best sell offers. It lives in <strong>Settings → Live</strong> and needs the bot running with thin-market mode and Auto-Requote on.</p>
+                    <h3 style="color: var(--accent-primary-hover);">How it works</h3>
+                    <ul style="padding-left: 20px;">
+                        <li>Choose a <strong>Duration</strong> (1 hour, 6 hours, 1 day, 3 days, 7 days, or a custom number of hours) and press <strong>Start</strong>.</li>
+                        <li>The bot slowly walks its innermost buy and sell offers in from the outside Dexie bid and ask towards the target spread (1% by default). Only the inner tier moves; the outer tiers stay where they are.</li>
+                        <li>Each step is capped, so the target never jumps far in one go.</li>
+                        <li>When the target is reached it shows <strong>Holding</strong> and keeps the inner offers there until the run ends.</li>
+                    </ul>
+                    <h3 style="color: var(--accent-primary-hover);">Fills, Resume and Stop</h3>
+                    <ul style="padding-left: 20px;">
+                        <li>There is no manual pause. If one of your inner offers is taken, both sides pause, the filled slot is refilled at the edge, and nothing moves again until you press <strong>Resume</strong>.</li>
+                        <li><strong>Stop</strong> ends the run at any time and returns the inner offers to the edge.</li>
+                        <li><strong>Restart</strong> starts a new run with the duration you pick.</li>
+                    </ul>
+                    <p>Your own limits still apply: hard minimum and maximum price, maximum position, and reserves. Set a minimum and maximum price before starting.</p>
+                </div>
+
                 <div id="help_gap-closer" class="help-panel" style="display: none;">
                     <h3 style="color: var(--accent-primary-hover); margin-top: 0;">Confidence Recovery</h3>
                     <p>When live evidence degrades, CATalyst freezes creation and progressively withdraws offers while preserving the last trusted price for display only.</p>
@@ -12958,6 +12984,7 @@
                         <li>Much faster sync (minutes, not hours)</li>
                         <li>Supports advanced features like coin ID selection for faster offer creation</li>
                         <li>Make sure Sage is open and the RPC server is enabled in Settings → Advanced</li>
+                        <li>If Sage stops responding, stop the bot and press <strong>Restart Sage</strong> next to the wallet badge. It closes and reopens Sage and signs back in to the same wallet. It will not run while the bot is running, Coin Prep is working or a wallet action is unfinished. On Linux and macOS it can only restart a Sage that CATalyst opened.</li>
                         <li>Use a signing wallet, not a watch-only key, if you want the bot to create, cancel, and replace offers</li>
                     </ul>
                     <h3 style="color: var(--accent-primary-hover);">Troubleshooting</h3>
@@ -13028,7 +13055,7 @@
                     <h3 style="color: var(--accent-primary-hover); margin-top: 16px;">Live vs Setup sub-tabs</h3>
                     <p>The Settings view has two sub-tabs. Pick the one that matches what you need to change:</p>
                     <ul style="padding-left: 20px;">
-                        <li><strong>Live</strong> — safe while the bot is running. Hot-reloads on the next loop cycle. Contains Dynamic Spreads, Inventory Management, Competitor Awareness, Base Spread, and Skew Sensitivity. Retired AMM probe controls are unavailable.</li>
+                        <li><strong>Live</strong> — safe while the bot is running. Hot-reloads on the next loop cycle. Contains Dynamic Spreads, Inventory Management, Competitor Awareness, Base Spread, Skew Sensitivity and Close the Gap. The old AMM probe controls have been removed.</li>
                         <li><strong>Setup</strong> — full configuration (trading pair, reserves, tier sizes, safety limits, ladder shape, coin-prep, etc). Saves persist across runs. If you save Setup changes while the bot is running, they <em>apply on next restart</em> — an amber banner at the top of the tab reminds you, and the Save button relabels to "Save (applies on restart)".</li>
                     </ul>
                     <p style="margin-top: 12px; opacity: 0.7; font-size: 0.85em;">Click Settings in the left sidebar to open this view. Dashboard no longer hosts Live Controls — they live in Settings → Live.</p>
@@ -13054,7 +13081,7 @@
                     <p>That is expected for a clean prep run. Coin prep cancels existing offers before splitting so Sage coins are not locked by an old book. After prep, the bot should create a fresh ladder from the prepared pools.</p>
 
                     <h4 style="color: var(--status-warning); margin-bottom: 4px;">Cancelled offers still appear active</h4>
-                    <p>If Sage or Dexie still reports cancelled offers as fillable, the bot keeps replacement creation blocked on that side. The stale pending-cancel watchdog will retry cancels, but the anti-stack guard stays active until the old offers disappear.</p>
+                    <p>If Sage or Dexie still reports cancelled offers as fillable, the bot keeps replacement creation blocked on that side. The stale pending-cancel watchdog retries cancels together in one Sage bulk transaction, but the anti-stack guard stays active until the old offers disappear.</p>
 
                     <h4 style="color: var(--status-warning); margin-bottom: 4px;">Price shows as 0 or "N/A"</h4>
                     <p>The bot cannot yet derive a trusted two-sided market from attributable offer-book evidence, or providers are still warming after startup. Check provider health and the reason codes in Market Intel.</p>
@@ -13063,7 +13090,7 @@
                     <p>If the CAT has thin attributable depth, very little settled trade history, or no Spacescan profile, Smart Settings uses conservative assumptions. Amber or red confidence prevents the bot from increasing exposure.</p>
 
                     <h4 style="color: var(--status-warning); margin-bottom: 4px;">Logs show RPC errors</h4>
-                    <p>The Sage RPC is not responding cleanly. Make sure Sage is open, the selected wallet fingerprint is loaded, and the app has not fallen into a watch-only or degraded wallet state. Restarting the app is often the quickest reset after repeated RPC timeouts.</p>
+                    <p>The Sage RPC is not responding cleanly. Make sure Sage is open, the selected wallet fingerprint is loaded, and the app has not fallen into a watch-only or degraded wallet state. After repeated RPC timeouts, stop the bot and use Restart Sage next to the wallet badge. If that does not help, restart CATalyst.</p>
 
                     <h4 style="color: var(--status-warning); margin-bottom: 4px;">Mass disappearance warning</h4>
                     <p>The bot detected many offers vanishing at once. It requires 3 confirmations before treating them as fills (safety feature). This can happen during wallet restarts or network issues.</p>
@@ -32275,13 +32302,10 @@
                     if (gcInfo.last_spread_bps) {
                         gcHtml += `<br>Last spread: <strong>${bps2pct(gcInfo.last_spread_bps)}</strong>`;
                     }
-                    if (gcInfo.arb_floor_bps) {
-                        gcHtml += ` (floor: ${bps2pct(gcInfo.arb_floor_bps)})`;
-                    }
                     if (gcInfo.steps_taken) {
                         gcHtml += `<br>Steps completed: ${gcInfo.steps_taken}`;
                     }
-                    gcHtml += `<br><span style="opacity: 0.7;">Will resume probing from last known spread</span>`;
+                    gcHtml += `<br><span style="opacity: 0.7;">Open Settings → Live to resume or stop Close the Gap.</span>`;
                     gcDetails.innerHTML = gcHtml;
                 } else {
                     gcSection.style.display = 'none';

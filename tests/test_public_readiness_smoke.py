@@ -162,7 +162,13 @@ class PublicReadinessSmokeTests(unittest.TestCase):
         self.assertNotIn("What's current - May 2026 public beta", html)
         self.assertIn('<div class="card-title">Recent Activity</div>', html)
         self.assertNotIn("Recent Activity (Last 20)", html)
-        self.assertIn("Dashboard layout (May 2026 beta refresh)", html)
+        self.assertIn("Dashboard layout</h3>", html)
+        self.assertNotIn("May 2026 beta refresh", html)
+        self.assertIn('id="help_close-gap"', html)
+        self.assertIn("There is no manual pause", html)
+        self.assertIn(
+            "press <strong>Restart Sage</strong> next to the wallet badge", html
+        )
         self.assertIn("retired AMM sniper is replaced", html)
         self.assertIn("separately labelled opportunity offers", html)
         self.assertNotIn("April 2026", html)
