@@ -14,7 +14,6 @@ from unittest.mock import patch
 import pytest
 
 import offer_manager
-from offer_manager import OfferManager
 
 EDGE = Decimal("0.000046046")
 DEPTH_BPS = Decimal("1000")
@@ -22,7 +21,7 @@ SLOTS = 25
 
 
 def _manager(buy_edge=EDGE, sell_edge=Decimal("0.00019470")):
-    manager = OfferManager.__new__(OfferManager)
+    manager = offer_manager.OfferManager.__new__(offer_manager.OfferManager)
     manager._thin_market_edges = {"buy": buy_edge, "sell": sell_edge}
     manager._close_gap_inner_edges = {}
     manager._close_gap_refill_at_edge = False
@@ -157,7 +156,7 @@ class _FakeRiskManager:
         return Decimal("1.0")
 
 
-def _create_refill(manager, slot, survivors):
+def _create_refill(manager, slots, survivors):
     """Run create_ladder for one refill slot and return the priced offer."""
     import contextlib
     import itertools
@@ -201,13 +200,15 @@ def _create_refill(manager, slot, survivors):
         )
         stack.enter_context(
             patch.object(
-                OfferManager,
+                offer_manager.OfferManager,
                 "_select_coin_for_offer",
                 side_effect=lambda *a, **k: f"0xcoin{next(coins)}",
             )
         )
         stack.enter_context(
-            patch.object(OfferManager, "create_offer_with_retry", new=fake_create)
+            patch.object(
+                offer_manager.OfferManager, "create_offer_with_retry", new=fake_create
+            )
         )
         stack.enter_context(
             patch.object(
@@ -232,12 +233,12 @@ def _create_refill(manager, slot, survivors):
             # Live 2026-11-29: the probe-anchored mid the refill was priced on.
             mid_price=Decimal("0.00005133"),
             side="buy",
-            num_offers=1,
+            num_offers=len(slots) if isinstance(slots, list) else 1,
             spread_fraction=Decimal("0.1"),
             total_slots=SLOTS,
             coin_ids_enabled=True,
             risk_manager=_FakeRiskManager(),
-            slot_sequence=[slot],
+            slot_sequence=slots if isinstance(slots, list) else [slots],
         )
     for call in add_offer.call_args_list:
         price = call.kwargs.get(
@@ -253,7 +254,7 @@ def _close(a, b, tolerance=Decimal("0.001")):
 
 def test_create_ladder_refills_the_taken_best_buy_at_its_own_price():
     """The live 2026-11-29 refill: slot 0 taken, slots 1-24 still open."""
-    manager = OfferManager()
+    manager = offer_manager.OfferManager()
     manager.set_thin_market_edges(EDGE, Decimal("0.00019470"))
     survivors = {s: _grid(manager, s) for s in range(1, SLOTS)}
 
@@ -265,7 +266,7 @@ def test_create_ladder_refills_the_taken_best_buy_at_its_own_price():
 
 
 def test_close_the_gap_inner_slot_keeps_its_campaign_price():
-    manager = OfferManager()
+    manager = offer_manager.OfferManager()
     manager.set_thin_market_edges(EDGE, Decimal("0.00019470"))
     campaign_edge = EDGE * Decimal("1.04")
     manager.set_close_gap_inner_edges(campaign_edge, None, refill_at_edge=False)
@@ -276,3 +277,19 @@ def test_close_the_gap_inner_slot_keeps_its_campaign_price():
 
     assert len(prices) == 1
     assert _close(prices[0], campaign_edge)
+
+
+def test_adjacent_refills_in_one_batch_stay_in_order():
+    """Codex review on #284: slots 1 and 2 refilled together after a 0.7%
+    edge rise used to come out with slot 2 above slot 1."""
+    manager = offer_manager.OfferManager()
+    manager.set_thin_market_edges(EDGE, Decimal("0.00019470"))
+    survivors = {s: _grid(manager, s) for s in range(SLOTS) if s not in (1, 2)}
+    manager.set_thin_market_edges(EDGE * Decimal("1.007"), Decimal("0.00019470"))
+
+    prices = _create_refill(manager, [1, 2], survivors)
+
+    assert len(prices) == 2
+    ladder = [survivors[0], *prices, survivors[3]]
+    assert ladder == sorted(ladder, reverse=True)
+    assert len(set(ladder)) == len(ladder)

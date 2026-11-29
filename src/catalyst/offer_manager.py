@@ -4797,6 +4797,10 @@ class OfferManager:
             )
             if price is None or price <= 0:
                 continue
+            if refill_slot_prices:
+                # Later slots in this batch must be ordered against this one
+                # too, not just against the offers that were already open.
+                refill_slot_prices[slot] = price
 
             # AMM buffer guard — skip slots that would land inside TibetSwap's
             # arb zone. An offer priced within AMM_BUFFER_BPS of the live AMM
