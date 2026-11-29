@@ -213,15 +213,20 @@ def test_thin_market_drift_requote_children_follow_the_moved_edge(monkeypatch):
     assert planned == _grid("sell", moved, range(7))
 
 
-def test_non_thin_market_requote_still_interpolates(monkeypatch):
+def test_non_thin_market_requote_children_take_the_grid_price(monkeypatch):
+    """A requote child is never clamped to the parents it replaces.
+
+    v1.4.9 and earlier interpolated non-thin requote children between their
+    own surviving parents, so a requote recreated each offer at its old price.
+    """
     m, planned = _real_manager(monkeypatch, thin_mode=False)
     parents = dict(enumerate(_grid("sell", SELL_EDGE, range(SLOTS))))
 
     _requote_inner(monkeypatch, m, "sell", _open_rows("sell", parents), range(7))
 
-    # Unchanged: children land inside the surviving inner band.
     assert planned and len(planned) == 7
-    assert min(planned) == parents[0] and max(planned) == parents[6]
+    assert planned != [parents[k] for k in range(7)]
+    assert planned == sorted(planned)
 
 
 def _refill(monkeypatch, m, side, rows, slots):

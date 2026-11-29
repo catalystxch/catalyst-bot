@@ -605,8 +605,8 @@ class BotLoop:
         # operator-visible warning.
         self._watchdog_violation_streaks: Dict[tuple, int] = {}
         self._watchdog_post_fill_cooldown_secs: float = 120.0
-        # Bumped 2 → 5 alongside the refill-price interpolator (see
-        # OfferManager._interpolate_refill_price). Interpolation lets the
+        # Bumped 2 → 5 alongside refill ordering (see
+        # OfferManager._keep_refill_in_order). Ordered refills let the
         # bot self-heal a tier-drift violation over the next few refill
         # cycles; the higher threshold means the dashboard alert only
         # appears after ~5 audit passes of persistent mismatch — i.e.
@@ -4692,10 +4692,10 @@ class BotLoop:
         # the surviving probe-anchored offers. That was a workaround for
         # the refill-pricing interleave, not a market signal.
         #
-        # The refill-price interpolator (see
-        # OfferManager._interpolate_refill_price) fills gaps into the
-        # existing tier band regardless of where the current mid is, so
-        # any subsequent refill stays in the ladder's original grid. The
+        # Refill pricing (see OfferManager._keep_refill_in_order) keeps
+        # every refill in order against the surviving offers, so a
+        # replacement never interleaves with them wherever the current
+        # mid is. The
         # forced requote is no longer needed — dropping it saves the
         # batched ~6+6 cancel/recreate churn that fired ~10 minutes into
         # every bot session and repeated after every probe cycle.

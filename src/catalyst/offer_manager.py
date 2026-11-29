@@ -4441,10 +4441,10 @@ class OfferManager:
             slot_sequence: Optional canonical slot indexes to create. When
                 provided, these override slot_start/num sequencing and are used
                 for refill/top-up batches so they replenish the intended tiers.
-            interpolate_refill_prices: When True, refill batches interpolate
-                into the surviving tier's price band. Recovery anchor-drift
-                refills set this False so missing slots price from the current
-                grid instead of stale surviving offers.
+            interpolate_refill_prices: When True, refill batches are kept in
+                ladder order against surviving offers (never crossing a
+                neighbouring slot). Recovery anchor-drift refills set this
+                False so missing slots take the current grid price unchecked.
             refresh_parent_ids: Exact durable parent intent keyed by ladder
                 slot.  When supplied, creation is a Task 11 child and is
                 bound only after its confirmed Sage identity is durable.
@@ -4660,14 +4660,29 @@ class OfferManager:
             exact_tier_spend_mode and prep_headroom_pct <= Decimal("0")
         )
 
-        # Snapshot of surviving same-side offers' PRICES grouped by DB tier.
-        # Consumed by `_interpolate_refill_price` so that refill slots land
-        # INSIDE the existing tier's price band rather than at a fresh
-        # grid position anchored on a mid that has drifted. Initial-ladder
-        # calls (slot_sequence is None) don't use this — they fall back to
-        # the classical `_get_ladder_price` formula. The loop below also
-        # populates the size-dedup set that existed previously.
-        existing_prices_by_tier: Dict[str, List[Decimal]] = {}
+        # Surviving open offers by ladder slot, used to keep refills in
+        # order. Requote children (refresh_parent_ids) are not refills:
+        # their neighbours are being replaced too, so they take the grid.
+        refill_slot_prices: Dict[int, Decimal] = {}
+        if (
+            slot_sequence is not None
+            and interpolate_refill_prices
+            and not refresh_parent_ids
+        ):
+            slot_price_reader = getattr(database, "get_open_offer_slot_prices", None)
+            if slot_price_reader is not None:
+                try:
+                    refill_slot_prices = dict(
+                        slot_price_reader(asset_id=asset_id, side=side) or {}
+                    )
+                except Exception as e:
+                    log_event(
+                        "warning",
+                        "refill_slot_prices_unavailable",
+                        f"Could not read surviving {side} slot prices; refills "
+                        f"use the grid price without the ordering check: {e}",
+                    )
+                    refill_slot_prices = {}
         try:
             for open_offer in get_open_offers(side=side, cat_asset_id=asset_id):
                 tier_name = (open_offer.get("tier") or "mid").lower()
@@ -4680,19 +4695,6 @@ class OfferManager:
                         )
                     except Exception:
                         pass
-                # Price capture — skip non-ladder tiers (sniper/fees/reserve
-                # aren't part of the main book and shouldn't anchor refills).
-                if tier_name in ("sniper", "fees", "reserve"):
-                    continue
-                raw_price = open_offer.get("price_xch") or open_offer.get("price")
-                if raw_price is None:
-                    continue
-                try:
-                    p = Decimal(str(raw_price))
-                    if p > 0:
-                        existing_prices_by_tier.setdefault(tier_name, []).append(p)
-                except Exception:
-                    continue
             existing_size_counts_by_tier = {
                 tier_name: len(size_keys)
                 for tier_name, size_keys in used_size_keys_by_tier.items()
@@ -4754,46 +4756,39 @@ class OfferManager:
             if self.is_slot_suspended(side, slot):
                 continue
 
-            # Pricing path:
-            #   * Initial-ladder call (slot_sequence is None): classical
-            #     grid formula anchored on mid_price.
-            #   * Refill call (slot_sequence is not None): interpolate
-            #     into the surviving tier band so the new offer lands at
-            #     a price consistent with the existing ladder, even if
-            #     mid has drifted. Falls back to the grid formula when
-            #     the target tier is empty or the surrounding data is
-            #     insufficient.
-            # A Close the Gap inner slot is priced by _get_ladder_price (the
-            # campaign price, or the normal edge for a paused refill), never
-            # interpolated between surviving tightened inner offers.
+            # Pricing path: every slot gets its current grid price
+            # (_get_ladder_price), so a filled slot is restored to the price
+            # it had and settings changed while the bot runs apply to new
+            # offers. A refill is then kept in ladder order: it may not cross
+            # or equal a surviving neighbouring slot's price
+            # (_keep_refill_in_order). A Close the Gap inner slot keeps the
+            # campaign price, or the normal edge for a paused refill.
+            price = self._get_ladder_price(
+                slot, side, mid_price, half_spread, total_slots
+            )
             if (
                 interpolate_refill_prices
-                and slot_sequence is not None
-                and existing_prices_by_tier
+                and refill_slot_prices
                 and not self._close_gap_owns_slot(slot, side, total_slots)
             ):
-                price = self._interpolate_refill_price(
+                ordered = self._keep_refill_in_order(
                     slot,
                     side,
-                    total_slots,
-                    existing_prices_by_tier,
+                    price,
+                    refill_slot_prices,
                     mid_price,
                     half_spread,
+                    total_slots,
                 )
-                if price is None:
-                    price = self._get_ladder_price(
-                        slot, side, mid_price, half_spread, total_slots
-                    )
+                if ordered is not None and ordered != price:
                     log_event(
                         "info",
-                        "refill_interpolation_fallback",
-                        f"{side} refill slot {slot} could not interpolate "
-                        f"from surviving tier prices; using current grid price",
+                        "refill_price_kept_in_order",
+                        f"{side} refill slot {slot}: grid price {price:.10f} "
+                        f"would cross a surviving neighbour; using "
+                        f"{ordered:.10f} instead",
                     )
-            else:
-                price = self._get_ladder_price(
-                    slot, side, mid_price, half_spread, total_slots
-                )
+                    price = ordered
             price = self._apply_price_bounds(
                 price,
                 side,
@@ -5676,6 +5671,22 @@ class OfferManager:
             )
             if cg_price is not None:
                 return cg_price
+        return self._grid_slot_price(slot, side, mid_price, half_spread, max_offers)
+
+    def _grid_slot_price(
+        self,
+        slot: int,
+        side: str,
+        mid_price: Decimal,
+        half_spread: Decimal,
+        max_offers: int,
+    ) -> Optional[Decimal]:
+        """The ordinary ladder grid price for ``slot``, with no side effects.
+
+        Thin-market edge grid when thin-market mode has an edge, otherwise
+        the midpoint grid. Close the Gap pricing is not applied here.
+        """
+        thin_mode = bool(getattr(cfg, "THIN_MARKET_MODE", False))
         thin_edge = (getattr(self, "_thin_market_edges", None) or {}).get(side)
         if thin_edge is not None and thin_mode:
             # Thin-market ladders start at their outside-book edge and reach
@@ -5821,173 +5832,76 @@ class OfferManager:
             self._close_gap_edge_slots = slots
         return slots.setdefault(side, set())
 
-    def _interpolate_refill_price(
+    def _keep_refill_in_order(
         self,
         slot: int,
         side: str,
-        total_slots: int,
-        existing_prices_by_tier: Dict[str, List[Decimal]],
+        price: Optional[Decimal],
+        slot_prices: Dict[int, Decimal],
         mid_price: Decimal,
         half_spread: Decimal,
+        total_slots: int,
     ) -> Optional[Decimal]:
-        """Price a refill slot by interpolating into the existing ladder.
+        """Keep a refill's grid price from crossing its surviving neighbours.
 
-        When a filled slot gets refilled, the mid price has usually drifted
-        since the ladder was built. Pricing the replacement from the live
-        mid produces an offer that interleaves with surviving offers at
-        their original prices, scrambling the tier ordering on Dexie and
-        tripping the ladder-taper watchdog.
+        ``slot_prices`` maps each surviving open offer's ladder slot to its
+        price. Lower slots sit closer to the market (higher buy prices, lower
+        sell prices). The grid price is returned unchanged when it already
+        sits strictly between the nearest surviving neighbours, which is the
+        normal case: an unchanged ladder restores the exact filled price.
 
-        This helper anchors refills to the tier they belong to:
+        When a settings change or market move would make the grid price
+        cross or equal a neighbour:
 
-        * **≥2 surviving same-tier offers** → interpolate between the
-          tier's closest-to-mid and furthest-from-mid prices, by the
-          slot's rank-within-tier. New offers slot into the gap in the
-          tier's existing price band.
-        * **Exactly 1 surviving same-tier offer** → use it as one anchor
-          and the adjacent tier's boundary as the other. If no neighbour
-          is usable, fall back to the live-mid grid price.
-        * **0 survivors in the target tier** → fall back to
-          ``_get_ladder_price`` anchored on ``mid_price``. The refill
-          repopulates the empty tier from scratch at the current market.
+        * neighbours on both sides -> place it between them by slot;
+        * a neighbour on one side only -> keep the grid's own spacing from
+          that neighbour.
 
-        Sanity guard: if the interpolated price falls outside
-        ``mid × (1 ± MAX_SPREAD_BPS/10000)`` returns None so the caller
-        skips the slot. The graduated-requote path will rebuild the
-        whole ladder when drift is that large — patching would produce
-        economically bad offers.
+        Returns the grid price unchanged if the survivors are themselves out
+        of order or no ordered price exists.
         """
-        target_tier = self._classify_tier(slot, total_slots, side=side)
+        if price is None or price <= 0 or not slot_prices:
+            return price
+        is_buy = (side or "").lower() == "buy"
 
-        # Build this side's tier-count map so we can compute rank-within-tier.
-        tier_order = ("inner", "mid", "outer", "extreme")
-        prefix = "BUY_" if (side or "").lower() == "buy" else "SELL_"
-        tier_sizes = {
-            t: int(getattr(cfg, f"{prefix}{t.upper()}_TIER_COUNT", 0) or 0)
-            for t in tier_order
-        }
-        if sum(tier_sizes.values()) == 0:
-            # Legacy shared counts (pre-F62).
-            tier_sizes = {
-                t: int(getattr(cfg, f"{t.upper()}_TIER_COUNT", 0) or 0)
-                for t in tier_order
-            }
+        def closer(a: Decimal, b: Decimal) -> bool:
+            """Is price ``a`` strictly closer to the market than ``b``?"""
+            return a > b if is_buy else a < b
 
-        tier_size = tier_sizes.get(target_tier, 0)
-        if tier_size <= 0:
-            # No tier structure configured → no sensible interpolation.
-            return self._get_ladder_price(
-                slot, side, mid_price, half_spread, total_slots
-            )
+        others = {s: Decimal(str(p)) for s, p in slot_prices.items() if s != slot}
+        inner_slot = max((s for s in others if s < slot), default=None)
+        outer_slot = min((s for s in others if s > slot), default=None)
+        inner_price = others.get(inner_slot) if inner_slot is not None else None
+        outer_price = others.get(outer_slot) if outer_slot is not None else None
 
-        # Rank-within-tier is slot minus the total slots in prior tiers.
-        rank_within_tier = slot
-        for t in tier_order:
-            if t == target_tier:
-                break
-            rank_within_tier -= tier_sizes.get(t, 0)
-        if rank_within_tier < 0 or rank_within_tier >= tier_size:
-            # Inconsistency — safer to fall back than extrapolate.
-            return self._get_ladder_price(
-                slot, side, mid_price, half_spread, total_slots
-            )
+        inner_ok = inner_price is None or closer(inner_price, price)
+        outer_ok = outer_price is None or closer(price, outer_price)
+        if inner_ok and outer_ok:
+            return price
 
-        # Sort prices by distance-from-mid. Buy side: closest-to-mid is
-        # HIGHEST price (just below mid). Sell side: closest-to-mid is
-        # LOWEST price (just above mid).
-        def _dist_key(p: Decimal) -> Decimal:
-            return -p if (side or "").lower() == "buy" else p
+        if inner_price is not None and outer_price is not None:
+            if not closer(inner_price, outer_price):
+                return price
+            fraction = Decimal(slot - inner_slot) / Decimal(outer_slot - inner_slot)
+            return inner_price + (outer_price - inner_price) * fraction
 
-        same_tier_prices = existing_prices_by_tier.get(target_tier) or []
-        sorted_tier = sorted(same_tier_prices, key=_dist_key)
-
-        # Locate adjacent tiers so a lone survivor can still interpolate.
-        prev_tier = None
-        next_tier = None
-        for i, t in enumerate(tier_order):
-            if t == target_tier:
-                if i > 0:
-                    prev_tier = tier_order[i - 1]
-                if i < len(tier_order) - 1:
-                    next_tier = tier_order[i + 1]
-                break
-
-        inner_anchor: Optional[Decimal] = None
-        outer_anchor: Optional[Decimal] = None
-
-        if len(sorted_tier) >= 2:
-            inner_anchor = sorted_tier[0]
-            outer_anchor = sorted_tier[-1]
-        elif len(sorted_tier) == 1:
-            sole = sorted_tier[0]
-            prev_prices = (
-                sorted(existing_prices_by_tier.get(prev_tier, []), key=_dist_key)
-                if prev_tier
-                else []
-            )
-            next_prices = (
-                sorted(existing_prices_by_tier.get(next_tier, []), key=_dist_key)
-                if next_tier
-                else []
-            )
-            # Use the adjacent-tier boundary on whichever side the survivor
-            # doesn't cover. If we have neighbour boundaries on both sides,
-            # prefer those as anchors — the sole survivor is already in the
-            # band and the interpolation across the full tier width is
-            # more accurate.
-            if prev_prices:
-                inner_anchor = prev_prices[-1]
-            else:
-                inner_anchor = sole
-            if next_prices:
-                outer_anchor = next_prices[0]
-            else:
-                outer_anchor = sole
-            if inner_anchor == outer_anchor:
-                # Both fell back to the sole survivor → can't interpolate.
-                return self._get_ladder_price(
-                    slot, side, mid_price, half_spread, total_slots
-                )
-        else:
-            # Empty tier → fresh grid price anchored on current mid.
-            return self._get_ladder_price(
-                slot, side, mid_price, half_spread, total_slots
-            )
-
-        if inner_anchor is None or outer_anchor is None:
-            return self._get_ladder_price(
-                slot, side, mid_price, half_spread, total_slots
-            )
-
-        # Linear interpolation by rank-within-tier. Formula is side-agnostic
-        # because `sorted_tier` is always [closest, …, furthest] regardless
-        # of which direction "closest" means numerically.
-        denom = Decimal(max(1, tier_size - 1))
-        fraction = Decimal(rank_within_tier) / denom
-        inner_d = Decimal(str(inner_anchor))
-        outer_d = Decimal(str(outer_anchor))
-        price = inner_d + (outer_d - inner_d) * fraction
-
-        if price <= 0:
-            return None
-
-        # Economic sanity guard — reject prices outside MAX_SPREAD_BPS of
-        # mid. A stale tier + big mid move can produce interpolated prices
-        # well off the current market. Returning None skips this slot;
-        # the graduated-requote path will catch up when drift is real.
-        try:
-            max_bps = Decimal(str(getattr(cfg, "MAX_SPREAD_BPS", 2500) or 2500))
-            if max_bps > 0:
-                offset = max_bps / Decimal("10000")
-                lower = mid_price * (Decimal("1") - offset)
-                upper = mid_price * (Decimal("1") + offset)
-                if price < lower or price > upper:
-                    return None
-        except Exception:
-            # Sanity check is best-effort — never block an otherwise valid
-            # refill just because the MAX_SPREAD_BPS config is odd.
-            pass
-
+        neighbour = inner_slot if inner_price is not None else outer_slot
+        neighbour_price = others[neighbour]
+        grid_neighbour = self._grid_slot_price(
+            neighbour, side, mid_price, half_spread, total_slots
+        )
+        grid_self = self._grid_slot_price(
+            slot, side, mid_price, half_spread, total_slots
+        )
+        if grid_neighbour is None or grid_self is None:
+            return price
+        candidate = neighbour_price + (grid_self - grid_neighbour)
+        if candidate <= 0:
+            return price
+        if neighbour == inner_slot and closer(neighbour_price, candidate):
+            return candidate
+        if neighbour == outer_slot and closer(candidate, neighbour_price):
+            return candidate
         return price
 
     def _apply_price_bounds(
