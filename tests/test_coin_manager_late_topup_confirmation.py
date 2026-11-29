@@ -155,3 +155,61 @@ def test_narrowing_drops_unrelated_new_coins(manager):
 
     assert "0x" + UNRELATED not in narrowed
     assert narrowed["0x" + OUTPUT] == 1759
+
+
+def _idle(manager, monkeypatch, *, busy=False):
+    monkeypatch.setenv("WALLET_TYPE", "sage")
+    monkeypatch.setattr(manager, "is_busy", lambda: busy)
+
+
+def test_fee_coin_split_is_settled_by_the_bot_loop_without_a_new_top_up(
+    manager, monkeypatch
+):
+    """Live v1.4.10, 2026-11-29: a fee-coin split submitted at 16:34 confirmed
+    at 16:36, no later top-up ran, and the record stayed SUBMITTED_UNKNOWN until
+    the first refill at 19:55 switched the bot to read-only."""
+    operation = _operation(purpose="fee_reserve")
+    operation["operation_kind"] = "split"
+    _pending(monkeypatch, operation)
+    monkeypatch.setattr(coin_manager, "_RUNTIME_TOPUP_OPERATION_IDS", {OP_ID})
+    _idle(manager, monkeypatch)
+
+    assert manager.resolve_submitted_topups_when_idle() is True
+    [(op_id, _owned)] = manager.confirm_calls
+    assert op_id == OP_ID
+    assert "topup_late_confirmation_resolved" in manager.events
+
+
+def test_bot_loop_settlement_waits_while_the_worker_is_busy(manager, monkeypatch):
+    _pending(monkeypatch, _operation())
+    _idle(manager, monkeypatch, busy=True)
+
+    assert manager.resolve_submitted_topups_when_idle() is True
+    assert manager.confirm_calls == []
+
+
+def test_bot_loop_settlement_is_a_no_op_with_nothing_submitted(manager, monkeypatch):
+    monkeypatch.setattr(
+        database, "get_submitted_coin_prep_awaiting_confirmation", lambda: []
+    )
+    _idle(manager, monkeypatch)
+    monkeypatch.setattr(
+        manager,
+        "_resolve_late_runtime_topups",
+        lambda: pytest.fail("must not reach the wallet with nothing submitted"),
+    )
+
+    assert manager.resolve_submitted_topups_when_idle() is True
+
+
+def test_coin_health_step_settles_before_the_effect_gate():
+    from pathlib import Path
+
+    source = (
+        Path(__file__).resolve().parents[1] / "src" / "catalyst" / "bot_loop.py"
+    ).read_text(encoding="utf-8")
+    start = source.index("    def _handle_coins(")
+    body = source[start : source.index("\n    def ", start + 10)]
+    assert body.index("resolve_submitted_topups_when_idle()") < body.index(
+        '_enter_runtime_effect_phase("coin_prep")'
+    )

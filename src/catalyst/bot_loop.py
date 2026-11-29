@@ -16154,6 +16154,19 @@ class BotLoop:
                 f"Could not sync effective offer targets into coin health: {target_err}",
             )
 
+        # A submitted top-up that confirmed after its in-line wait keeps the
+        # safety latch tripped until it is proven. Prove it every cycle, before
+        # the effect gate below refuses this step, so the next refill is not
+        # refused (live 2026-11-29 19:55).
+        try:
+            self.coin_manager.resolve_submitted_topups_when_idle()
+        except Exception as late_err:
+            log_event(
+                "debug",
+                "topup_late_confirmation_cycle_failed",
+                f"Per-cycle top-up confirmation check failed: {late_err}",
+            )
+
         if not allow_legacy_topup:
             status = self.coin_manager.check_coin_prep_status()
             if status.get("cancelled_ids"):

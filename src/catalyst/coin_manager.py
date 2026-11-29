@@ -13426,6 +13426,37 @@ class CoinManager:
             )
         return None
 
+    def resolve_submitted_topups_when_idle(self) -> bool:
+        """Settle a submitted top-up from the bot loop, not only the worker.
+
+        The late-confirmation pass used to run only when the next top-up
+        started. Live v1.4.10, 2026-11-29: a fee-coin split submitted at
+        16:34 confirmed at 16:36 after the in-line wait, no further top-up was
+        needed, and the record stayed SUBMITTED_UNKNOWN. The safety latch held
+        for 3h20m and the first refill after a fill (19:55) switched the bot
+        to read-only. Returns True when nothing submitted remains unproven.
+        """
+
+        wallet_backend = str(os.getenv("WALLET_TYPE", "sage") or "sage")
+        if wallet_backend.strip().lower() != "sage":
+            return True
+        if self.is_busy():
+            # The worker that owns the effect is still running its own wait.
+            return True
+        try:
+            import database
+
+            if not database.get_submitted_coin_prep_awaiting_confirmation():
+                return True
+        except Exception as exc:
+            log_event(
+                "debug",
+                "topup_late_confirmation_read_failed",
+                f"Could not read submitted top-ups: {exc}",
+            )
+            return True
+        return self._resolve_late_runtime_topups()
+
     def is_busy(self) -> bool:
         """Check if any coin operation is in progress.
 
