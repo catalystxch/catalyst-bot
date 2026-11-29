@@ -1921,3 +1921,26 @@ def test_refresh_slots_are_offered_coins_oldest_offer_first():
     ]
 
     assert OfferManager._refresh_slot_order(staged) == [7, 8, 9, 1, 0]
+
+
+def test_open_offer_slot_prices_reads_live_slots(isolated_database):
+    """Refill ordering reads each open offer's ladder slot and price."""
+    database.init_database()
+    asset = _sha("asset-a")
+    for slot, price in ((0, "0.0000460"), (1, "0.0000458")):
+        name = f"slot-{slot}"
+        _live(name, slot_key=f"ladder:{asset}:buy:{slot}")
+        assert database.add_offer(
+            trade_id=_sha(f"trade:{name}"),
+            side="buy",
+            price_xch=Decimal(price),
+            size_xch=Decimal("1"),
+            size_cat=Decimal("1"),
+            cat_asset_id=asset,
+            tier="inner",
+        )
+
+    prices = database.get_open_offer_slot_prices(asset_id=asset, side="buy")
+
+    assert prices == {0: Decimal("0.0000460"), 1: Decimal("0.0000458")}
+    assert database.get_open_offer_slot_prices(asset_id=asset, side="sell") == {}

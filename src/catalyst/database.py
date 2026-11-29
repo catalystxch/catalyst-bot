@@ -28,7 +28,7 @@ import threading
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone, timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
@@ -31096,6 +31096,60 @@ def get_active_offer_slot_keys(*, asset_id: str, side: str) -> List[str]:
     if any(int(row["owner_count"]) != 1 for row in rows):
         raise RuntimeError("offer intent slot has multiple active owners")
     return [str(row["slot_key"]) for row in rows]
+
+
+def get_open_offer_slot_prices(*, asset_id: str, side: str) -> Dict[int, Decimal]:
+    """Return ``{ladder slot: price}`` for this side's open offers.
+
+    Joins each open offer to the durable intent that owns its ladder slot.
+    A slot with more than one open price (a refresh parent and its child)
+    is left out, so callers never order a refill against an offer that is
+    itself being replaced.
+    """
+
+    safe_asset_id = _required_stability_text(asset_id, "asset_id")
+    safe_side = _required_stability_text(side, "side").lower()
+    if safe_side not in {"buy", "sell"}:
+        raise ValueError("side must be buy or sell")
+    prefix = f"ladder:{safe_asset_id}:{safe_side}:"
+    conn = _stability_read_only_connection()
+    try:
+        rows = conn.execute(
+            """
+            SELECT intent.slot_key AS slot_key, offer.price_xch AS price_xch
+            FROM offer_intents AS intent
+            JOIN offers AS offer ON offer.trade_id = intent.sage_trade_id
+            WHERE intent.asset_id=? AND intent.side=?
+              AND intent.slot_key IS NOT NULL
+              AND intent.lifecycle_state IN ('created', 'visible')
+              AND offer.status='open'
+            """,
+            (safe_asset_id, safe_side),
+        ).fetchall()
+    finally:
+        conn.close()
+    prices: Dict[int, Decimal] = {}
+    duplicated: set = set()
+    for row in rows:
+        slot_key = str(row["slot_key"] or "")
+        if not slot_key.startswith(prefix):
+            continue
+        suffix = slot_key[len(prefix) :]
+        if not suffix.isdigit():
+            continue
+        try:
+            price = Decimal(str(row["price_xch"]))
+        except (InvalidOperation, TypeError, ValueError):
+            continue
+        if price <= 0:
+            continue
+        slot = int(suffix)
+        if slot in prices:
+            duplicated.add(slot)
+        prices[slot] = price
+    for slot in duplicated:
+        prices.pop(slot, None)
+    return prices
 
 
 def select_offer_creation_generation(*, slot_key: str) -> Dict[str, Any]:
