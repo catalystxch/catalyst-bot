@@ -200,7 +200,11 @@ class TierSizesReverseBuyTests(unittest.TestCase):
             manager = coin_manager.CoinManager()
 
         expected = get_tier_sizes_mojos_from_cfg(is_cat=False)
-        self.assertEqual(manager._get_tier_sizes_mojos(is_cat=False), expected)
+        # The runtime also carries the dedicated fee-coin bucket when a fee
+        # pool is configured; compare the trading buckets only.
+        trading = dict(manager._get_tier_sizes_mojos(is_cat=False))
+        trading.pop("fees", None)
+        self.assertEqual(trading, expected)
         self.assertEqual(
             expected["extreme"],
             int(Decimal("0.29") * 10**12),

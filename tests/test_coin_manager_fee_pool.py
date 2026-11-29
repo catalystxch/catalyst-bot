@@ -154,6 +154,23 @@ class CoinManagerFeePoolTests(unittest.TestCase):
         self.assertEqual(xch_sizes["fees"], 100_000_000)
         self.assertNotIn("fees", cat_sizes)
 
+    def test_fee_pool_does_not_depend_on_coin_prep_toggle(self):
+        """Coin Prep makes fee coins even when ENABLE_COIN_PREP is off.
+
+        A fresh v1.4.8 profile seeded ENABLE_COIN_PREP=false, ran Coin Prep
+        from the setup screen, then refused every CAT consolidation because
+        the runtime treated the fee pool as unavailable.
+        """
+        self.coin_manager.cfg.ENABLE_COIN_PREP = False
+
+        self.assertTrue(self.manager._fee_pool_enabled())
+        self.assertIn("fees", self.manager._configured_xch_prep_sizes())
+
+    def test_fee_pool_still_off_without_a_transaction_fee(self):
+        self.coin_manager.cfg.TRANSACTION_FEE_XCH = Decimal("0")
+
+        self.assertFalse(self.manager._fee_pool_enabled())
+
     def test_inventory_counts_only_authoritative_fee_reserve_coins(self):
         """Legacy size matches must not be reported as dedicated fee coins.
 
