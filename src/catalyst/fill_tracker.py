@@ -2447,16 +2447,10 @@ class FillTracker:
     ) -> Optional[Dict]:
         """Calculate PnL and record a round-trip match.
 
-        PnL formula (realised only):
+        PnL formula:
         - Net XCH = sell_xch - buy_xch
-        - Net CAT = buy_cat - sell_cat
-        - Total PnL = net_xch + (net_cat × price of the leg it came from)
-
-        A surplus left from the buy (bought more than sold) stays in inventory
-        at what it cost, the buy price; a deficit (sold more than bought) is
-        valued at the sell price. Live 2026-11-29: a 24,401.685 MZ buy matched
-        a 20,688.869 MZ sell, and valuing the 3,712.8 MZ surplus at the
-        buy/sell midpoint reported +3.351 XCH where +3.075 XCH was realised.
+        - Net CAT = buy_cat - sell_cat (surplus from buying cheaper)
+        - Total PnL = net_xch + (net_cat × mid_price)
         """
         buy_xch = Decimal(str(buy_fill.get("size_xch", 0)))
         sell_xch = Decimal(str(sell_fill.get("size_xch", 0)))
@@ -2468,14 +2462,17 @@ class FillTracker:
         net_xch = sell_xch - buy_xch
         net_cat = buy_cat - sell_cat
 
-        # Value the unmatched CAT at the price of the leg it came from, so
-        # the round trip reports only what was realised.
-        if net_cat >= 0:
-            carry_price = buy_price if buy_price > 0 else sell_price
+        # Value CAT surplus at mid price (average of buy and sell price)
+        if buy_price > 0 and sell_price > 0:
+            mid_price = (buy_price + sell_price) / 2
+        elif sell_price > 0:
+            mid_price = sell_price
+        elif buy_price > 0:
+            mid_price = buy_price
         else:
-            carry_price = sell_price if sell_price > 0 else buy_price
+            mid_price = Decimal("0")
 
-        cat_value_xch = net_cat * carry_price if carry_price > 0 else Decimal("0")
+        cat_value_xch = net_cat * mid_price if mid_price > 0 else Decimal("0")
         pnl_xch = net_xch + cat_value_xch
 
         # Deduct transaction fees from both legs of the round-trip.

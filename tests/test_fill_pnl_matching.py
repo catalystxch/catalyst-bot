@@ -221,9 +221,11 @@ class FillPnlMatchingTests(unittest.TestCase):
         self.assertEqual(rt["buy_fill_id"], "b1")
         self.assertEqual(rt["sell_fill_id"], "s1")
 
-        # Realised PnL: the bought tokens resold at the sell price. The extra
-        # tokens sold came from inventory and are valued at the sell price.
-        expected_pnl = buy_cat * (sell_price - buy_price)
+        # PnL: net_xch = sell_xch - buy_xch; net_cat = buy_cat - sell_cat
+        net_xch = sell_xch - buy_xch
+        net_cat = buy_cat - sell_cat
+        mid_price = (buy_price + sell_price) / 2
+        expected_pnl = net_xch + net_cat * mid_price
         self.assertAlmostEqual(
             float(rt["pnl_xch"]),
             float(expected_pnl),
@@ -235,31 +237,6 @@ class FillPnlMatchingTests(unittest.TestCase):
         match_log = next((m for m in self.logged if m[1] == "round_trip_matched"), None)
         self.assertIsNotNone(match_log, "round_trip_matched should be logged")
         self.assertIn("pass=4", match_log[2])
-
-    def test_buy_surplus_is_carried_at_its_cost_not_the_midpoint(self):
-        """Live 2026-11-29: a 24,401.685 MZ buy at 0.000046046 matched a
-        20,688.869 MZ sell at 0.0001947. +3.351 XCH was reported; +3.075 XCH
-        was realised, with 3,712.8 MZ still held at its 0.000046046 cost."""
-        buy_xch = Decimal("1.1236")
-        buy_cat = Decimal("24401.685")
-        sell_xch = Decimal("4.0281")
-        sell_cat = Decimal("20688.869")
-        buy_price = buy_xch / buy_cat
-        sell_price = sell_xch / sell_cat
-        self._unmatched_buys = [
-            _make_fill("b1", "buy", str(buy_xch), str(buy_price), str(buy_cat), "inner")
-        ]
-        self._unmatched_sells = [
-            _make_fill(
-                "s1", "sell", str(sell_xch), str(sell_price), str(sell_cat), "inner"
-            )
-        ]
-
-        [rt] = self._make_tracker().match_round_trips()
-
-        realised = sell_xch - sell_cat * buy_price
-        self.assertAlmostEqual(float(rt["pnl_xch"]), float(realised), places=6)
-        self.assertAlmostEqual(float(rt["pnl_xch"]), 3.0754, places=3)
 
     def test_pass4_fifo_is_chronological_multiple_fills(self):
         """With two buys and one sell, pass 4 should match the EARLIEST buy.

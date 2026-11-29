@@ -13444,9 +13444,9 @@ class CoinManager:
             # The worker that owns the effect is still running its own wait.
             return True
         try:
-            import database
+            from database import get_submitted_coin_prep_awaiting_confirmation
 
-            if not database.get_submitted_coin_prep_awaiting_confirmation():
+            if not get_submitted_coin_prep_awaiting_confirmation():
                 return True
         except Exception as exc:
             log_event(
