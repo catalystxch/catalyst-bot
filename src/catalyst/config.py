@@ -653,7 +653,7 @@ class Config:
         )
 
         # ----- Coin Preparation -----
-        self.ENABLE_COIN_PREP = _bool("ENABLE_COIN_PREP", False)
+        self.ENABLE_COIN_PREP = _bool("ENABLE_COIN_PREP", True)
         # COIN_PREP_COOLDOWN_SECS removed 2026-04-17 (F77) — never read by
         # the coin-prep worker. The drip-topup worker has its own cooldown
         # via TOPUP_POOL_PCT rate limiting.

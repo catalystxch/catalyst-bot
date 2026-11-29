@@ -276,6 +276,7 @@ class TestTieredDripTopupSources(_TempDB):
                 patch.object(
                     cm, "_optional_topup_source_available", return_value=False
                 ) as source_mock,
+                patch.object(cm, "_fee_pool_enabled", return_value=False),
             ):
                 result = cm.needs_topup(active_buy_count=4, active_sell_count=4)
 

@@ -2731,7 +2731,10 @@ class CoinManager:
         return {k: v for k, v in tier_counts.items() if int(v or 0) > 0}
 
     def _fee_pool_enabled(self) -> bool:
-        return bool(getattr(cfg, "ENABLE_COIN_PREP", False)) and fee_pool_enabled()
+        # Same rule as coin_prep_worker: Coin Prep makes fee coins whenever a
+        # fee and a fee pool are configured, so the runtime must use them
+        # whether or not the ENABLE_COIN_PREP auto-prep toggle is on.
+        return fee_pool_enabled()
 
     def _tx_fee_mojos(self) -> int:
         return get_effective_transaction_fee_mojos()
