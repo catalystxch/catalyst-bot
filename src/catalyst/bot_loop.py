@@ -2978,6 +2978,90 @@ class BotLoop:
         except Exception:
             return 0.0
 
+    _LATCHED_RECONCILE_RETRY_SECONDS = 30.0
+
+    @staticmethod
+    def _latched_reconciliation_operations() -> list:
+        """``reconcile:`` operations named by the tripped safety latch."""
+
+        import json
+
+        import database
+
+        latch = database.get_runtime_safety_latch() or {}
+        if latch.get("state") != "tripped":
+            return []
+        try:
+            operation_ids = json.loads(latch.get("blocking_operation_ids_json") or "[]")
+        except (TypeError, ValueError):
+            return []
+        if not isinstance(operation_ids, list):
+            return []
+        return [
+            op
+            for op in operation_ids
+            if isinstance(op, str) and op.startswith("reconcile:")
+        ]
+
+    def _retry_latched_offer_reconciliations(self) -> None:
+        """Re-prove a latched fill or cancel from fresh wallet evidence.
+
+        Live v1.4.12, 2026-11-30 22:16: a fill was checked while Sage was
+        unsynced; the received MZ arrived a minute later, but the latch
+        (FILL_PROOF_INCOMPLETE) held the bot read-only because every cycle
+        ended in cancel settlement before fill detection could re-check it.
+        This runs the same proof-only startup pass, which commits only an
+        exact terminal proof and then releases the latch through the
+        database's journal proof gate.
+        """
+
+        try:
+            operations = self._latched_reconciliation_operations()
+            if not operations:
+                return
+            now = time.monotonic()
+            last = getattr(self, "_last_latched_reconcile_retry", None)
+            if last is not None and now - last < self._LATCHED_RECONCILE_RETRY_SECONDS:
+                return
+            self._last_latched_reconcile_retry = now
+            import sys
+
+            api = sys.modules.get("api_server")
+            recover = getattr(api, "recover_legacy_startup_reservations", None)
+            if not callable(recover):
+                return
+            result = recover() or {}
+            log_event(
+                "info",
+                "latched_reconciliation_retried",
+                f"Re-checked {len(operations)} latched offer reconciliation(s): "
+                f"{result.get('recovered', 0)} proven, "
+                f"{result.get('remaining', 0)} still unproven",
+                data={"operations": [op[:28] for op in operations]},
+            )
+        except Exception as exc:
+            log_event(
+                "warning",
+                "latched_reconciliation_retry_failed",
+                f"Latched offer reconciliation retry failed: {type(exc).__name__}",
+            )
+
+    @staticmethod
+    def _safety_latch_summary() -> str:
+        """Plain reason the safety latch is holding, for log messages."""
+
+        try:
+            import database
+            import mutation_gate
+
+            latch = database.get_runtime_safety_latch() or {}
+            if latch.get("state") != "tripped":
+                return "no safety latch"
+            code = str(latch.get("reason_code") or "")
+            return f"{mutation_gate.describe_reason(code)} [{code}]"
+        except Exception:
+            return "safety latch state unavailable"
+
     @staticmethod
     def _wallet_open_ids_ignoring_expiry(open_buys, open_sells, closed) -> set:
         """Trade ids the wallet still holds open, including past-expiry ones.
@@ -11887,6 +11971,10 @@ class BotLoop:
             # budget, tier filter, or cap trim happening to select the parent.
             if not self._enter_runtime_effect_phase("cancel"):
                 return
+            # A latched offer reconciliation (a fill or cancel checked while
+            # Sage could not prove it yet) is re-proven here; nothing else in
+            # the cycle reaches it while the latch holds the bot read-only.
+            self._retry_latched_offer_reconciliations()
             # A cancel submitted last cycle (e.g. a trim of a refresh parent)
             # may still await on-chain proof and hold the safety latch.
             # Settle it proof-only first; while it is unconfirmed, end this
@@ -11921,9 +12009,9 @@ class BotLoop:
                 log_event(
                     "info",
                     "refresh_lineage_waiting_for_cancel_confirmation",
-                    "A submitted cancel is awaiting authoritative confirmation; "
-                    "deferring refresh lineage recovery to the next cycle and "
-                    "keeping the bot active",
+                    "Waiting for an unfinished wallet action to be proven ("
+                    + self._safety_latch_summary()
+                    + "); deferring refresh lineage recovery to the next cycle",
                 )
                 self._post_queued_offers_while_cancel_pending()
                 return
