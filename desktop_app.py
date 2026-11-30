@@ -2333,9 +2333,9 @@ def _latch_names_offer_reconciliation() -> bool:
     try:
         import json as _json
 
-        import database as _database
+        from database import get_runtime_safety_latch
 
-        latch = _database.get_runtime_safety_latch() or {}
+        latch = get_runtime_safety_latch() or {}
         if latch.get("state") != "tripped":
             return False
         operation_ids = _json.loads(latch.get("blocking_operation_ids_json") or "[]")

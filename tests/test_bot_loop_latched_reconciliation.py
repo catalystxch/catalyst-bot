@@ -84,3 +84,16 @@ def test_deferral_log_names_the_real_latch_reason(monkeypatch):
 
     assert "FILL_PROOF_INCOMPLETE" in summary
     assert "cancel" not in summary.lower()
+
+
+def test_retry_time_counts_toward_the_proof_duration_allowance():
+    """Codex review on #287: the continuity check after proof-only work must
+    include the reconciliation retry's own duration."""
+    source = (
+        Path(__file__).resolve().parents[1] / "src" / "catalyst" / "bot_loop.py"
+    ).read_text(encoding="utf-8")
+    retry = source.index("self._retry_latched_offer_reconciliations()")
+    started = source.rindex(
+        "proof_started = self._runtime_recovery_monotonic()", 0, retry
+    )
+    assert retry - started < 200

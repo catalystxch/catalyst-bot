@@ -2986,8 +2986,6 @@ class BotLoop:
 
         import json
 
-        import database
-
         latch = database.get_runtime_safety_latch() or {}
         if latch.get("state") != "tripped":
             return []
@@ -3051,9 +3049,6 @@ class BotLoop:
         """Plain reason the safety latch is holding, for log messages."""
 
         try:
-            import database
-            import mutation_gate
-
             latch = database.get_runtime_safety_latch() or {}
             if latch.get("state") != "tripped":
                 return "no safety latch"
@@ -11974,6 +11969,7 @@ class BotLoop:
             # A latched offer reconciliation (a fill or cancel checked while
             # Sage could not prove it yet) is re-proven here; nothing else in
             # the cycle reaches it while the latch holds the bot read-only.
+            proof_started = self._runtime_recovery_monotonic()
             self._retry_latched_offer_reconciliations()
             # A cancel submitted last cycle (e.g. a trim of a refresh parent)
             # may still await on-chain proof and hold the safety latch.
@@ -11985,7 +11981,6 @@ class BotLoop:
             # normal continuity window; allow this known RPC boundary's own
             # observed duration (as the step-7c retry pass does) so a slow
             # proof read is not mistaken for a clock discontinuity.
-            proof_started = self._runtime_recovery_monotonic()
             settle_result = self.offer_manager.reconcile_submitted_cancels_only(
                 wait=False
             )
