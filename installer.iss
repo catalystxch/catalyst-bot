@@ -58,6 +58,9 @@ VersionInfoVersion={#MyAppVersion}
 DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
+; The desktop shortcut is ticked on every install and upgrade; an earlier
+; unticked answer is not reused (live 2026-11-30: website installs made none).
+UsePreviousTasks=no
 UsePreviousAppDir=yes
 
 ; Website downloads stay in current-user mode by default.  Existing in-app
@@ -108,7 +111,7 @@ WizardSmallImageFile=assets\bot_icon_new.png
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
-Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Additional shortcuts:"; Flags: unchecked
+Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Additional shortcuts:"
 
 [Files]
 ; Pack the entire PyInstaller output folder. The wildcard with
@@ -126,7 +129,7 @@ Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFile
 Name: "{autoprograms}\{#MyAppName} (Help)"; Filename: "{#MyAppURL}"
 Name: "{autoprograms}\Uninstall {#MyAppName}"; Filename: "{uninstallexe}"
 
-; Desktop shortcut (opt-in via task checkbox)
+; Desktop shortcut (ticked by default; the user can untick it)
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon; IconFilename: "{app}\{#MyAppExeName}"
 
 [Run]

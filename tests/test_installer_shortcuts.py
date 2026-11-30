@@ -29,3 +29,18 @@ def test_app_shortcuts_use_executable_embedded_icon():
 def test_app_shortcuts_do_not_reference_missing_assets_folder():
     for line in _icon_lines():
         assert r"{app}\assets\bot_icon_new.ico" not in line
+
+
+def test_desktop_shortcut_is_ticked_by_default_on_every_install():
+    """Live 2026-11-30: installs from the website made no desktop shortcut
+    because the task was opt-in and upgrades reused the unticked answer."""
+    text = INSTALLER.read_text(encoding="utf-8")
+    task = next(
+        line for line in text.splitlines() if line.startswith('Name: "desktopicon"')
+    )
+    assert "unchecked" not in task
+    assert "UsePreviousTasks=no" in text
+    assert any(
+        "{autodesktop}" in line and "Tasks: desktopicon" in line
+        for line in _icon_lines()
+    )

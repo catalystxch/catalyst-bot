@@ -9272,7 +9272,10 @@ class OfferManager:
     # -------------------------------------------------------------------
 
     def detect_expiring_offers(
-        self, open_offers: list, refresh_before_secs: int = None
+        self,
+        open_offers: list,
+        refresh_before_secs: int = None,
+        wallet_open_ids: set = None,
     ) -> List[str]:
         """Find offers approaching expiry so we can replace them BEFORE they die.
 
@@ -9284,7 +9287,11 @@ class OfferManager:
             open_offers: List of offer records from wallet sync
             refresh_before_secs: How far ahead to look (default: 5 min before expiry)
 
-        Returns list of trade_ids that are about to expire.
+        Returns trade_ids that are about to expire or have already expired,
+        already-expired ones first. Sage can keep listing an expired offer as
+        open; live 2026-11-30 38 offers expired at 05:46 while every refresh
+        attempt was refused, and once past expiry nothing selected them again,
+        so the ladder stayed mostly off the market until a restart.
         """
         if refresh_before_secs is None:
             refresh_before_secs = getattr(cfg, "OFFER_REFRESH_BEFORE", 1800)
@@ -9302,6 +9309,7 @@ class OfferManager:
             and offer.get("trade_id")
         }
         expiring = []
+        expired_already = []
 
         for offer in open_offers:
             trade_id = offer.get("trade_id", "")
@@ -9333,13 +9341,18 @@ class OfferManager:
             except Exception:
                 max_time_int = 0
 
-            if max_time_int > 0:
+            if max_time_int > 0 and trade_id:
                 time_left = max_time_int - now
-                if 0 < time_left < refresh_before_secs:
-                    if trade_id:
-                        expiring.append(trade_id)
+                if time_left <= 0:
+                    # Only an offer the wallet still lists as open needs a
+                    # cancel; one the wallet already reports expired is
+                    # retired by wallet reconciliation instead.
+                    if wallet_open_ids is None or trade_id in wallet_open_ids:
+                        expired_already.append(trade_id)
+                elif time_left < refresh_before_secs:
+                    expiring.append(trade_id)
 
-        expiring = list(dict.fromkeys(expiring))
+        expiring = list(dict.fromkeys(expired_already + expiring))
 
         if expiring:
             log_event(

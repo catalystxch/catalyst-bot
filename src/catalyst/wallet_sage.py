@@ -5509,6 +5509,16 @@ def _is_still_fillable(status_val, offer_record=None) -> bool:
     return status in FILLABLE
 
 
+def wallet_status_is_open(status_val) -> bool:
+    """True when the wallet's own status says open, ignoring local expiry.
+
+    ``_is_open_status`` with an offer record also closes an offer once its
+    expiry time passes. The expiry refresh needs the wallet's view alone, to
+    find offers the wallet still holds open after they expired.
+    """
+    return _is_open_status(status_val)
+
+
 def _is_open_status(status_val, offer_record=None, *, strict_unknown=False) -> bool:
     """Determine if an offer status represents an open/active offer.
 

@@ -667,6 +667,14 @@ def _exact_positive_int(value: Any, name: str) -> int:
     return value
 
 
+def describe_reason(reason_code: Any) -> str:
+    """Plain-language description of a gate reason code, for log messages."""
+
+    code = str(reason_code or "").strip()
+    head = code.split(":", 1)[0]
+    return _REASON_DESCRIPTIONS.get(head) or head or "unknown reason"
+
+
 def _safe_reason_code(reason: Any) -> str:
     if type(reason) is not str:
         return "MUTATION_GATE_SAFETY_STOP"
