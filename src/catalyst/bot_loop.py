@@ -2978,6 +2978,28 @@ class BotLoop:
         except Exception:
             return 0.0
 
+    @staticmethod
+    def _wallet_open_ids_ignoring_expiry(open_buys, open_sells, closed) -> set:
+        """Trade ids the wallet still holds open, including past-expiry ones.
+
+        Wallet classification moves an offer to ``closed`` once its expiry
+        time passes, even while Sage still reports it open. The expiry
+        refresh must still see those (Codex review on #286).
+        """
+
+        from wallet import wallet_status_is_open
+
+        ids = {
+            str(o.get("trade_id"))
+            for o in list(open_buys or []) + list(open_sells or [])
+            if o.get("trade_id")
+        }
+        for record in closed or []:
+            trade_id = record.get("trade_id") if isinstance(record, dict) else None
+            if trade_id and wallet_status_is_open(record.get("status")):
+                ids.add(str(trade_id))
+        return ids
+
     def _offer_expiry_elapsed(self, offer: Dict, now_ts: float) -> bool:
         """Return True only when a persisted offer has a valid elapsed expiry."""
         expires_at = str((offer or {}).get("expires_at") or "").strip()
@@ -12107,11 +12129,9 @@ class BotLoop:
             expiring_tids = self.offer_manager.detect_expiring_offers(
                 all_open,
                 refresh_before_secs=cfg.OFFER_REFRESH_BEFORE,
-                wallet_open_ids={
-                    str(o.get("trade_id"))
-                    for o in list(open_buys) + list(open_sells)
-                    if o.get("trade_id")
-                },
+                wallet_open_ids=self._wallet_open_ids_ignoring_expiry(
+                    open_buys, open_sells, closed
+                ),
             )
             # ── Incremental reaction: cap expiry refreshes per cycle ──
             _max_refresh = int(getattr(cfg, "CYCLE_MAX_EXPIRY_REFRESH", 4) or 4)

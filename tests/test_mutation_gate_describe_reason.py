@@ -31,3 +31,24 @@ def test_refresh_deferral_log_does_not_claim_a_pending_cancel():
     block = source[start : start + 400]
     assert "awaits confirmation" not in block
     assert "describe_reason(exc.reason_code)" in block
+
+
+def test_expiry_refresh_sees_offers_the_wallet_holds_open_past_expiry():
+    """Codex review on #286: classification closes a past-expiry offer by
+    local time, so the refresh must read the wallet's own status."""
+    import time
+
+    from bot_loop import BotLoop
+
+    past = int(time.time()) - 60
+    open_buys = [{"trade_id": "live"}]
+    closed = [
+        # Sage still reports it open; only local time closed it.
+        {"trade_id": "stranded", "status": "PENDING_ACCEPT", "max_time": past},
+        {"trade_id": "cancelled", "status": "CANCELLED", "max_time": past},
+        {"trade_id": "done", "status": 4},
+    ]
+
+    ids = BotLoop._wallet_open_ids_ignoring_expiry(open_buys, [], closed)
+
+    assert ids == {"live", "stranded"}
