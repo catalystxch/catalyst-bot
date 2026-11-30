@@ -12105,7 +12105,13 @@ class BotLoop:
                     f"Expiry refresh proceeding with wallet-open offers only: {e}",
                 )
             expiring_tids = self.offer_manager.detect_expiring_offers(
-                all_open, refresh_before_secs=cfg.OFFER_REFRESH_BEFORE
+                all_open,
+                refresh_before_secs=cfg.OFFER_REFRESH_BEFORE,
+                wallet_open_ids={
+                    str(o.get("trade_id"))
+                    for o in list(open_buys) + list(open_sells)
+                    if o.get("trade_id")
+                },
             )
             # ── Incremental reaction: cap expiry refreshes per cycle ──
             _max_refresh = int(getattr(cfg, "CYCLE_MAX_EXPIRY_REFRESH", 4) or 4)
@@ -12141,8 +12147,8 @@ class BotLoop:
                     log_event(
                         "info",
                         "step7_refresh_deferred",
-                        "Pre-emptive refresh deferred while a submitted cancel "
-                        "awaits confirmation",
+                        "Pre-emptive refresh deferred by the safety gate: "
+                        + mutation_gate.describe_reason(exc.reason_code),
                         data={"reason_code": exc.reason_code},
                     )
                     cancel_result = {}

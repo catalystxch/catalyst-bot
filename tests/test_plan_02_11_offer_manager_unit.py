@@ -415,10 +415,32 @@ class TestDetectExpiringOffers(_OM):
         result = self._manager.detect_expiring_offers([self._make_offer("tid1", far)])
         self.assertEqual(result, [])
 
-    def test_already_expired_excluded(self):
-        past = int(time.time()) - 100
-        result = self._manager.detect_expiring_offers([self._make_offer("tid1", past)])
-        self.assertEqual(result, [])
+    def test_already_expired_is_refreshed_first(self):
+        """Live 2026-11-30: 38 offers passed expiry while refreshes were
+        refused, Sage still listed them open, and nothing selected them again."""
+        now = int(time.time())
+        offers = [
+            self._make_offer("soon", now + 600),
+            self._make_offer("expired", now - 100),
+            self._make_offer("far", now + 7200),
+        ]
+
+        result = self._manager.detect_expiring_offers(offers, refresh_before_secs=1800)
+
+        self.assertEqual(result, ["expired", "soon"])
+
+    def test_expired_offer_the_wallet_no_longer_lists_is_left_to_reconciliation(self):
+        now = int(time.time())
+        offers = [
+            self._make_offer("wallet-expired", now - 100),
+            self._make_offer("db-only-expired", now - 100),
+        ]
+
+        result = self._manager.detect_expiring_offers(
+            offers, refresh_before_secs=1800, wallet_open_ids={"wallet-expired"}
+        )
+
+        self.assertEqual(result, ["wallet-expired"])
 
     def test_no_valid_times_excluded(self):
         offer = {"trade_id": "tid1"}
