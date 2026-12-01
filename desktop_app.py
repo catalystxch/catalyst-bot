@@ -2252,9 +2252,9 @@ def _initialize_startup_ownership(*, initialize_storage: bool = True) -> dict:
         # every transition is still re-authorized against the registry.
         "INVALID_LINEAGE",
     }
-    if (
-        authorization.get("allowed") is False
-        and authorization.get("reason_code") in legacy_recovery_reasons
+    if authorization.get("allowed") is False and (
+        authorization.get("reason_code") in legacy_recovery_reasons
+        or _latch_names_offer_reconciliation()
     ):
         for attempt in range(_LEGACY_STARTUP_RECOVERY_MAX_ATTEMPTS):
             recovery = None
@@ -2275,9 +2275,9 @@ def _initialize_startup_ownership(*, initialize_storage: bool = True) -> dict:
                 # Legacy migration is proof-bound and fail-closed. A Sage
                 # restart can make its read-only evidence briefly unavailable.
                 pass
-            if (
-                authorization.get("allowed") is True
-                or authorization.get("reason_code") not in legacy_recovery_reasons
+            if authorization.get("allowed") is True or (
+                authorization.get("reason_code") not in legacy_recovery_reasons
+                and not _latch_names_offer_reconciliation()
             ):
                 break
             remaining = (
@@ -2318,6 +2318,32 @@ def _initialize_startup_ownership(*, initialize_storage: bool = True) -> dict:
         except Exception:
             pass
     return authorization
+
+
+def _latch_names_offer_reconciliation() -> bool:
+    """True when the tripped safety latch names a ``reconcile:`` blocker.
+
+    An offer reconciliation that returned UNKNOWN (for example a fill checked
+    while Sage was briefly unsynced) trips the latch with the proof's own
+    reason code, such as FILL_PROOF_INCOMPLETE. That code is not in the fixed
+    recovery list, so startup never re-ran the proof and stayed in startup
+    settlement indefinitely (live 2026-11-30 22:16).
+    """
+
+    try:
+        import json as _json
+
+        from database import get_runtime_safety_latch
+
+        latch = get_runtime_safety_latch() or {}
+        if latch.get("state") != "tripped":
+            return False
+        operation_ids = _json.loads(latch.get("blocking_operation_ids_json") or "[]")
+    except Exception:
+        return False
+    return isinstance(operation_ids, list) and any(
+        isinstance(op, str) and op.startswith("reconcile:") for op in operation_ids
+    )
 
 
 def _startup_lease_owner_proven_dead() -> bool:

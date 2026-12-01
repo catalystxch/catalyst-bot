@@ -10015,3 +10015,62 @@ def test_coin_prep_claim_waits_for_an_offer_prepare_in_progress(
     offer.join(5.0)
     claim.join(5.0)
     assert entered == ["wallet-effect:coin-prep:" + "b" * 64]
+
+
+def test_desktop_reproves_a_latched_fill_reconciliation_at_startup(monkeypatch):
+    """Live 2026-11-30 22:16: a fill checked while Sage was unsynced latched
+    FILL_PROOF_INCOMPLETE. That reason was not in the recovery list, so every
+    restart sat in startup settlement and Sage login was refused."""
+    import api_server
+
+    desktop_app = _import_desktop_app_without_rewrapping_pytest_streams(monkeypatch)
+    blocked = {
+        "allowed": False,
+        "reason_code": "FILL_PROOF_INCOMPLETE",
+        "failed_check": "unresolved_operations",
+    }
+    state = {"proven": False}
+    calls = []
+
+    def authorize():
+        calls.append("authorize")
+        if state["proven"]:
+            return {"allowed": True, "reason_code": "", "failed_check": None}
+        return blocked
+
+    def recover():
+        calls.append("recover")
+        state["proven"] = True
+        return {"examined": 1, "recovered": 1, "remaining": 0}
+
+    monkeypatch.setattr(database, "init_database", lambda: None)
+    monkeypatch.setattr(
+        database,
+        "get_runtime_safety_latch",
+        lambda: {
+            "state": "tripped",
+            "reason_code": "FILL_PROOF_INCOMPLETE",
+            "blocking_operation_ids_json": '["reconcile:' + "a" * 64 + '"]',
+        },
+    )
+    monkeypatch.setattr(api_server, "initialize_mutation_runtime", authorize)
+    monkeypatch.setattr(api_server, "recover_legacy_startup_reservations", recover)
+
+    result = desktop_app._initialize_startup_ownership()
+
+    assert result["allowed"] is True
+    assert "recover" in calls
+
+
+def test_desktop_does_not_run_reconciliation_pass_for_other_latches(monkeypatch):
+    desktop_app = _import_desktop_app_without_rewrapping_pytest_streams(monkeypatch)
+    monkeypatch.setattr(
+        database,
+        "get_runtime_safety_latch",
+        lambda: {
+            "state": "tripped",
+            "reason_code": "COIN_PREP_EFFECT_UNKNOWN",
+            "blocking_operation_ids_json": '["coin-prep:' + "b" * 64 + '"]',
+        },
+    )
+    assert desktop_app._latch_names_offer_reconciliation() is False
