@@ -12590,6 +12590,7 @@
                             <strong>Clearer startup safety screen</strong> - If CATalyst cannot start, the screen says why, startup errors go to crash.log, and Start fresh can set an unreadable data folder aside as a dated backup.<br>
                             <strong>Restart Sage</strong> - If Sage stops responding, the Restart Sage button by the wallet badge closes and reopens it and signs back in to the same wallet.<br>
                             <strong>Steadier cancels and settings</strong> - Retried cancels go out together in one Sage bulk transaction, and settings changed while the bot runs are kept.<br>
+                            <strong>Wallet switch shown clearly</strong> - If Sage is switched to another wallet while the bot runs, the wallet badge now shows Wrong wallet and the health check stays unhealthy until you switch back.<br>
                             <strong>Unproven fills are re-checked</strong> - If a fill is checked while Sage is briefly out of sync, the bot now re-checks it every cycle and on restart instead of staying read-only.<br>
                             <strong>Expired offers are replaced</strong> - If an offer passes its 24-hour expiry while Sage still lists it as open, the bot now cancels and replaces it, instead of leaving that part of the ladder off the market. The installer now ticks the desktop shortcut by default.<br>
                             <strong>Top-ups settle on their own</strong> - A coin top-up that confirms after its first wait is now settled by the next bot cycle, so it can no longer hold the bot read-only until a restart.<br>
@@ -31438,7 +31439,11 @@
                     : 'offline');
             const wl = _walletLabel || 'Sage';
 
-            if (status === 'no_peers') {
+            if (status === 'wrong_wallet') {
+                indicator.classList.add('sync-unhealthy');
+                label.textContent = 'Wrong wallet';
+                indicator.title = wl + ' is on a different wallet than the one this bot trades with. Switch it back in ' + wl + ' to resume trading.';
+            } else if (status === 'no_peers') {
                 indicator.classList.add('sync-unhealthy');
                 label.textContent = 'No Peers';
                 indicator.title = wl + ' wallet RPC is running but has 0 peer connections — transactions cannot be broadcast. Restart Sage to reconnect.';
