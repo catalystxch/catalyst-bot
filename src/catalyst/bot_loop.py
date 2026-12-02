@@ -18368,6 +18368,36 @@ class BotLoop:
     # Health Monitor Thread (V1 parity)
     # -------------------------------------------------------------------
 
+    def _effective_wallet_health(self, health: dict, wallet_type: str):
+        """Return ``(status, healthy, wrong_wallet_active)`` for one poll.
+
+        Sage counts as healthy when it answers and reports ``synced``, unless
+        its active key is not the one this bot trades with. Live 2026-12-01
+        11:27:53 the operator switched Sage's wallet: the bot could not sign
+        and paused trading, but the health log said "Sage wallet recovered".
+        """
+
+        wallet_info = health.get("wallet", {}) or {}
+        wallet_sync_state = str(wallet_info.get("sync_state") or "").strip().lower()
+        # Only treat Sage as "service ok" when the RPC explicitly says synced.
+        # Previously "unknown" was accepted which let a failing
+        # get_sync_status RPC look healthy.
+        sage_wallet_service_ok = (
+            wallet_type == "sage"
+            and bool(wallet_info.get("reachable"))
+            and wallet_sync_state == "synced"
+        )
+        wrong_wallet_active = wallet_type == "sage" and bool(
+            getattr(self, "_sage_fp_mismatch_active", False)
+        )
+        status = (
+            "wrong_wallet" if wrong_wallet_active else health.get("status", "unknown")
+        )
+        healthy = (
+            bool(health.get("healthy")) or sage_wallet_service_ok
+        ) and not wrong_wallet_active
+        return status, healthy, wrong_wallet_active
+
     def _check_sage_fingerprint_drift(self):
         """Detect when Sage's active fingerprint has drifted from the one
         CATalyst logged in with. This catches the case where the operator
@@ -18490,15 +18520,11 @@ class BotLoop:
                 # genuinely has nothing to sync (empty) will still flow
                 # through the node/peer/fill-tracker checks and is not
                 # relevant for live-operation health anyway.
-                sage_wallet_service_ok = (
-                    wallet_type == "sage"
-                    and bool(wallet_info.get("reachable"))
-                    and wallet_sync_state == "synced"
-                )
-                effective_status = health.get("status", "unknown")
-                effective_healthy = (
-                    bool(health.get("healthy")) or sage_wallet_service_ok
-                )
+                (
+                    effective_status,
+                    effective_healthy,
+                    wrong_wallet_active,
+                ) = self._effective_wallet_health(health, wallet_type)
 
                 with self._chia_health_lock:
                     self._chia_health["status"] = effective_status
@@ -18543,6 +18569,11 @@ class BotLoop:
 
                     # Build descriptive reason
                     reasons = []
+                    if wrong_wallet_active:
+                        reasons.append(
+                            "Sage is on a different wallet than the one this bot "
+                            "trades with"
+                        )
                     if not wallet_info.get("reachable"):
                         reasons.append("wallet RPC unreachable")
                     elif wallet_type != "sage" and not wallet_info.get("synced"):
