@@ -388,3 +388,47 @@ def test_over_cap_later_cat_shape_is_replayed_as_smaller_cat_batches(
     assert result["estimated_preparation_fee_mojos"] == (
         baseline["estimated_preparation_fee_mojos"] + 20
     )
+
+
+def test_over_block_projected_native_stage_is_split_not_refused(staged, monkeypatch):
+    """Issue #289: a single-batch shape over the 11G block limit used to stop
+    the preview with FEE_PROJECTION_COST_UNAVAILABLE instead of splitting."""
+    staged["config"].BUY_EXTREME_TIER_COUNT = 1
+    baseline = preview()
+    native = baseline["stages"][1]
+    assert (native["stage_id"], native["transaction_count_max"]) == ("prep_xch", 1)
+    single_outputs = native["profile"]["output_count_max"]
+    projection = import_module("coin_prep_fee_projection")
+    real = projection.project_standard_cost
+
+    def over_block_when_unsplit(**profile):
+        if (
+            profile["cat_inputs"] == 0
+            and profile["xch_outputs"] == single_outputs
+            and profile.get("native_ephemeral_outputs") == single_outputs
+        ):
+            return projection._unavailable("FEE_PROJECTION_COST_EXCEEDS_BLOCK")
+        return real(**profile)
+
+    monkeypatch.setattr(projection, "project_standard_cost", over_block_when_unsplit)
+    result = preview()
+    assert result["available"] is True, result
+    split = result["stages"][1]
+    assert split["stage_id"] == "prep_xch"
+    assert split["transaction_count_max"] == 2
+    assert split["profile"]["output_count_max"] < single_outputs
+    assert "split_under_per_transaction_cost_cap" in split["profile"]["assumptions"]
+
+
+def test_unexecutable_projection_still_refuses_the_preview(staged, monkeypatch):
+    staged["config"].BUY_EXTREME_TIER_COUNT = 1
+    projection = import_module("coin_prep_fee_projection")
+    monkeypatch.setattr(
+        projection,
+        "project_standard_cost",
+        lambda **profile: projection._unavailable("FEE_PROJECTION_COST_UNAVAILABLE"),
+    )
+    result = preview()
+    assert result["available"] is False
+    assert result["reason"] == "FEE_PROJECTION_COST_UNAVAILABLE"
+    assert result.get("preview_id") is None

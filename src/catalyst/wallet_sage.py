@@ -1881,7 +1881,7 @@ def _identity_observed_at_utc() -> str:
     import datetime
 
     return (
-        _identity_now_utc()
+        mutation_gate.next_identity_observation_time(_identity_now_utc)
         .astimezone(datetime.timezone.utc)
         .isoformat(timespec="microseconds")
         .replace("+00:00", "Z")
@@ -3323,11 +3323,26 @@ def validate_unsigned_transaction_effect(result: Dict, contract: Dict) -> Dict:
     return sealed
 
 
+# chia Err.BLOCK_COST_EXCEEDS_MAX, as chia_rs raises ValueError("ValidationError", 23).
+_BLOCK_COST_EXCEEDS_MAX = 23
+
+
 def _unsigned_bundle_conditions(result: Dict):
     """Parse and execute an unsigned bundle without signing or RPC effects."""
+    outcome, execution = _unsigned_bundle_execution(result)
+    return execution if outcome == "ok" else None
+
+
+def _unsigned_bundle_execution(result: Dict):
+    """Execute an unsigned bundle: ("ok", (spends, conditions)), or a refusal.
+
+    ``("cost_exceeds_block", None)`` means the bundle parsed and failed only
+    because its CLVM cost exceeds one block's maximum; anything else that does
+    not execute is ``("invalid", None)``.
+    """
 
     if type(result) is not dict or type(result.get("coin_spends")) is not list:
-        return None
+        return ("invalid", None)
     try:
         from chia_rs import (
             CoinSpend,
@@ -3346,7 +3361,7 @@ def _unsigned_bundle_conditions(result: Dict):
         spends = []
         for raw_spend in result["coin_spends"]:
             if type(raw_spend) is not dict or type(raw_spend.get("coin")) is not dict:
-                return None
+                return ("invalid", None)
             spend = dict(raw_spend)
             coin = dict(spend["coin"])
             coin["parent_coin_info"] = prefixed_hex(coin.get("parent_coin_info"))
@@ -3356,25 +3371,37 @@ def _unsigned_bundle_conditions(result: Dict):
             spend["solution"] = prefixed_hex(spend.get("solution"))
             spends.append(CoinSpend.from_json_dict(spend))
         if not spends:
-            return None
+            return ("invalid", None)
         constants = ConsensusConstants.from_bytes(
             bytes.fromhex(_MAINNET_CONSENSUS_CONSTANTS_HEX)
         )
-        conditions = get_conditions_from_spendbundle(
-            SpendBundle(spends, G2Element()),
-            constants.MAX_BLOCK_COST_CLVM,
-            constants,
-            uint32(0xFFFFFFFF),
-        )
-        return (spends, conditions) if int(conditions.cost) > 0 else None
+        try:
+            conditions = get_conditions_from_spendbundle(
+                SpendBundle(spends, G2Element()),
+                constants.MAX_BLOCK_COST_CLVM,
+                constants,
+                uint32(0xFFFFFFFF),
+            )
+        except ValueError as exc:
+            if exc.args == ("ValidationError", _BLOCK_COST_EXCEEDS_MAX):
+                return ("cost_exceeds_block", None)
+            raise
+        if int(conditions.cost) > 0:
+            return ("ok", (spends, conditions))
+        return ("invalid", None)
     except (AttributeError, KeyError, TypeError, ValueError):
-        return None
+        return ("invalid", None)
 
 
 def estimate_unsigned_transaction_cost(result: Dict) -> Optional[int]:
     """Return executable cost only; this alone does not prove effect identity."""
     execution = _unsigned_bundle_conditions(result)
     return int(execution[1].cost) if execution is not None else None
+
+
+def unsigned_cost_exceeds_block_limit(result: Dict) -> bool:
+    """True only if the bundle parses but costs more than one block allows."""
+    return _unsigned_bundle_execution(result)[0] == "cost_exceeds_block"
 
 
 def inspect_unsigned_transaction_effect(result: Dict, contract: Dict) -> Dict:

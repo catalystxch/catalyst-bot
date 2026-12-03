@@ -906,7 +906,10 @@ def read_staged_prep_fee_snapshot(request_options: dict, *, quote_provider) -> d
     """
     from chia_rs import CoinSpend
     from coin_prep_batch_plan import BatchPlan, PlannedOutput
-    from coin_prep_fee_projection import project_standard_cost
+    from coin_prep_fee_projection import (
+        PROJECTION_OVER_BLOCK_COST,
+        project_standard_cost,
+    )
     from coin_prep_fee_pricing import (
         MAX_PREP_BATCHES,
         MAX_PREP_TRANSACTION_COST,
@@ -1131,6 +1134,10 @@ def read_staged_prep_fee_snapshot(request_options: dict, *, quote_provider) -> d
         except ValueError:
             return "FEE_PROJECTION_PROFILE_INVALID"
         if projection["available"] is not True:
+            if projection["reason"] == "FEE_PROJECTION_COST_EXCEEDS_BLOCK":
+                # A lower bound on the true cost: one more than a block holds.
+                # The loops below split or trim it like any over-cap shape (#289).
+                return PROJECTION_OVER_BLOCK_COST
             return projection["reason"]
         return projection["cost"]
 

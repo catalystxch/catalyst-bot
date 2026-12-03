@@ -1734,6 +1734,7 @@ def test_adapter_identity_rechecks_are_never_inside_broad_exception_catches():
 def test_adapter_identity_timestamps_are_taken_after_rpc(monkeypatch):
     import wallet_sage
 
+    monkeypatch.setitem(mutation_gate._identity_observation_state, "last", None)
     events = []
     monkeypatch.setattr(
         wallet_sage,
@@ -1827,6 +1828,7 @@ def test_sage_signing_guard_never_initializes_or_changes_wallet_state(monkeypatc
 def test_chia_identity_timestamp_is_observed_after_rpc(monkeypatch):
     import wallet_chia
 
+    monkeypatch.setitem(mutation_gate._identity_observation_state, "last", None)
     events = []
     monkeypatch.setattr(
         wallet_chia,
@@ -2336,3 +2338,114 @@ def test_all_production_mutator_imports_route_through_wallet_dispatcher():
                         )
 
     assert bypasses == []
+
+
+# --- Issue #289: coarse Windows clock must not make fresh identity stale -----
+
+_COARSE_TICK = timedelta(microseconds=15_625)
+
+
+def _coarse_clock():
+    """Wall clock that advances in 15.6 ms steps, like Python 3.12 on Windows."""
+    import time as _time
+
+    base = datetime(2026, 12, 3, 13, 49, 19, tzinfo=timezone.utc)
+    start = _time.monotonic()
+
+    def read():
+        ticks = int((_time.monotonic() - start) / _COARSE_TICK.total_seconds())
+        return base + ticks * _COARSE_TICK
+
+    return read
+
+
+def _sage_key():
+    return {
+        "name": "Expected Wallet",
+        "fingerprint": 123456789,
+        "network_id": "mainnet",
+        "kind": "bls",
+        "has_secrets": True,
+    }
+
+
+def _recheck_chain(monkeypatch, clock):
+    """Four back-to-back identity rechecks, as one unsigned CAT build does."""
+    import wallet_sage
+
+    monkeypatch.setattr(wallet_sage, "_identity_now_utc", clock)
+    monkeypatch.setattr(wallet_sage, "_get_current_key_read_only", _sage_key)
+    binding = _binding(
+        name="Expected Wallet",
+        bound_at_utc=(clock() - timedelta(seconds=1))
+        .isoformat(timespec="microseconds")
+        .replace("+00:00", "Z"),
+    )
+    previous, decisions = None, []
+    # One recheck each for: identity, create_transaction, rpc, rpc:send.
+    for _ in range(4):
+        decision = mutation_gate.validate_wallet_identity(
+            binding,
+            wallet_sage.get_wallet_identity(),
+            now=clock(),
+            last_observed_at_utc=previous,
+        )
+        decisions.append(decision["reason"])
+        if decision["allowed"]:
+            previous = decision["observed_at_utc"]
+    return decisions
+
+
+def test_same_tick_identity_rechecks_used_to_be_refused_as_stale(monkeypatch):
+    """The #289 root cause: equal timestamps from one clock tick look stale."""
+    monkeypatch.setitem(mutation_gate._identity_observation_state, "last", None)
+    monkeypatch.setattr(
+        mutation_gate, "next_identity_observation_time", lambda clock: clock()
+    )
+    decisions = _recheck_chain(monkeypatch, _coarse_clock())
+    assert "WALLET_IDENTITY_STALE" in decisions
+
+
+def test_same_tick_identity_rechecks_wait_for_the_next_tick(monkeypatch):
+    monkeypatch.setitem(mutation_gate._identity_observation_state, "last", None)
+    decisions = _recheck_chain(monkeypatch, _coarse_clock())
+    assert decisions == ["identity_verified"] * 4
+
+
+def test_identity_observation_time_is_never_invented(monkeypatch):
+    """A stopped clock is not stepped forward: the gate still fails closed."""
+    monkeypatch.setitem(mutation_gate._identity_observation_state, "last", None)
+    frozen = datetime(2026, 12, 3, 13, 49, 19, tzinfo=timezone.utc)
+    first = mutation_gate.next_identity_observation_time(lambda: frozen)
+    second = mutation_gate.next_identity_observation_time(lambda: frozen)
+    assert first == second == frozen
+    assert (
+        mutation_gate.validate_wallet_identity(
+            _binding(
+                name="Expected Wallet",
+                bound_at_utc="2026-12-03T13:49:18.000000Z",
+            ),
+            _identity(observed_at_utc="2026-12-03T13:49:19.000000Z"),
+            now=frozen,
+            last_observed_at_utc="2026-12-03T13:49:19.000000Z",
+        )["reason"]
+        == "WALLET_IDENTITY_STALE"
+    )
+
+
+def test_identity_observation_does_not_wait_on_a_far_earlier_clock(monkeypatch):
+    calls = []
+    monkeypatch.setitem(
+        mutation_gate._identity_observation_state,
+        "last",
+        datetime(2026, 12, 3, 13, 0, tzinfo=timezone.utc),
+    )
+    earlier = datetime(2026, 8, 16, 12, 0, tzinfo=timezone.utc)
+
+    def clock():
+        calls.append(1)
+        return earlier
+
+    observed = mutation_gate.next_identity_observation_time(clock)
+    assert observed == earlier
+    assert calls == [1]

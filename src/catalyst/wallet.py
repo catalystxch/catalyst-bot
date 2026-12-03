@@ -1715,6 +1715,13 @@ def estimate_unsigned_transaction_cost(result: dict):
     return callback(result)
 
 
+def unsigned_cost_exceeds_block_limit(result: dict) -> bool:
+    callback = getattr(_wallet_adapter, "unsigned_cost_exceeds_block_limit", None)
+    if WALLET_TYPE != "sage" or not callable(callback):
+        return False
+    return callback(result) is True
+
+
 def inspect_unsigned_transaction_effect(result: dict, contract: dict):
     callback = getattr(_wallet_adapter, "inspect_unsigned_transaction_effect", None)
     if WALLET_TYPE != "sage" or not callable(callback):
