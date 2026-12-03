@@ -1101,7 +1101,8 @@ def _utc_now() -> datetime:
 # fresh observations could share a timestamp and be refused as stale (#289).
 _IDENTITY_TICK_WAIT_SECONDS = 0.05
 _identity_observation_lock = threading.Lock()
-_last_identity_observation: Optional[datetime] = None
+# The latest identity observation time handed out in this process.
+_identity_observation_state: dict[str, Optional[datetime]] = {"last": None}
 
 
 def next_identity_observation_time(clock: Callable[[], datetime]) -> datetime:
@@ -1113,18 +1114,17 @@ def next_identity_observation_time(clock: Callable[[], datetime]) -> datetime:
     the future. If the clock does not advance in time, the reading is returned
     unchanged and the identity gate still refuses it as stale: fail closed.
     """
-    global _last_identity_observation
     budget = timedelta(seconds=_IDENTITY_TICK_WAIT_SECONDS)
     with _identity_observation_lock:
         observed = _as_utc(clock())
-        last = _last_identity_observation
+        last = _identity_observation_state["last"]
         if last is not None and last - budget <= observed <= last:
             deadline = time.monotonic() + _IDENTITY_TICK_WAIT_SECONDS
             while observed <= last and time.monotonic() < deadline:
                 time.sleep(0.0005)
                 observed = _as_utc(clock())
         if last is None or observed > last:
-            _last_identity_observation = observed
+            _identity_observation_state["last"] = observed
         return observed
 
 

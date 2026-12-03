@@ -1734,7 +1734,7 @@ def test_adapter_identity_rechecks_are_never_inside_broad_exception_catches():
 def test_adapter_identity_timestamps_are_taken_after_rpc(monkeypatch):
     import wallet_sage
 
-    monkeypatch.setattr(mutation_gate, "_last_identity_observation", None)
+    monkeypatch.setitem(mutation_gate._identity_observation_state, "last", None)
     events = []
     monkeypatch.setattr(
         wallet_sage,
@@ -1828,7 +1828,7 @@ def test_sage_signing_guard_never_initializes_or_changes_wallet_state(monkeypatc
 def test_chia_identity_timestamp_is_observed_after_rpc(monkeypatch):
     import wallet_chia
 
-    monkeypatch.setattr(mutation_gate, "_last_identity_observation", None)
+    monkeypatch.setitem(mutation_gate._identity_observation_state, "last", None)
     events = []
     monkeypatch.setattr(
         wallet_chia,
@@ -2382,7 +2382,8 @@ def _recheck_chain(monkeypatch, clock):
         .replace("+00:00", "Z"),
     )
     previous, decisions = None, []
-    for _step in ("identity", "create_transaction", "rpc", "rpc:send"):
+    # One recheck each for: identity, create_transaction, rpc, rpc:send.
+    for _ in range(4):
         decision = mutation_gate.validate_wallet_identity(
             binding,
             wallet_sage.get_wallet_identity(),
@@ -2397,7 +2398,7 @@ def _recheck_chain(monkeypatch, clock):
 
 def test_same_tick_identity_rechecks_used_to_be_refused_as_stale(monkeypatch):
     """The #289 root cause: equal timestamps from one clock tick look stale."""
-    monkeypatch.setattr(mutation_gate, "_last_identity_observation", None)
+    monkeypatch.setitem(mutation_gate._identity_observation_state, "last", None)
     monkeypatch.setattr(
         mutation_gate, "next_identity_observation_time", lambda clock: clock()
     )
@@ -2406,14 +2407,14 @@ def test_same_tick_identity_rechecks_used_to_be_refused_as_stale(monkeypatch):
 
 
 def test_same_tick_identity_rechecks_wait_for_the_next_tick(monkeypatch):
-    monkeypatch.setattr(mutation_gate, "_last_identity_observation", None)
+    monkeypatch.setitem(mutation_gate._identity_observation_state, "last", None)
     decisions = _recheck_chain(monkeypatch, _coarse_clock())
     assert decisions == ["identity_verified"] * 4
 
 
 def test_identity_observation_time_is_never_invented(monkeypatch):
     """A stopped clock is not stepped forward: the gate still fails closed."""
-    monkeypatch.setattr(mutation_gate, "_last_identity_observation", None)
+    monkeypatch.setitem(mutation_gate._identity_observation_state, "last", None)
     frozen = datetime(2026, 12, 3, 13, 49, 19, tzinfo=timezone.utc)
     first = mutation_gate.next_identity_observation_time(lambda: frozen)
     second = mutation_gate.next_identity_observation_time(lambda: frozen)
@@ -2434,14 +2435,17 @@ def test_identity_observation_time_is_never_invented(monkeypatch):
 
 def test_identity_observation_does_not_wait_on_a_far_earlier_clock(monkeypatch):
     calls = []
-    monkeypatch.setattr(
-        mutation_gate,
-        "_last_identity_observation",
+    monkeypatch.setitem(
+        mutation_gate._identity_observation_state,
+        "last",
         datetime(2026, 12, 3, 13, 0, tzinfo=timezone.utc),
     )
     earlier = datetime(2026, 8, 16, 12, 0, tzinfo=timezone.utc)
-    assert (
-        mutation_gate.next_identity_observation_time(lambda: calls.append(1) or earlier)
-        == earlier
-    )
+
+    def clock():
+        calls.append(1)
+        return earlier
+
+    observed = mutation_gate.next_identity_observation_time(clock)
+    assert observed == earlier
     assert calls == [1]
