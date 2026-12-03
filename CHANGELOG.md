@@ -7,6 +7,18 @@ be reconstructed from GitHub Releases and tag history where available.
 
 ## Unreleased
 
+Coin Prep fee preview on Windows: fixed two refusals (#289).
+
+- Fixed `UNSIGNED_BUILD_REFUSED/WALLET_IDENTITY_STALE`. Python 3.12 reads the
+  Windows clock in 15.6 ms ticks, so two fresh wallet identity checks a few ms
+  apart could get the same timestamp and be refused as stale. Each new
+  identity observation now waits, for at most 50 ms, until the clock moves
+  past the previous one. It never takes a timestamp from the future.
+- Fixed `FEE_PROJECTION_COST_UNAVAILABLE` for wallets with many XCH coins.
+  A later Coin Prep stage too large for one block is now split into more
+  batches instead of stopping the preview. Shapes that do not execute still
+  refuse.
+
 Coin Prep fee preview: say which check refused an unsigned transaction (#289).
 
 - `UNSIGNED_EFFECT_NOT_INSPECTABLE` now carries a sub-code naming the exact

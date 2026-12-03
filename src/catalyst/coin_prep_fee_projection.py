@@ -19,6 +19,9 @@ _CAT_HASH = bytes.fromhex(
     "37bef360ee858133b69d595a906dc45d01af50379dad515eb9518abb7c1d2a7a"
 )
 _MAX_AMOUNT = (1 << 63) - 1
+# Mainnet MAX_BLOCK_COST_CLVM + 1: the least cost a FEE_PROJECTION_COST_EXCEEDS_BLOCK
+# shape can have. Always above the per-transaction cap, so callers split it.
+PROJECTION_OVER_BLOCK_COST = 11_000_000_001
 _ASSUMPTIONS = [
     "standard_p2_cat2_only",
     "max_width_atomic_amounts",
@@ -238,8 +241,13 @@ def project_standard_cost(
         )
         spends.append(CoinSpend(coin, cat_puzzle, solution).to_json_dict())
         subtotal += coin.amount
+    bundle = {"coin_spends": spends}
     try:
-        cost = wallet.estimate_unsigned_transaction_cost({"coin_spends": spends})
+        cost = wallet.estimate_unsigned_transaction_cost(bundle)
+        if cost is None and wallet.unsigned_cost_exceeds_block_limit(bundle):
+            # Not a pricing failure: this shape needs more, smaller batches.
+            # Callers split or trim on it exactly as on an over-cap cost.
+            return _unavailable("FEE_PROJECTION_COST_EXCEEDS_BLOCK")
     except (ValueError, TypeError, AttributeError, RuntimeError):
         return _unavailable("FEE_PROJECTION_COST_UNAVAILABLE")
     if type(cost) is not int or not 0 < cost <= 11_000_000_000:

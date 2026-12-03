@@ -372,3 +372,38 @@ def test_fragmented_cat_batch_profile_executes_within_consensus(puzzles):
 def test_invalid_cat_split_profiles_refuse(puzzles, change):
     with pytest.raises(ValueError, match="FEE_PROJECTION_PROFILE_INVALID"):
         _project(puzzles, **change)
+
+
+def test_shape_over_one_block_is_reported_as_such_not_as_unexecutable(puzzles):
+    """Issue #289: 50 XCH roots creating 96 targets plus change, each through an
+    intermediate spend, executes but exceeds 11G cost. Callers split it."""
+    result = _project(
+        puzzles, xch_inputs=50, xch_outputs=97, native_ephemeral_outputs=97
+    )
+    assert result["available"] is False
+    assert result["reason"] == "FEE_PROJECTION_COST_EXCEEDS_BLOCK"
+    assert result["cost"] is None
+    halved = _project(
+        puzzles, xch_inputs=50, xch_outputs=49, native_ephemeral_outputs=49
+    )
+    assert halved["available"] is True
+    assert 0 < halved["cost"] < 11_000_000_000
+
+
+def test_only_a_block_cost_failure_is_reported_as_over_block(monkeypatch):
+    malformed = {
+        "coin_spends": [
+            {
+                "coin": {
+                    "parent_coin_info": "31" * 32,
+                    "puzzle_hash": "32" * 32,
+                    "amount": 1,
+                },
+                "puzzle_reveal": "ff",
+                "solution": "80",
+            }
+        ]
+    }
+    assert wallet_sage.unsigned_cost_exceeds_block_limit(malformed) is False
+    assert wallet_sage.unsigned_cost_exceeds_block_limit({"coin_spends": []}) is False
+    assert wallet_sage.unsigned_cost_exceeds_block_limit(None) is False

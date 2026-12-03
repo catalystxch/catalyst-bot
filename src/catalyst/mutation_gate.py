@@ -1093,6 +1093,41 @@ def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+# Identity observations must be strictly later than the previous one
+# (validate_wallet_identity: ``observed <= previous`` is WALLET_IDENTITY_STALE).
+# Python < 3.13 on Windows reads wall time with GetSystemTimeAsFileTime, which
+# advances in 15.6 ms ticks unless some process raises the timer rate. One
+# unsigned build re-observes identity four times a few ms apart, so two honest,
+# fresh observations could share a timestamp and be refused as stale (#289).
+_IDENTITY_TICK_WAIT_SECONDS = 0.05
+_identity_observation_lock = threading.Lock()
+_last_identity_observation: Optional[datetime] = None
+
+
+def next_identity_observation_time(clock: Callable[[], datetime]) -> datetime:
+    """Read ``clock`` for a new identity observation, strictly after the last one.
+
+    If the clock has not yet moved past the previous observation (same tick,
+    or a step back of at most the wait budget), wait for it to advance, up to
+    50 ms. The timestamp is always a real clock reading, never invented or in
+    the future. If the clock does not advance in time, the reading is returned
+    unchanged and the identity gate still refuses it as stale: fail closed.
+    """
+    global _last_identity_observation
+    budget = timedelta(seconds=_IDENTITY_TICK_WAIT_SECONDS)
+    with _identity_observation_lock:
+        observed = _as_utc(clock())
+        last = _last_identity_observation
+        if last is not None and last - budget <= observed <= last:
+            deadline = time.monotonic() + _IDENTITY_TICK_WAIT_SECONDS
+            while observed <= last and time.monotonic() < deadline:
+                time.sleep(0.0005)
+                observed = _as_utc(clock())
+        if last is None or observed > last:
+            _last_identity_observation = observed
+        return observed
+
+
 def _as_utc(value: Any) -> datetime:
     if isinstance(value, datetime):
         if value.tzinfo is None or value.utcoffset() is None:

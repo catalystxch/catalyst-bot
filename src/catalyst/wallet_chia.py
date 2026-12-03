@@ -106,7 +106,7 @@ def _identity_now_utc():
 
 def _identity_observed_at_utc() -> str:
     return (
-        _identity_now_utc()
+        mutation_gate.next_identity_observation_time(_identity_now_utc)
         .astimezone(datetime.timezone.utc)
         .isoformat(timespec="microseconds")
         .replace("+00:00", "Z")
