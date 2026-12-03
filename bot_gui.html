@@ -36633,7 +36633,7 @@ function closeCtgErrorModal() {
             _coinPrepFeeAgeTimer = setInterval(updateCoinPrepFeeFreshness, 1000);
         }
 
-        function showCoinPrepFeeUnavailable(reason, providerFailures = []) {
+        function showCoinPrepFeeUnavailable(reason, providerFailures = [], reasonDetail = '') {
             _coinPrepFeePreview = null;
             if (_coinPrepFeeAgeTimer !== null) clearInterval(_coinPrepFeeAgeTimer);
             _coinPrepFeeAgeTimer = null;
@@ -36643,7 +36643,11 @@ function closeCtgErrorModal() {
             if (panel) panel.style.display = 'block';
             if (details) details.style.display = 'none';
             if (capRow) capRow.style.display = 'none';
-            const suffix = reason ? ` (${reason})` : '';
+            // The server's sub-code names the exact refused check (issue #289),
+            // e.g. SUMMARY_INPUTS_MISSING; only stable upper-case codes are shown.
+            const detailCode = /^[A-Z][A-Z0-9_]{2,63}(\/[A-Z][A-Z0-9_]{2,63})?$/.test(String(reasonDetail || ''))
+                ? `: ${reasonDetail}` : '';
+            const suffix = reason ? ` (${reason}${detailCode})` : '';
             const labels = { full_node_rpc: 'Full node', coinset: 'Coinset' };
             const reasons = {
                 fee_provider_unsynced: 'not synced', fee_provider_unavailable: 'unavailable',
@@ -36687,7 +36691,7 @@ function closeCtgErrorModal() {
                 const data = await response.json();
                 if (requestSequence !== _coinPrepFeeRequestSequence) return false;
                 if (!response.ok || data.success !== true || data.available !== true || !data.preview_id) {
-                    showCoinPrepFeeUnavailable(data.reason || data.error || `HTTP ${response.status}`, data.provider_failures);
+                    showCoinPrepFeeUnavailable(data.reason || data.error || `HTTP ${response.status}`, data.provider_failures, data.reason_detail);
                     return false;
                 }
                 _coinPrepFeePreview = data;

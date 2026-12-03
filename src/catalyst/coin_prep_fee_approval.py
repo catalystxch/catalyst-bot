@@ -577,12 +577,15 @@ def preview_coin_prep_fees(request_options: dict) -> dict:
 
     context = read_staged_prep_fee_snapshot(request_options, quote_provider=quote_fee)
     if context["available"] is not True:
-        return {
+        result = {
             "available": False,
             "reason": context["reason"],
             "dispatch_authorized": False,
             "provider_failures": fee_failure_diagnostics(context),
         }
+        if type(context.get("reason_detail")) is str:
+            result["reason_detail"] = context["reason_detail"]
+        return result
     campaign = context["campaign"]
     scope = resolve_server_fee_scope(
         identity=context["identity"],

@@ -397,3 +397,69 @@ def test_cat_and_fee_change_roles_and_actions_are_shared_with_execution():
     assert actions[0]["id"] == {"type": "existing", "asset_id": "c" * 64}
     assert actions[2]["id"] == {"type": "xch"}
     assert actions[-1] == {"type": "fee", "amount": "10"}
+
+
+def test_refused_inspection_names_check_and_logs_only_response_shape(
+    inspection, monkeypatch
+):
+    """Issue #289: a refusal names the failed check and logs structure only."""
+    service = _service()
+    logged = []
+    monkeypatch.setattr(
+        service, "slog", lambda *args, **kwargs: logged.append((args, kwargs))
+    )
+    inspection[0]["summary"].pop("inputs")
+    result = service.inspect_batch_unsigned(_plan(), ADDRESS, None)
+    assert result == {
+        "available": False,
+        "cost": None,
+        "reason": "UNSIGNED_EFFECT_NOT_INSPECTABLE",
+        "detail": "SUMMARY_INPUTS_MISSING",
+    }
+    assert len(logged) == 1
+    (category, message), kwargs = logged[0]
+    assert category == "COIN_PREP"
+    assert "SUMMARY_INPUTS_MISSING" in message
+    shape = kwargs["data"]["response_shape"]
+    assert shape["summary_keys"] == ["fee"]
+    assert shape["inputs"] == "null"
+    assert shape["coin_spends"] == 1
+    text = json.dumps(kwargs["data"])
+    for secret in (SOURCE, OUTPUT, ADDRESS, PUZZLE, "1000", "2000"):
+        assert secret not in text
+
+
+def test_response_shape_reports_types_not_values():
+    shape = _service().unsigned_response_shape(_response())
+    assert shape == {
+        "keys": ["coin_spends", "summary"],
+        "summary": "dict",
+        "coin_spends": 1,
+        "summary_keys": ["fee", "inputs"],
+        "fee": "str",
+        "inputs": 1,
+        "input_keys": ["address", "amount", "asset", "coin_id", "outputs"],
+        "output_keys": ["address", "amount", "burning", "coin_id", "receiving"],
+        "outputs": 1,
+        "input_assets": {"null": 1},
+        "amount_types": ["str"],
+    }
+    assert _service().unsigned_response_shape(None) == {"type": "null"}
+
+
+def test_builder_refusal_reason_reaches_the_inspection(inspection, monkeypatch):
+    service = _service()
+    monkeypatch.setattr(service, "slog", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        wallet,
+        "build_transaction_rpc",
+        lambda ids, actions: {
+            "success": False,
+            "error": "blocked",
+            "reason": "WALLET_IDENTITY_STALE",
+        },
+    )
+    result = service.inspect_batch_unsigned(_plan(), ADDRESS, None)
+    assert result["reason"] == "UNSIGNED_EFFECT_NOT_INSPECTABLE"
+    assert result["detail"] == "UNSIGNED_BUILD_REFUSED"
+    assert result["upstream_reason"] == "WALLET_IDENTITY_STALE"

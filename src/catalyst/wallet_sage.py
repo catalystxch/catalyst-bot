@@ -3092,8 +3092,28 @@ def build_transaction_rpc(
     return result
 
 
-def _unsigned_effect_refusal(reason: str) -> Dict:
-    return {"success": False, "reason": reason}
+def _unsigned_effect_refusal(reason: str, detail: Optional[str] = None) -> Dict:
+    refusal = {"success": False, "reason": reason}
+    if detail:
+        # A stable sub-code naming the exact check that failed. It is
+        # diagnostic only: the refusal stays a refusal whatever it says.
+        refusal["detail"] = detail
+    return refusal
+
+
+def _upstream_refusal_code(result: Dict) -> Optional[str]:
+    """The builder's own stable refusal code, if it gave one.
+
+    ``wallet.build_transaction_rpc`` reports identity-gate blocks and Sage RPC
+    failures as ``{"success": False, ...}`` dicts. Without this the preview
+    only ever said UNSIGNED_EFFECT_NOT_INSPECTABLE, hiding the actual cause.
+    Free text is never copied: only codes matching the stable-code pattern.
+    """
+    for key in ("reason", "error_code", "error"):
+        value = result.get(key)
+        if type(value) is str and _STABLE_CODE_RE.fullmatch(value):
+            return value
+    return None
 
 
 def _canonical_hex(value) -> str:
@@ -3141,17 +3161,29 @@ def validate_unsigned_transaction_effect(result: Dict, contract: Dict) -> Dict:
     Outputs which are also inputs are internal ephemeral spends; only external
     roots and final unspent outputs are compared with the immutable contract.
     """
-    if (
-        type(result) is not dict
-        or type(contract) is not dict
-        or result.get("success") is False
-        or result.get("error")
-    ):
-        return _unsigned_effect_refusal("UNSIGNED_EFFECT_NOT_INSPECTABLE")
+    not_inspectable = "UNSIGNED_EFFECT_NOT_INSPECTABLE"
+    if type(result) is not dict:
+        return _unsigned_effect_refusal(not_inspectable, "UNSIGNED_BUILD_NO_RESPONSE")
+    if type(contract) is not dict:
+        return _unsigned_effect_refusal(not_inspectable, "EFFECT_CONTRACT_MALFORMED")
+    if result.get("success") is False or result.get("error"):
+        refusal = _unsigned_effect_refusal(not_inspectable, "UNSIGNED_BUILD_REFUSED")
+        upstream = _upstream_refusal_code(result)
+        if upstream:
+            refusal["upstream_reason"] = upstream
+        return refusal
     summary = result.get("summary")
-    inputs = summary.get("inputs") if type(summary) is dict else None
-    if type(inputs) is not list or not inputs or not result.get("coin_spends"):
-        return _unsigned_effect_refusal("UNSIGNED_EFFECT_NOT_INSPECTABLE")
+    if type(summary) is not dict:
+        return _unsigned_effect_refusal(not_inspectable, "SUMMARY_MISSING")
+    inputs = summary.get("inputs")
+    if type(inputs) is not list:
+        return _unsigned_effect_refusal(not_inspectable, "SUMMARY_INPUTS_MISSING")
+    if not inputs:
+        return _unsigned_effect_refusal(not_inspectable, "SUMMARY_INPUTS_EMPTY")
+    if not result.get("coin_spends"):
+        return _unsigned_effect_refusal(not_inspectable, "COIN_SPENDS_MISSING")
+    # Names the check in progress so a malformed field is reported precisely.
+    check = "EFFECT_CONTRACT_MALFORMED"
     try:
         source_ids = {_canonical_hex(value) for value in contract["source_coin_ids"]}
         fee_ids = {_canonical_hex(value) for value in contract.get("fee_coin_ids", [])}
@@ -3159,9 +3191,11 @@ def validate_unsigned_transaction_effect(result: Dict, contract: Dict) -> Dict:
             raise ValueError("invalid claimed input cohorts")
         expected_roots = source_ids | fee_ids
         expected_fee = _exact_summary_mojos(contract["fee_mojos"])
+        check = "SUMMARY_FEE_MALFORMED"
         if _exact_summary_mojos(summary.get("fee")) != expected_fee:
             return _unsigned_effect_refusal("FEE_MISMATCH")
 
+        check = "SUMMARY_INPUT_MALFORMED"
         input_by_id = {}
         all_output_ids = set()
         duplicate_output = False
@@ -3193,6 +3227,7 @@ def validate_unsigned_transaction_effect(result: Dict, contract: Dict) -> Dict:
 
         source_asset = str(contract.get("source_asset", "")).lower()
         cat_asset_id = _canonical_hex(contract.get("cat_asset_id"))
+        check = "SUMMARY_ASSET_MALFORMED"
         for coin_id in root_ids:
             asset, asset_id = _summary_asset_id(input_by_id[coin_id].get("asset"))
             expected_asset = "xch" if coin_id in fee_ids else source_asset
@@ -3203,10 +3238,12 @@ def validate_unsigned_transaction_effect(result: Dict, contract: Dict) -> Dict:
         actual_outputs = []
         input_ids = set(input_by_id)
         for parent in inputs:
+            check = "SUMMARY_ASSET_MALFORMED"
             asset, asset_id = _summary_asset_id(parent.get("asset"))
             if asset == "cat" and asset_id != cat_asset_id:
                 return _unsigned_effect_refusal("SOURCE_ASSET_MISMATCH")
             for output in parent["outputs"]:
+                check = "SUMMARY_OUTPUT_MALFORMED"
                 output_id = _canonical_hex(output.get("coin_id"))
                 if output_id in input_ids:
                     continue
@@ -3219,6 +3256,7 @@ def validate_unsigned_transaction_effect(result: Dict, contract: Dict) -> Dict:
                 )
                 actual_effects.append(effect)
                 actual_outputs.append((*effect, output_id))
+        check = "EFFECT_CONTRACT_OUTPUTS_MALFORMED"
         expected_effects = []
         for output in contract["outputs"]:
             if type(output) is not dict:
@@ -3266,7 +3304,7 @@ def validate_unsigned_transaction_effect(result: Dict, contract: Dict) -> Dict:
                     }
                 )
     except (KeyError, TypeError, ValueError, AttributeError):
-        return _unsigned_effect_refusal("UNSIGNED_EFFECT_NOT_INSPECTABLE")
+        return _unsigned_effect_refusal(not_inspectable, check)
 
     sealed = dict(result)
     sealed["success"] = True
