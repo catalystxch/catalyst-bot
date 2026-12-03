@@ -400,3 +400,45 @@ def test_invalid_constraints_are_rejected_before_wallet_reads(
     with pytest.raises(ValueError):
         _price(monkeypatch, transport, reserves=reserves, target_seconds=target)
     assert transport["fees"] == transport["costs"] == []
+
+
+def test_refused_unsigned_build_reports_its_exact_check(monkeypatch, transport):
+    """Issue #289: the preview says which check refused, still fail-closed."""
+
+    def refused(ids, actions):
+        transport["fees"].append(None)
+        return {"success": False, "error": "blocked", "reason": "WALLET_IDENTITY_STALE"}
+
+    monkeypatch.setattr(wallet, "build_transaction_rpc", refused)
+    result = _price(monkeypatch, transport)
+    assert result["available"] is False
+    assert result["reason"] == "UNSIGNED_EFFECT_NOT_INSPECTABLE"
+    assert result["reason_detail"] == "UNSIGNED_BUILD_REFUSED/WALLET_IDENTITY_STALE"
+    assert result["dispatch_authorized"] is False
+    assert "inspection" not in result and "plan" not in result
+    assert transport["costs"] == []
+
+
+def test_malformed_summary_detail_reaches_pricing(monkeypatch, transport):
+    original = wallet.build_transaction_rpc
+
+    def without_inputs(ids, actions):
+        value = original(ids, actions)
+        value["summary"].pop("inputs")
+        return value
+
+    monkeypatch.setattr(wallet, "build_transaction_rpc", without_inputs)
+    result = _price(monkeypatch, transport)
+    assert result["reason"] == "UNSIGNED_EFFECT_NOT_INSPECTABLE"
+    assert result["reason_detail"] == "SUMMARY_INPUTS_MISSING"
+    assert transport["costs"] == []
+
+
+def test_inspection_detail_accepts_only_stable_codes():
+    detail = _service()._inspection_detail
+    assert detail({"detail": "SUMMARY_MISSING"}) == "SUMMARY_MISSING"
+    assert detail({"detail": "free text, xch1abc"}) is None
+    assert detail({"detail": "SUMMARY_MISSING", "upstream_reason": "bad"}) == (
+        "SUMMARY_MISSING"
+    )
+    assert detail(None) is None

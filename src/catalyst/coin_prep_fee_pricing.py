@@ -5,6 +5,7 @@ is cost/effect inspection evidence, never permission to dispatch. Live callers
 must revalidate identity/inventory and enforce durable consent and journal fencing.
 """
 
+import re
 import time
 
 from coin_prep_batch_plan import BatchConstraints, BatchRefusal, plan_batch
@@ -19,6 +20,7 @@ from fee_estimation import (
 )
 
 MAX_PREP_BATCHES = 8
+_STABLE_CODE = re.compile(r"[A-Z][A-Z0-9_]{2,63}")
 # Chia's mempool refuses any spend bundle costing more than half a block
 # (MAX_BLOCK_COST_CLVM // 2). Share the cancel cap so no prep batch is
 # dispatched that the relay must reject.
@@ -74,13 +76,34 @@ def is_current_fee_quote(quote, cost, target_seconds, *, now=None):
     )
 
 
-def _unavailable(reason, quote=None):
-    return {
+def _unavailable(reason, quote=None, inspection=None):
+    result = {
         "available": False,
         "reason": reason,
         "dispatch_authorized": False,
         "provider_failures": fee_failure_diagnostics(quote),
     }
+    detail = _inspection_detail(inspection)
+    if detail:
+        result["reason_detail"] = detail
+    return result
+
+
+def _inspection_detail(inspection):
+    """Stable sub-code of a refused unsigned inspection, e.g. for the UI.
+
+    ``SUMMARY_INPUTS_MISSING`` or ``UNSIGNED_BUILD_REFUSED/WALLET_IDENTITY_STALE``.
+    Only upper-case codes pass; it never carries wallet data or free text.
+    """
+    if type(inspection) is not dict:
+        return None
+    parts = [
+        inspection.get(key)
+        for key in ("detail", "upstream_reason")
+        if type(inspection.get(key)) is str
+        and _STABLE_CODE.fullmatch(inspection.get(key))
+    ]
+    return "/".join(parts) or None
 
 
 def price_next_prep_batch(
@@ -140,7 +163,8 @@ def price_next_prep_batch(
                 fee = 1
                 continue
             return _unavailable(
-                reason if type(reason) is str else "FEE_UNSIGNED_COST_UNAVAILABLE"
+                reason if type(reason) is str else "FEE_UNSIGNED_COST_UNAVAILABLE",
+                inspection=inspection,
             )
         if inspection["cost"] > MAX_PREP_TRANSACTION_COST:
             fitted = _fit_cost_cap(
@@ -207,7 +231,8 @@ def _fit_cost_cap(
         ):
             reason = inspection.get("reason") if type(inspection) is dict else None
             return _unavailable(
-                reason if type(reason) is str else "FEE_UNSIGNED_COST_UNAVAILABLE"
+                reason if type(reason) is str else "FEE_UNSIGNED_COST_UNAVAILABLE",
+                inspection=inspection,
             )
         if inspection["cost"] > MAX_PREP_TRANSACTION_COST:
             high = middle - 1

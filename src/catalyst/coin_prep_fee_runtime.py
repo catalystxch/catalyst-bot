@@ -795,6 +795,11 @@ def read_next_prep_fee_snapshot(request_options: dict) -> dict:
         "provider_failures": pricing.get("provider_failures", []),
         "available": pricing["available"],
         "reason": pricing["reason"],
+        **(
+            {"reason_detail": pricing["reason_detail"]}
+            if type(pricing.get("reason_detail")) is str
+            else {}
+        ),
         "dispatch_authorized": False,
     }
 

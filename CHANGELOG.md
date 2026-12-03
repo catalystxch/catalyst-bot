@@ -7,6 +7,17 @@ be reconstructed from GitHub Releases and tag history where available.
 
 ## Unreleased
 
+Coin Prep fee preview: say which check refused an unsigned transaction (#289).
+
+- `UNSIGNED_EFFECT_NOT_INSPECTABLE` now carries a sub-code naming the exact
+  failed check (for example `SUMMARY_INPUTS_MISSING` or
+  `UNSIGNED_BUILD_REFUSED/WALLET_IDENTITY_STALE`), shown in the Coin Prep fee
+  panel. A refusal from the wallet identity gate or a Sage RPC error keeps its
+  own reason instead of being reported as an unreadable response.
+- Each refusal logs the Sage response's structure (field names, types and
+  counts only, no coin IDs, addresses or amounts). Coin Prep still stays
+  blocked whenever the full unsigned effect cannot be verified.
+
 Thin-market mode: build and keep a ladder on any token, however thin or new.
 
 - Added `THIN_MARKET_MODE` (on by default). The ladder no longer needs outside
