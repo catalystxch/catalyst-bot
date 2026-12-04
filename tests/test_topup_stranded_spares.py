@@ -47,9 +47,7 @@ def manager(monkeypatch):
         "outer": Decimal("2.5176"),
         "extreme": Decimal("1.3427"),
     }
-    monkeypatch.setattr(
-        mgr, "_configured_tier_sizes_xch", lambda *a, **k: dict(sizes)
-    )
+    monkeypatch.setattr(mgr, "_configured_tier_sizes_xch", lambda *a, **k: dict(sizes))
     return mgr
 
 
@@ -116,10 +114,14 @@ def test_outer_rebuild_recycles_stranded_coins_not_fresh_extreme(manager):
         patch.object(
             manager,
             "_filter_out_durable_reconciliation_protected_ids",
-            side_effect=lambda ids: list(ids),
+            side_effect=list,
         ),
-        patch.object(manager, "_filter_out_protected_coin_ids", side_effect=lambda ids: list(ids), create=True),
-        patch.object(manager, "_record_topup_pool_refund", lambda *a, **k: None, create=True),
+        patch.object(
+            manager, "_filter_out_protected_coin_ids", side_effect=list, create=True
+        ),
+        patch.object(
+            manager, "_record_topup_pool_refund", lambda *a, **k: None, create=True
+        ),
         patch.object(manager, "_is_topup_source_backed_off", return_value=False),
         patch.object(coin_manager, "log_event"),
     ):
