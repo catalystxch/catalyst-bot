@@ -140,3 +140,11 @@ def test_setup_page_plan_cards_match_current_spacescan_plans():
     assert "$3/mo" in cards and "$9/mo" in cards and "$25/mo" in cards
     assert "5 requests/min per IP" in cards
     assert "XCH buys a full year" in cards
+
+
+def test_preflight_log_names_its_warnings():
+    src = (ROOT / "src" / "catalyst" / "bot_loop.py").read_text(encoding="utf-8")
+    start = src.index('"preflight_run",')
+    block = src[start - 600 : start + 600]
+    assert 'c.status == "warn"' in block
+    assert "_pf_warn_txt" in block

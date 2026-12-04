@@ -7365,13 +7365,20 @@ class BotLoop:
             from doctor import run_preflight
 
             preflight = run_preflight(force=True)
+            # Name the warnings in the log line itself: "OK with 2 warnings"
+            # on its own gives the operator nothing to act on.
+            _pf_warns = [c for c in preflight.checks if c.status == "warn"]
+            _pf_warn_txt = "; ".join(f"{c.name}: {c.message}" for c in _pf_warns)
             log_event(
                 "info",
                 "preflight_run",
-                preflight.summary,
+                preflight.summary + (f" — {_pf_warn_txt}" if _pf_warn_txt else ""),
                 data={
                     "can_start": preflight.can_start,
                     "duration_ms": round(preflight.duration_ms, 1),
+                    "warnings": [
+                        {"name": c.name, "message": c.message} for c in _pf_warns
+                    ],
                 },
             )
             if not preflight.can_start:
