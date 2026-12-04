@@ -37199,6 +37199,9 @@ function closeCtgErrorModal() {
                     showToast('Fee estimate refreshed. Review it and approve again.', 'info', 7000);
                     return;
                 }
+                // This launch attempt uses the choice. A failure from here on
+                // (e.g. a refused history reset) must ask the question again.
+                _coinPrepHistoryChoice = null;
                 if (btn) btn.textContent = 'Recording fee approval…';
                 const approvalResponse = await apiFetch(`${API_URL}/coin-prep/fee-approval`, {
                     method: 'POST',

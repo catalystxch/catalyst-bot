@@ -623,7 +623,8 @@ def test_expiry_during_history_choice_refreshes_and_keeps_the_choice(page):
                 await startCoinPrepFromModal();
                 return {afterExpiry, calls: window.__feeCalls,
                         historyAsked: window.__historyAsked,
-                        approvedPreview: window.__approvedPreview};
+                        approvedPreview: window.__approvedPreview,
+                        rememberedAfterLaunch: _coinPrepHistoryChoice};
             } finally {
                 Date.now = originalDateNow;
             }
@@ -639,6 +640,8 @@ def test_expiry_during_history_choice_refreshes_and_keeps_the_choice(page):
     assert result["calls"][-1] == "/api/coin-prep/fee-approval"
     assert result["historyAsked"] == 1
     assert result["approvedPreview"] == "2" * 64
+    # The failed launch consumed the choice; a retry asks again.
+    assert result["rememberedAfterLaunch"] is None
 
 
 def test_fee_endpoints_have_native_desktop_bridge_equivalence(page):
