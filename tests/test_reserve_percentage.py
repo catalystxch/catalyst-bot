@@ -20,7 +20,6 @@ from api_test_support import api_mutations_permitted
 
 import api_server
 import config
-from config import normalize_reserve_pct
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -46,13 +45,13 @@ ROOT = Path(__file__).resolve().parents[1]
     ],
 )
 def test_normalize_reserve_pct_accepts_blank_and_0_to_75(raw, expected):
-    assert normalize_reserve_pct(raw) == expected
+    assert config.normalize_reserve_pct(raw) == expected
 
 
 @pytest.mark.parametrize("raw", ["-1", "75.01", "100", "abc", "nan", "inf"])
 def test_normalize_reserve_pct_rejects_out_of_range(raw):
     with pytest.raises(ValueError):
-        normalize_reserve_pct(raw)
+        config.normalize_reserve_pct(raw)
 
 
 def test_config_loads_reserve_pct_and_ignores_bad_values(monkeypatch):
@@ -127,13 +126,21 @@ def test_bulk_save_rejects_out_of_range_reserve_pct(client):
     assert any("XCH_RESERVE_PCT" in str(e) for e in body.get("errors", [])), body
 
 
-def test_real_config_round_trips_reserve_pct():
+def test_real_config_round_trips_reserve_pct(tmp_path, monkeypatch):
+    # Work on a private copy of the test .env: xdist workers share one data
+    # directory, and concurrent writes to the shared file collide on Windows.
+    env_path = tmp_path / ".env"
+    shutil.copyfile(config._ENV_PATH, env_path)
+    monkeypatch.setattr(config, "_ENV_PATH", str(env_path))
+    for key in ("XCH_RESERVE_PCT", "CAT_RESERVE_PCT"):
+        monkeypatch.setenv(key, os.environ.get(key, ""))
     cfg = api_server.cfg
     before = (cfg.XCH_RESERVE_PCT, cfg.CAT_RESERVE_PCT)
     try:
         assert cfg.update("XCH_RESERVE_PCT", "5", source="test")
         assert cfg.XCH_RESERVE_PCT == "5"
         assert cfg.to_dict()["XCH_RESERVE_PCT"] == "5"
+        assert "XCH_RESERVE_PCT='5'" in env_path.read_text(encoding="utf-8")
         assert cfg.update("XCH_RESERVE_PCT", "", source="test")
         assert cfg.XCH_RESERVE_PCT == ""
     finally:
@@ -156,6 +163,9 @@ _GUI_FUNCTIONS = (
     "setReservePercent",
     "updateReserveFromSlider",
     "updateReserveFromInput",
+    "_fieldValue",
+    "snapshotSettings",
+    "hasUnsavedSettingsChanges",
 )
 
 
@@ -181,7 +191,11 @@ const els = {};
 function el(id, value) { els[id] = { id, value: value, textContent: '' }; return els[id]; }
 ['configXchReserve', 'configCatReserve'].forEach((id) => el(id, ''));
 el('configXchReserveSlider', '25'); el('configCatReserveSlider', '25');
-['xchReservePercent', 'catReservePercent', 'xchReservePctMode', 'catReservePctMode'].forEach((id) => el(id, ''));
+['xchReservePercent', 'catReservePercent', 'xchReservePctMode', 'catReservePctMode',
+ 'configXchReservePct', 'configCatReservePct'].forEach((id) => el(id, ''));
+const SETTINGS_FIELD_IDS = ['configXchReserve', 'configCatReserve', 'configXchReservePct', 'configCatReservePct'];
+let _settingsSnapshot = null;
+function updateUnsavedBadge() {}
 const document = { getElementById: (id) => els[id] || null };
 let balances = { xch: 194.5593, cat: 4031802.753 };
 function getWalletBalance(type) { return balances[type]; }
@@ -196,6 +210,7 @@ const snap = (label) => { out[label] = {
   xchSlider: String(els.configXchReserveSlider.value), catSlider: String(els.configCatReserveSlider.value),
   xchPct: getRememberedReservePct('xch'), catPct: getRememberedReservePct('cat'),
   xchHint: els.xchReservePctMode.textContent, catHint: els.catReservePctMode.textContent,
+  xchField: els.configXchReservePct.value, catField: els.configCatReservePct.value,
 }; };
 
 // Loading a saved config: XCH remembered at 5%, CAT fixed.
@@ -225,6 +240,19 @@ snap('afterTyping');
 balances = { xch: 0, cat: 0 };
 applyRememberedReservePcts();
 snap('zeroBalance');
+
+// A preset that lands on the already-saved amount still counts as unsaved.
+balances = { xch: 100, cat: 1000000 };
+setRememberedReservePct('xch', null);
+els.configXchReserve.value = '5';
+snapshotSettings();
+const dirtyBefore = hasUnsavedSettingsChanges();
+setReservePercent('xch', 5);
+out.samePresetAmount = {
+  xch: els.configXchReserve.value,
+  dirtyBefore,
+  dirtyAfter: hasUnsavedSettingsChanges(),
+};
 
 console.log(JSON.stringify(out));
 """
@@ -269,6 +297,14 @@ def test_settings_form_remembers_and_reapplies_reserve_pct(tmp_path):
     assert typed["xch"] == "12"  # fixed amount kept, not recalculated
     assert float(typed["cat"]) == 100000  # still 10%, now of 1,000,000
 
+    assert loaded["xchField"] == "5" and loaded["catField"] == ""
+    assert typed["xchField"] == "" and typed["catField"] == "10"
+
+    same = out["samePresetAmount"]
+    assert float(same["xch"]) == 5
+    assert same["dirtyBefore"] is False
+    assert same["dirtyAfter"] is True
+
     zero = out["zeroBalance"]
     assert zero["xch"] == "12"
     assert float(zero["cat"]) == 100000
@@ -281,6 +317,9 @@ def test_settings_form_saves_and_loads_reserve_pct():
     assert "g('XCH_RESERVE_PCT')" in html and "g('CAT_RESERVE_PCT')" in html
     assert """oninput="onReserveAmountTyped('xch');""" in html
     assert """oninput="onReserveAmountTyped('cat');""" in html
+    field_ids = html.split("const SETTINGS_FIELD_IDS = [", 1)[1].split("];", 1)[0]
+    assert "'configXchReservePct'" in field_ids
+    assert "'configCatReservePct'" in field_ids
     smart = html.split("applyRememberedReservePcts();", 1)
     assert len(smart) == 2
     assert (

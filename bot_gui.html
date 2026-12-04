@@ -10988,6 +10988,7 @@
                             </div>
                             <div class="v4-settings-hint">Balance: <span id="xchReserveBalance" style="font-weight: bold;">--</span> XCH · Reserved: <span id="xchReserveAmount" style="font-weight: bold; color: var(--status-success);">--</span> XCH</div>
                             <div class="v4-settings-hint" id="xchReservePctMode"></div>
+                            <input type="hidden" id="configXchReservePct" value="">
                             <div id="xchReserveWarning" style="display: none; margin-top: 6px; padding: 6px 10px; border-radius: 5px; font-size: 0.85em;"></div>
                         </div>
 
@@ -11010,6 +11011,7 @@
                             </div>
                             <div class="v4-settings-hint">Balance: <span id="catReserveBalance" style="font-weight: bold;">--</span> tokens · Reserved: <span id="catReserveAmountDisplay" style="font-weight: bold; color: var(--status-success);">--</span> tokens</div>
                             <div class="v4-settings-hint" id="catReservePctMode"></div>
+                            <input type="hidden" id="configCatReservePct" value="">
                             <div id="catReserveWarning" style="display: none; margin-top: 6px; padding: 6px 10px; border-radius: 5px; font-size: 0.85em;"></div>
                         </div>
                     </div>
@@ -23694,7 +23696,12 @@
 
         function setRememberedReservePct(type, pct) {
             _rememberedReservePct[type] = parseReservePct(pct);
+            // Mirror into a hidden field so the unsaved-change snapshot sees
+            // a mode change even when the reserve amount stays the same.
+            const field = document.getElementById(type === 'xch' ? 'configXchReservePct' : 'configCatReservePct');
+            if (field) field.value = _rememberedReservePct[type] === null ? '' : String(_rememberedReservePct[type]);
             updateReservePctModeHint(type);
+            if (typeof updateUnsavedBadge === 'function') updateUnsavedBadge();
         }
 
         function updateReservePctModeHint(type) {
@@ -34752,7 +34759,7 @@
         const SETTINGS_FIELD_IDS = [
             'configLoopSeconds','configSpreadBps','configTradeXch',
             'configMaxBuy','configMaxSell',
-            'configXchReserve','configCatReserve',
+            'configXchReserve','configCatReserve','configXchReservePct','configCatReservePct',
             // User-facing trading-control toggles
             'configEnableBuy','configEnableSell',
             'configAutoRequote','configRequoteBps','configRequoteCooldown','configRequoteBatchSize',
