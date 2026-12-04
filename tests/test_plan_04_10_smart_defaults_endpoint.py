@@ -1030,15 +1030,27 @@ class TestSmartDefaultsSmallWalletSizing(unittest.TestCase):
 class TestSmartDefaultsBalanceSizingRegression(_FlaskBase):
     @staticmethod
     def _cat_coin_prep_total(body):
+        from decimal import Decimal
+
+        from blueprints import smart_defaults
+
         mid_price = float(body["smart_mid_price"])
         headroom = 1 + (float(body.get("coin_prep_headroom_pct", 0)) / 100)
-        total = 0
-        for tier in ("inner", "mid", "outer", "extreme"):
-            size = float(body.get(f"sell_{tier}_size_xch") or 0)
-            count = int(body.get(f"sell_{tier}_tier_count") or 0)
-            spares = int(body.get(f"sell_{tier}_tier_spare_count") or 0)
-            if size > 0 and count + spares > 0:
-                total += (count + spares) * round((size / mid_price) * headroom)
+        tiers = ("inner", "mid", "outer", "extreme")
+        # Price the CAT at the sell-slot prices, the way Coin Prep, F65 and
+        # the GUI preview do. Pricing it at mid overstates a wide ladder.
+        total = smart_defaults._sell_ladder_cat_prep_total(
+            mid_price=Decimal(str(body["smart_mid_price"])),
+            spread_bps=body["base_spread_bps"],
+            min_edge_bps=body["min_edge_bps"],
+            max_sell=body["max_active_sell"],
+            tier_counts={t: body.get(f"sell_{t}_tier_count") or 0 for t in tiers},
+            tier_spares={t: body.get(f"sell_{t}_tier_spare_count") or 0 for t in tiers},
+            tier_sizes_xch={
+                t: float(body.get(f"sell_{t}_size_xch") or 0) for t in tiers
+            },
+            headroom_mult=headroom,
+        )
 
         if body.get("sniper_enabled"):
             sniper_size = float(body.get("sniper_size_xch") or 0)

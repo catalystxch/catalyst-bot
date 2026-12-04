@@ -22,6 +22,7 @@ from config import cfg
 from database import log_event
 from ladder_sizing import prepared_sell_ladder_cat_total
 from offer_book_policy import derive_bootstrap_plan, derive_offer_book_policy
+from super_log import slog
 
 try:
     from api_call_tracker import record as _record_api_call
@@ -178,6 +179,85 @@ def _sell_ladder_cat_prep_total(
         tier_sizes_xch=tier_sizes_xch,
         headroom_mult=headroom_mult,
     )
+
+
+_SELL_TIERS = ("inner", "mid", "outer", "extreme")
+
+
+def _refit_sell_sizes_for_spread(
+    *,
+    mid_price,
+    old_spread_bps,
+    old_edge_bps,
+    new_spread_bps,
+    new_edge_bps,
+    max_sell,
+    tier_counts,
+    tier_spares,
+    tier_sizes_xch,
+    headroom_mult,
+    cat_budget,
+    min_offer_xch,
+):
+    """Keep the CAT a sell ladder deploys when its spread is widened.
+
+    Sell tier sizes are XCH amounts requested at each slot's price. Widening
+    the spread raises those prices, so the same XCH sizes need fewer CAT and
+    the rest of the balance is stranded. Scale the sizes so the prepared CAT
+    at the new spread matches the old spread's total, never above
+    ``cat_budget``. Returns ``(sizes, old_total, new_total)``: sizes as
+    ``Decimal`` XCH, totals as integer CAT base units.
+    """
+
+    def _total(sizes, spread_bps, edge_bps):
+        return _sell_ladder_cat_prep_total(
+            mid_price=mid_price,
+            spread_bps=spread_bps,
+            min_edge_bps=edge_bps,
+            max_sell=max_sell,
+            tier_counts=tier_counts,
+            tier_spares=tier_spares,
+            tier_sizes_xch=sizes,
+            headroom_mult=headroom_mult,
+        )
+
+    def _dec(value):
+        return Decimal(str(value or 0))
+
+    size_step = Decimal("0.0001")
+    min_size = _dec(min_offer_xch)
+    sizes = {tier: _dec(tier_sizes_xch.get(tier)) for tier in _SELL_TIERS}
+    old_total = int(_total(sizes, old_spread_bps, old_edge_bps))
+    unscaled_total = int(_total(sizes, new_spread_bps, new_edge_bps))
+    target = min(Decimal(old_total), _dec(cat_budget))
+    if unscaled_total <= 0 or target <= unscaled_total:
+        return sizes, old_total, unscaled_total
+
+    def _scaled(scale):
+        return {
+            tier: (
+                max(min_size, (size * scale).quantize(size_step, ROUND_HALF_UP))
+                if size > 0
+                else Decimal("0")
+            )
+            for tier, size in sizes.items()
+        }
+
+    lo, hi = Decimal("1"), target / Decimal(unscaled_total)
+    best, best_total = sizes, unscaled_total
+    candidate = _scaled(hi)
+    candidate_total = int(_total(candidate, new_spread_bps, new_edge_bps))
+    if candidate_total <= target:
+        return candidate, old_total, candidate_total
+    for _ in range(30):
+        mid = (lo + hi) / 2
+        candidate = _scaled(mid)
+        candidate_total = int(_total(candidate, new_spread_bps, new_edge_bps))
+        if candidate_total <= target:
+            lo, best, best_total = mid, candidate, candidate_total
+        else:
+            hi = mid
+    return best, old_total, best_total
 
 
 def _prep_count_from_budget(
@@ -4307,6 +4387,8 @@ def _calculate_smart_defaults(
     if _depth_warning:
         messages.append(_depth_warning)
     _policy_spread_bps = Decimal(_offer_book_policy["recommended_spread_bps"])
+    _pre_policy_spread_bps = base_spread_bps
+    _pre_policy_edge_bps = inner_edge_bps
     if _policy_spread_bps > Decimal(str(base_spread_bps)):
         base_spread_bps = float(_policy_spread_bps)
         inner_edge_bps = max(100, int(base_spread_bps * 0.4))
@@ -4324,6 +4406,88 @@ def _calculate_smart_defaults(
                 ),
             ),
         )
+
+    # The sell sizes above were fitted to the CAT budget at the spread that
+    # stood before the offer-book policy. A wider final spread prices every
+    # sell slot higher, so the same XCH sizes would prepare far less CAT and
+    # strand the rest in the topup coin (issue #299). Refit them so the
+    # final ladder deploys the CAT that was planned.
+    if (
+        base_spread_bps > _pre_policy_spread_bps
+        and liquidity_mode != "buy_only"
+        and _avail_cat > 0
+        and mid_price
+        and mid_price > 0
+        and _smart_sell_inner > 0
+    ):
+        _refit_hm = 1.0 + (coin_prep_headroom_pct / 100.0)
+        _refit_sniper_cat = (
+            round((_smart_sniper_size / mid_price) * _refit_hm) * _smart_sniper_prep
+            if _smart_sniper_size > 0
+            else 0
+        )
+        _refit_budget_cat = max(
+            0.0, _avail_cat - _refit_sniper_cat - round(_topup_buffer_cat)
+        )
+        _refit_sizes, _refit_old_cat, _refit_new_cat = _refit_sell_sizes_for_spread(
+            mid_price=mid_price_decimal,
+            old_spread_bps=_pre_policy_spread_bps,
+            old_edge_bps=_pre_policy_edge_bps,
+            new_spread_bps=base_spread_bps,
+            new_edge_bps=inner_edge_bps,
+            max_sell=_smart_max_sell,
+            tier_counts={
+                "inner": _sell_n_inner,
+                "mid": _sell_n_mid,
+                "outer": _sell_n_outer,
+                "extreme": _sell_n_extreme,
+            },
+            tier_spares={
+                "inner": _sell_spare_inner,
+                "mid": _sell_spare_mid,
+                "outer": _sell_spare_outer,
+                "extreme": _sell_spare_extreme,
+            },
+            tier_sizes_xch={
+                "inner": _smart_sell_inner,
+                "mid": _smart_sell_mid,
+                "outer": _smart_sell_outer,
+                "extreme": _smart_sell_extreme,
+            },
+            headroom_mult=_refit_hm,
+            cat_budget=_refit_budget_cat,
+            min_offer_xch=_MIN_OFFER_XCH,
+        )
+        if _refit_sizes["inner"] != Decimal(str(_smart_sell_inner)):
+            _refit_old_inner = _smart_sell_inner
+            # The surrounding Smart Settings pipeline still carries sizes as
+            # 4dp floats; the helper's Decimal sizes are already quantized.
+            _smart_sell_inner = float(_refit_sizes["inner"])
+            _smart_sell_mid = float(_refit_sizes["mid"])
+            _smart_sell_outer = float(_refit_sizes["outer"])
+            _smart_sell_extreme = float(_refit_sizes["extreme"])
+            # Keep shared sizes in sync (pre-F62 callers read these)
+            _smart_inner = _smart_sell_inner
+            _smart_mid = _smart_sell_mid
+            _smart_outer = _smart_sell_outer
+            _smart_extreme = _smart_sell_extreme
+            messages.append(
+                f"Sell sizes refitted to the final {base_spread_bps / 100:.1f}% "
+                f"spread: inner {_refit_old_inner:.4f} → {_smart_sell_inner:.4f} XCH, "
+                f"~{_refit_new_cat:,.0f} CAT prepared (planned {_refit_old_cat:,.0f})"
+            )
+            slog(
+                "smart_defaults",
+                "Sell sizes refitted for the final spread",
+                {
+                    "spread_bps_before": _pre_policy_spread_bps,
+                    "spread_bps_after": base_spread_bps,
+                    "inner_size_xch_before": _refit_old_inner,
+                    "inner_size_xch_after": _smart_sell_inner,
+                    "cat_prepared": _refit_new_cat,
+                    "cat_planned": _refit_old_cat,
+                },
+            )
 
     _dbx_cap_status = _dbx_cap_outcome(
         pair_incentivized=_dbx_defaults.get("pair_incentivized"),
