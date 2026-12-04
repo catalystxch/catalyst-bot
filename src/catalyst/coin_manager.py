@@ -2620,7 +2620,10 @@ class CoinManager:
         return False
 
     def _optional_topup_source_available(
-        self, wallet_type: str, target_size_mojos: int = 0
+        self,
+        wallet_type: str,
+        target_size_mojos: int = 0,
+        include_excess_spares: bool = False,
     ) -> bool:
         """Return True when a drip-only optional pool has a cheap source to split.
 
@@ -2637,12 +2640,27 @@ class CoinManager:
             if any(_coin_amount(record) >= target_size_mojos for record in reserve):
                 return True
         small = inventory.get("small") or []
-        if len(small) < 2:
-            return False
-        if target_size_mojos <= 0:
-            return True
-        small_total = sum(_coin_amount(record) for record in small)
-        return small_total >= target_size_mojos * 2
+        if len(small) >= 2:
+            if target_size_mojos <= 0:
+                return True
+            small_total = sum(_coin_amount(record) for record in small)
+            if small_total >= target_size_mojos * 2:
+                return True
+        if include_excess_spares:
+            # Active offer tiers can also be refilled by a pool rebuild from
+            # stranded or surplus spares in other tiers (Strategy 3). Without
+            # this the inner tier sat empty while outer held ~450k MZ of
+            # spare coins (2026-12-04 live MZ run).
+            excess = sum(
+                int(_coin_amount(rec) or 0)
+                for rec in self._pool_rebuild_excess_records(
+                    inventory, wallet_type == "cat"
+                )
+            )
+            need = target_size_mojos * 2 if target_size_mojos > 0 else 1
+            if excess >= need:
+                return True
+        return False
 
     def _log_drip_source_unavailable(self, key: str, message: str) -> None:
         """Rate-limit calm no-source notices for optional drip pools."""
@@ -3369,6 +3387,10 @@ class CoinManager:
                 # Check DB designation first
                 db_info = db_desig_map.get(cid)
                 rec["_catalyst_policy_purpose"] = db_info[2] if db_info else None
+                # Lets the pool rebuild tell a stranded, already-recorded coin
+                # (no purpose, never offer-eligible) from a wallet coin that
+                # CATalyst has not registered yet.
+                rec["_catalyst_db_known"] = db_info is not None
                 if db_info and db_info[2] == "top_up":
                     # Purpose is the durable policy truth.  Repair rows written
                     # by older builds where a confirmed combined top-up output
@@ -6179,6 +6201,8 @@ class CoinManager:
                     if self._optional_topup_source_available(
                         wallet_type,
                         target_size_mojos,
+                        include_excess_spares=tier_name
+                        in ("inner", "mid", "outer", "extreme"),
                     ):
                         source_ready_wallets.add(wallet_type)
                         continue
@@ -8585,27 +8609,12 @@ class CoinManager:
             # original behaviour (treat >_POOL_REBUILD_KEEP as excess).
             _per_tier_targets = {}
 
-        _pool_candidates = []
-        # Deliberately exclude "sniper" and "fees" from rebuild candidates:
-        # those tiers use different coin sizes and won't be replenished by the
-        # trading-tier split that follows. Consuming them here destroys the
-        # sniper/fee pools with no recovery path.
-        for _tname in ["inner", "mid", "outer", "extreme"]:
-            _bucket = inventory.get(_tname, [])
-            if not _bucket:
-                continue
-            _have = len(_bucket)
-            _target = int(_per_tier_targets.get(_tname, 0) or 0)
-            if _target > 0 and _have < _target:
-                # Tier is below its own target — do NOT poach. Rebuilding
-                # another tier from this would create an infinite
-                # split-then-steal loop. Skip silently; _pool_rebuild_none
-                # below will log if no candidates remain.
-                continue
-            # Keep the safety buffer AND never go below target.
-            _floor = max(_POOL_REBUILD_KEEP, _target)
-            _take = max(0, _have - _floor)
-            _pool_candidates.extend(_bucket[:_take])
+        # Stranded coins plus usable coins above each tier's own target.
+        # Never poaches a tier that is below target (split-then-steal loop)
+        # and never touches sniper/fees. See _pool_rebuild_excess_records.
+        _pool_candidates = self._pool_rebuild_excess_records(
+            inventory, is_cat, per_tier_targets=_per_tier_targets
+        )
 
         if pool_rebuild_extra_records:
             _seen_candidate_ids = {
@@ -9122,24 +9131,81 @@ class CoinManager:
         except Exception:
             per_tier_targets = {}
 
+        return sum(
+            int(_coin_amount(rec) or 0)
+            for rec in self._pool_rebuild_excess_records(
+                inventory, is_cat, per_tier_targets=per_tier_targets
+            )
+        )
+
+    def _pool_rebuild_excess_records(
+        self,
+        inventory: Optional[Dict[str, list]],
+        is_cat: bool,
+        per_tier_targets: Optional[Dict[str, int]] = None,
+    ) -> list:
+        """Return the free tier coins a pool rebuild may recycle.
+
+        Two kinds of coin qualify:
+
+        * **Stranded** coins: recorded in CATalyst's DB but without an
+          offer-eligible purpose. The offer selector never spends them, so
+          they are dead weight in their tier and always safe to recycle.
+        * **Excess usable** coins: offer-eligible coins beyond the tier's
+          own target.
+
+        Only usable coins count toward a tier's target. Counting stranded
+        coins as healthy spares made the CAT-outer rebuild steal the fresh
+        extreme coins the previous top-up had just made, in a loop
+        (2026-12-03 live MZ run).
+
+        ``sniper`` and ``fees`` are never touched: the trading-tier split
+        that follows can't replenish them.
+        """
+        if not inventory:
+            return []
+        if per_tier_targets is None:
+            try:
+                max_offers = int(
+                    getattr(
+                        cfg,
+                        "MAX_ACTIVE_SELL_OFFERS" if is_cat else "MAX_ACTIVE_BUY_OFFERS",
+                        25,
+                    )
+                    or 25
+                )
+                per_tier_targets = get_weighted_tier_prep_counts(
+                    max_offers,
+                    getattr(cfg, "COIN_PREP_MULTIPLIER", Decimal("1.0")),
+                    tier_sizes_xch=self._configured_tier_sizes_xch(
+                        side="sell" if is_cat else "buy"
+                    ),
+                    side="cat" if is_cat else "xch",
+                )
+            except Exception:
+                per_tier_targets = {}
+
         KEEP = 1  # safety buffer (matches Strategy 3 _POOL_REBUILD_KEEP)
-        total = 0
+        out = []
         for tname in ("inner", "mid", "outer", "extreme"):
             bucket = inventory.get(tname, []) or []
             if not bucket:
                 continue
-            have = len(bucket)
+            usable = []
+            for rec in bucket:
+                if _offer_eligible_tier_coin_count([rec]):
+                    usable.append(rec)
+                elif rec.get("_catalyst_db_known") is True:
+                    out.append(rec)  # stranded
+                # else: not registered yet — leave it alone.
+            have = len(usable)
             target = int(per_tier_targets.get(tname, 0) or 0)
             if target > 0 and have < target:
-                # Below own target — don't poach.
+                # Below own target — don't poach usable coins.
                 continue
-            floor = max(KEEP, target)
-            take = max(0, have - floor)
-            if take <= 0:
-                continue
-            for rec in bucket[:take]:
-                total += int(_coin_amount(rec) or 0)
-        return total
+            take = max(0, have - max(KEEP, target))
+            out.extend(usable[:take])
+        return out
 
     def _max_coins_within_topup_budget(
         self, is_cat: bool, trading_size_mojos: int
