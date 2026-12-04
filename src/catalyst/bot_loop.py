@@ -16743,12 +16743,26 @@ class BotLoop:
                 if self._should_log_bot_health_anomalies(health):
                     _anom_names = health.anomaly_check_names
                     _anom_txt = ", ".join(_anom_names) if _anom_names else "?"
+                    # Say what each check found (e.g. which side is short of
+                    # funds and by how much), not only which check fired.
+                    _anom_findings = {
+                        c.name: str(c.message)[:300]
+                        for c in health.checks
+                        if c.anomaly_count > 0 and c.message
+                    }
+                    _findings_txt = "; ".join(
+                        f"{name}: {msg}" for name, msg in _anom_findings.items()
+                    )
                     log_event(
                         "info",
                         "bot_health_anomalies",
                         f"bot_health found {health.anomalies} anomalies "
-                        f"in {_anom_txt} ({health.summary})",
-                        data={"anomaly_checks": _anom_names},
+                        f"in {_anom_txt} ({health.summary})"
+                        + (f" — {_findings_txt}" if _findings_txt else ""),
+                        data={
+                            "anomaly_checks": _anom_names,
+                            "findings": _anom_findings,
+                        },
                     )
         except Exception as _hc_err:
             log_event(

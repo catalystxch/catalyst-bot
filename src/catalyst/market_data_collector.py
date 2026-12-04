@@ -1011,8 +1011,11 @@ def _fetch_dexie_trending_pairs(limit: int = 20) -> Optional[Dict]:
 
 def _spacescan_smart_headers(api_key: str = "") -> Dict[str, str]:
     """Headers that keep Spacescan token endpoints on the documented v1/xch lane."""
+    from spacescan import spacescan_user_agent
+
     headers = {
         "Accept": "application/json",
+        "User-Agent": spacescan_user_agent(),
         "version": "v1",
         "network": "xch",
     }

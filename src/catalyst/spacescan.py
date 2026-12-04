@@ -96,9 +96,22 @@ def _get_base_url() -> str:
     return getattr(cfg, "SPACESCAN_FREE_URL", "https://api.spacescan.io")
 
 
+def spacescan_user_agent() -> str:
+    """User-Agent for every Spacescan request.
+
+    Spacescan's API docs (2026 relaunch) say its public gateways reject
+    requests that arrive without a User-Agent header.
+    """
+    try:
+        from _version import __version__ as _app_version
+    except Exception:
+        _app_version = "unknown"
+    return f"CATalyst/{_app_version}"
+
+
 def _get_headers() -> dict:
     """Return headers for Spacescan API (includes API key for Pro)."""
-    headers = {"Accept": "application/json"}
+    headers = {"Accept": "application/json", "User-Agent": spacescan_user_agent()}
     if cfg.SPACESCAN_API_KEY:
         headers["x-api-key"] = cfg.SPACESCAN_API_KEY
     return headers
@@ -705,8 +718,9 @@ def get_token_balance(address: str, asset_id: str = None) -> Optional[Decimal]:
     if not data:
         return None
 
-    # Pro API returns token list under "data" key, free API uses "balance"
-    balances = data.get("data", data.get("balance", []))
+    # The live API returns the token list under "data"; Spacescan's docs
+    # show "balance". Accept either.
+    balances = data.get("data") or data.get("balance") or []
     if not balances:
         return Decimal("0")
 
@@ -716,14 +730,14 @@ def get_token_balance(address: str, asset_id: str = None) -> Optional[Decimal]:
             if token.get("asset_id") == asset_id:
                 try:
                     return Decimal(str(token["balance"]))
-                except (KeyError, ValueError):
+                except (KeyError, ValueError, InvalidOperation):
                     return None
         return Decimal("0")  # Token not found = zero balance
 
     # No specific asset — return first token balance
     try:
         return Decimal(str(balances[0]["balance"]))
-    except (KeyError, ValueError, IndexError):
+    except (KeyError, ValueError, IndexError, InvalidOperation):
         return None
 
 
