@@ -273,6 +273,21 @@ def _coinset_fee_estimate(
         return unavailable("fee_provider_unavailable")
 
 
+def drop_cached_fee_quotes(max_age_secs: float) -> None:
+    """Forget cached fee quotes observed more than ``max_age_secs`` ago.
+
+    A cached quote keeps its original observation time, and a Coin Prep fee
+    estimate expires a minute after that. Reusing a 50-second-old quote for a
+    fresh review leaves the operator ten seconds to approve it, so a review
+    clears older quotes first and prices from a new provider response.
+    """
+    now = time.time()
+    for cache in (_SUGGESTED_FEE_CACHE, _COINSET_FEE_CACHE):
+        for key, (cached_at, _snapshot) in list(cache.items()):
+            if not 0 <= now - cached_at < max_age_secs:
+                cache.pop(key, None)
+
+
 def get_suggested_transaction_fee(target_seconds: int = None, cost: int = None) -> Dict:
     target = int(
         target_seconds

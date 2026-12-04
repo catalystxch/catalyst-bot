@@ -22,6 +22,8 @@ from fee_estimation import (
 
 MAX_ATOMIC_AMOUNT = 2**63 - 1
 _CANCELLATION_RECOVERY_ACTIONS = {"cancel_all", "bootstrap_stop"}
+# A fee preview reuses provider quotes observed at most this long ago.
+_PREVIEW_QUOTE_REUSE_SECS = 5
 
 
 def _now():
@@ -574,7 +576,12 @@ def preview_coin_prep_fees(request_options: dict) -> dict:
     """
     from coin_prep_fee_runtime import read_staged_prep_fee_snapshot
     from coin_prep_fee_execution import freeze_execution_context
+    from tx_fees import drop_cached_fee_quotes
 
+    # The preview expires a minute after its quotes were observed, so price
+    # it from new provider responses rather than quotes cached up to a minute
+    # ago. Quotes from the last few seconds are still shared across stages.
+    drop_cached_fee_quotes(_PREVIEW_QUOTE_REUSE_SECS)
     context = read_staged_prep_fee_snapshot(request_options, quote_provider=quote_fee)
     if context["available"] is not True:
         result = {
