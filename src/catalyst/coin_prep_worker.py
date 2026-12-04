@@ -777,6 +777,10 @@ class CoinPrepWorker:
         # load stale values from .env that cause double-counting.
         max_buy = _env_int("MAX_ACTIVE_BUY_OFFERS", 25, "MAX_ACTIVE_BUY")
         max_sell = _env_int("MAX_ACTIVE_SELL_OFFERS", 25, "MAX_ACTIVE_SELL")
+        # Offers per side this prep was sized for. Recorded as-is in
+        # coin_prep_last.json; coin targets also include spares.
+        self.max_buy_offers = max_buy
+        self.max_sell_offers = max_sell
 
         # Check if main() set explicit CLI overrides (uses private env keys
         # that can't clash with stale .env values)
@@ -2132,8 +2136,8 @@ class CoinPrepWorker:
                 ),
                 "prepared_trade_size_xch": float(self.xch_coin_size),
                 "prep_headroom_pct": float(self.coin_prep_headroom_pct),
-                "max_buy": _per_side,
-                "max_sell": _per_side,
+                "max_buy": getattr(self, "max_buy_offers", _per_side),
+                "max_sell": getattr(self, "max_sell_offers", _per_side),
                 "cat_asset_id": os.getenv("CAT_ASSET_ID", ""),
                 "xch_coins_total": xch_final,
                 "cat_coins_total": cat_final,
@@ -11237,8 +11241,8 @@ class CoinPrepWorker:
                     ),
                     "prepared_trade_size_xch": float(self.xch_coin_size),
                     "prep_headroom_pct": float(self.coin_prep_headroom_pct),
-                    "max_buy": _per_side,
-                    "max_sell": _per_side,
+                    "max_buy": getattr(self, "max_buy_offers", _per_side),
+                    "max_sell": getattr(self, "max_sell_offers", _per_side),
                     "cat_asset_id": os.getenv("CAT_ASSET_ID", ""),
                     "xch_coins_total": xch_final,
                     "cat_coins_total": cat_final,

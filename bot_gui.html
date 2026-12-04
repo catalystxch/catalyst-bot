@@ -8938,21 +8938,21 @@
             <div class="spacescan-plan-grid">
                 <div class="spacescan-plan-card" id="spacescanPlanCard-anonymous">
                     <div class="spacescan-plan-head">
-                        <div class="spacescan-plan-name">Anonymous</div>
+                        <div class="spacescan-plan-name">Free</div>
                         <span class="spacescan-plan-tag">No key</span>
                     </div>
-                    <div class="spacescan-plan-rates">IP-based throttle · ~5 requests/min</div>
+                    <div class="spacescan-plan-rates">5 requests/min per IP · $0</div>
                     <div class="spacescan-plan-fit">No signup. Used by the bot when no API key is set.</div>
                     <div class="spacescan-plan-note">The free anonymous tier is rate-limited per IP — only used for occasional fill verification on quiet bots. The bot reserves these calls for suspected fill checks first.</div>
                 </div>
                 <div class="spacescan-plan-card" id="spacescanPlanCard-hobbyist">
                     <div class="spacescan-plan-head">
                         <div class="spacescan-plan-name">Hobbyist</div>
-                        <span class="spacescan-plan-tag">Free key</span>
+                        <span class="spacescan-plan-tag">$3/mo</span>
                     </div>
-                    <div class="spacescan-plan-rates">10 requests/min · 10,000 requests/month · Free</div>
-                    <div class="spacescan-plan-fit">Free with signup — recommended starting point.</div>
-                    <div class="spacescan-plan-note">Free Spacescan account, no payment. Enough for one bot running a calm loop with token-context sanity checks.</div>
+                    <div class="spacescan-plan-rates">10 requests/min · 10,000 requests/month</div>
+                    <div class="spacescan-plan-fit">Cheapest paid key — a good starting point.</div>
+                    <div class="spacescan-plan-note">Enough for one bot running a calm loop with token-context sanity checks. Community support.</div>
                 </div>
                 <div class="spacescan-plan-card" id="spacescanPlanCard-builder">
                     <div class="spacescan-plan-head">
@@ -8972,18 +8972,9 @@
                     <div class="spacescan-plan-fit">Multiple bots, short loops, or heavy testing.</div>
                     <div class="spacescan-plan-note">Safer when you want lots of restarts, frequent fills, or more than one instance. Priority support.</div>
                 </div>
-                <div class="spacescan-plan-card" id="spacescanPlanCard-enterprise">
-                    <div class="spacescan-plan-head">
-                        <div class="spacescan-plan-name">Enterprise</div>
-                        <span class="spacescan-plan-tag">Custom</span>
-                    </div>
-                    <div class="spacescan-plan-rates">Custom rate / quota · Contact Spacescan</div>
-                    <div class="spacescan-plan-fit">Fleet operators, market data resellers.</div>
-                    <div class="spacescan-plan-note">Custom limits, dedicated support, and SLA. Only needed if you're running many bots or building data products.</div>
-                </div>
             </div>
             <div style="margin-top: 10px; font-size: 11px; color: var(--text-tertiary); text-align: center; opacity: 0.85;">
-                Verified pricing per <a href="https://www.spacescan.io/apis" target="_blank" rel="noopener" style="color: var(--accent-cyan);">spacescan.io/apis</a>. Plans and limits change occasionally — check the Spacescan site for the latest.
+                Card prices are monthly. Paying in XCH buys a full year (shown in XCH on Spacescan's page). Checked against <a href="https://www.spacescan.io/apis" target="_blank" rel="noopener" style="color: var(--accent-cyan);">spacescan.io/apis</a> in December 2026. Plans change, so check there before you buy.
             </div>
                 </div>
             </details>
@@ -9034,7 +9025,7 @@
 
             <!-- Get API key link + security note merged -->
             <div class="spacescan-side-links">
-                <a href="https://www.spacescan.io/apis#plans" target="_blank" rel="noopener"
+                <a href="https://www.spacescan.io/apis" target="_blank" rel="noopener"
                    style="color: var(--accent-cyan); text-decoration: none; transition: color 0.2s;"
                    onmouseover="this.style.color='var(--accent-cyan)'" onmouseout="this.style.color='var(--accent-cyan)'">
                     Don't have a key? View API plans →
@@ -9052,7 +9043,7 @@
                 <span class="gate-dev-sep">&middot;</span>
                 <a href="https://www.spacescan.io" target="_blank" rel="noopener">spacescan.io</a>
                 <span class="gate-dev-sep">&middot;</span>
-                <a href="https://www.spacescan.io/apis#plans" target="_blank" rel="noopener">API Plans</a>
+                <a href="https://www.spacescan.io/apis" target="_blank" rel="noopener">API Plans</a>
             </div>
         </div>
     </div>
@@ -20957,6 +20948,10 @@
                             ? `Spread: ${spreadPct}; requote ${requotePct}`
                             : 'Spread: unavailable',
                         _diffParts.length ? `Changed: ${_diffParts.join(' · ')}` : '',
+                        // Notes from the server (e.g. sell sizes refitted to
+                        // the final spread, position limit raised). Plain text
+                        // via textContent, so no escaping is needed.
+                        ...smartSettingsNoteLines(src.messages),
                     ].filter(Boolean).join('\n');
                     resultBox.style.display = 'block';
 
@@ -20995,6 +20990,17 @@
                 if (sdProgress) sdProgress.classList.remove('active');
                 if (sdStatus) sdStatus.classList.remove('active');
             }
+        }
+
+        // Server notes shown under the Smart Settings result, at most a few.
+        function smartSettingsNoteLines(messages, limit = 6) {
+            if (!Array.isArray(messages)) return [];
+            const notes = messages
+                .filter(m => typeof m === 'string' && m.trim())
+                .map(m => m.trim());
+            const lines = notes.slice(0, limit).map(m => `Note: ${m}`);
+            if (notes.length > limit) lines.push(`(+${notes.length - limit} more notes in the log)`);
+            return lines;
         }
 
         // ── "Settings changed since Smart Settings" tracker ───────────────────
@@ -40112,7 +40118,7 @@ function spacescanRenderPlanAdvice(advice) {
     // and "enterprise" was added. The backend recommendation API can still
     // return any of these plan names — we just iterate the cards we know
     // about and apply the highlight class to whichever ones match.
-    ['anonymous', 'hobbyist', 'builder', 'startup', 'enterprise'].forEach((plan) => {
+    ['anonymous', 'hobbyist', 'builder', 'startup'].forEach((plan) => {
         const card = document.getElementById('spacescanPlanCard-' + plan);
         if (!card) return;
         card.classList.remove('minimum', 'recommended');
