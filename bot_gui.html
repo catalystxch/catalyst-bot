@@ -36367,6 +36367,10 @@ function closeCtgErrorModal() {
         }
 
         let _coinPrepFeePreview = null;
+        // The history choice made during this Coin Prep review. Kept so a
+        // fee estimate that expires while the choice is open can be
+        // refreshed and re-approved without asking the question again.
+        let _coinPrepHistoryChoice = null;
         let _coinPrepFeePreviewOptions = null;
         let _coinPrepFeeConfirmBusy = false;
         let _coinPrepFeePlanBlocked = false;
@@ -36792,6 +36796,7 @@ function closeCtgErrorModal() {
 
         function showCoinPrepConfirm(config, reason, reasonMessage, verification = null) {
             _coinPrepFeeRecoveryBlocking = false;
+            _coinPrepHistoryChoice = null;
             _coinPrepFeeReviewContract = null;
             _coinPrepFeeRecoveryIntent = null;
             document.querySelector('#coinPrepConfirmView .coin-prep-confirm-summary').style.display = '';
@@ -37169,7 +37174,10 @@ function closeCtgErrorModal() {
                 .includes(String(recoveryIntent?.action || ''));
             const historyChoice = cancellationOnlyRecovery
                 ? {action: 'proceed', resets: {}}
-                : await askPrepHistoryChoice();
+                : (_coinPrepHistoryChoice || await askPrepHistoryChoice());
+            if (historyChoice && historyChoice.action === 'proceed' && !cancellationOnlyRecovery) {
+                _coinPrepHistoryChoice = historyChoice;
+            }
             if (!historyChoice || historyChoice.action === 'cancel') {
                 _coinPrepFeeConfirmBusy = false;
                 validateCoinPrepFeeMaximum();
@@ -37179,12 +37187,21 @@ function closeCtgErrorModal() {
             if (btn) btn.textContent = 'Starting...';
 
             try {
-                if (confirmedPreview !== _coinPrepFeePreview) {
-                    throw new Error('The fee estimate changed before approval. Review the refreshed estimate and try again.');
+                if (confirmedPreview !== _coinPrepFeePreview
+                    || validateCoinPrepFeeMaximum() !== maximumFeeMojos) {
+                    // The estimate is only valid for a minute, and the history
+                    // question can take longer. Fetch a fresh estimate for the
+                    // operator to review; approval stays bound to the estimate
+                    // they see, and their history choice is kept so the next
+                    // approval submits straight away.
+                    await refreshCoinPrepFeePreview();
+                    setCoinPrepFeeText('cpFeeStatus', 'The fee estimate expired while the history choice was open. A fresh estimate is shown: review it and approve again. Your history choice is kept.');
+                    showToast('Fee estimate refreshed. Review it and approve again.', 'info', 7000);
+                    return;
                 }
-                if (validateCoinPrepFeeMaximum() !== maximumFeeMojos) {
-                    throw new Error('The fee estimate expired or the maximum changed while reviewing history. Refresh and review the estimate before approving Coin Prep.');
-                }
+                // This launch attempt uses the choice. A failure from here on
+                // (e.g. a refused history reset) must ask the question again.
+                _coinPrepHistoryChoice = null;
                 if (btn) btn.textContent = 'Recording fee approval…';
                 const approvalResponse = await apiFetch(`${API_URL}/coin-prep/fee-approval`, {
                     method: 'POST',

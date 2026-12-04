@@ -563,11 +563,85 @@ def test_quote_expiring_during_history_choice_does_not_record_approval(page):
         }""",
         preview,
     )
-    assert result["calls"] == ["/api/coin-prep/fee-preview"]
+    # The expired estimate is refreshed for review, never approved.
+    assert result["calls"] == [
+        "/api/coin-prep/fee-preview",
+        "/api/coin-prep/fee-preview",
+    ]
     assert result["disabled"] is True
     # Nothing started: the button must not keep saying "Starting..." (live
     # 2026-11-28 06:39 it stayed stuck there after the refusal).
     assert "Starting" not in result["label"]
+
+
+def test_expiry_during_history_choice_refreshes_and_keeps_the_choice(page):
+    """Live 2026-12-04: Coin Prep was refused three times because the estimate
+    expired while the history question was open. The fresh estimate must be
+    shown for review, and approving it must not ask the question again."""
+    _open_gui(page)
+    preview = _preview()
+    result = page.evaluate(
+        """async preview => {
+            const originalDateNow = Date.now;
+            const now = Math.floor(Date.now() / 1000);
+            let clock = now;
+            Date.now = () => clock * 1000;
+            let previews = 0;
+            window.__feeCalls = [];
+            window.__historyAsked = 0;
+            window.apiFetch = async (path, options = {}) => {
+                const url = String(path);
+                window.__feeCalls.push(url);
+                if (url.includes('/coin-prep/fee-preview')) {
+                    previews += 1;
+                    return new Response(JSON.stringify({
+                        ...preview,
+                        preview_id: String(previews).repeat(64).slice(0, 64),
+                        observed_at: clock,
+                        expires_at: clock + 60,
+                    }), {status: 200});
+                }
+                if (url.includes('/coin-prep/fee-approval')) {
+                    window.__approvedPreview = JSON.parse(options.body).preview_id;
+                    throw new Error('stop after approval');
+                }
+                throw new Error(`Unexpected call: ${url}`);
+            };
+            window.askPrepHistoryChoice = async () => {
+                window.__historyAsked += 1;
+                clock += 75;  // the question outlasts the estimate
+                return {action: 'proceed', resets: {pnl: false, offers: false, counters: false}};
+            };
+            try {
+                await refreshCoinPrepFeePreview({coin_multiplier: '1'});
+                await startCoinPrepFromModal();
+                const afterExpiry = {
+                    calls: [...window.__feeCalls],
+                    enabled: !document.getElementById('cpConfirmBtn').disabled,
+                    status: document.getElementById('cpFeeStatus').textContent,
+                };
+                await startCoinPrepFromModal();
+                return {afterExpiry, calls: window.__feeCalls,
+                        historyAsked: window.__historyAsked,
+                        approvedPreview: window.__approvedPreview,
+                        rememberedAfterLaunch: _coinPrepHistoryChoice};
+            } finally {
+                Date.now = originalDateNow;
+            }
+        }""",
+        preview,
+    )
+    assert result["afterExpiry"]["calls"] == [
+        "/api/coin-prep/fee-preview",
+        "/api/coin-prep/fee-preview",
+    ]
+    assert result["afterExpiry"]["enabled"] is True
+    assert "history choice is kept" in result["afterExpiry"]["status"]
+    assert result["calls"][-1] == "/api/coin-prep/fee-approval"
+    assert result["historyAsked"] == 1
+    assert result["approvedPreview"] == "2" * 64
+    # The failed launch consumed the choice; a retry asks again.
+    assert result["rememberedAfterLaunch"] is None
 
 
 def test_fee_endpoints_have_native_desktop_bridge_equivalence(page):
