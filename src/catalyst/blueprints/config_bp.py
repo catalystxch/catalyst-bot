@@ -21,7 +21,7 @@ from decimal import Decimal
 from flask import Blueprint, current_app, jsonify, request
 
 import api_server
-from config import cfg
+from config import cfg, normalize_reserve_pct
 from database import log_event
 from tx_fees import get_fee_settings_snapshot
 
@@ -189,6 +189,8 @@ _KEY_MAP = {
     "tibet_shock_cancel_outer_pct": "TIBET_SHOCK_CANCEL_OUTER_PCT",
     "xch_reserve": "XCH_RESERVE",
     "cat_reserve": "CAT_RESERVE",
+    "xch_reserve_pct": "XCH_RESERVE_PCT",
+    "cat_reserve_pct": "CAT_RESERVE_PCT",
     "dry_run": "DRY_RUN",
     "enable_buy": "ENABLE_BUY",
     "enable_sell": "ENABLE_SELL",
@@ -589,6 +591,13 @@ def api_config_update():
                 errors.append(
                     "LIQUIDITY_MODE cannot be changed while bot is running — stop the bot first"
                 )
+                continue
+
+        if env_key in ("XCH_RESERVE_PCT", "CAT_RESERVE_PCT"):
+            try:
+                value = normalize_reserve_pct(value)
+            except ValueError as exc:
+                errors.append(f"{env_key}: {exc}")
                 continue
 
         if env_key == "TOXICITY_PROTECTION_LEVEL":

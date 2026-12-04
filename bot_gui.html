@@ -10983,10 +10983,11 @@
                                 <span id="xchReservePercent" style="min-width: 40px; text-align: right; font-weight: bold; color: var(--status-success);">25%</span>
                             </div>
                             <div style="display: flex; gap: 10px; align-items: center; margin-top: 6px;">
-                                <input type="number" step="any" id="configXchReserve" value="" placeholder="XCH amount" min="0" oninput="updateReserveFromInput('xch'); scheduleSettingsUpdate();" style="flex: 1;">
+                                <input type="number" step="any" id="configXchReserve" value="" placeholder="XCH amount" min="0" oninput="onReserveAmountTyped('xch'); scheduleSettingsUpdate();" style="flex: 1;">
                                 <span style="font-size: 0.85em; opacity: 0.7;">XCH</span>
                             </div>
                             <div class="v4-settings-hint">Balance: <span id="xchReserveBalance" style="font-weight: bold;">--</span> XCH · Reserved: <span id="xchReserveAmount" style="font-weight: bold; color: var(--status-success);">--</span> XCH</div>
+                            <div class="v4-settings-hint" id="xchReservePctMode"></div>
                             <div id="xchReserveWarning" style="display: none; margin-top: 6px; padding: 6px 10px; border-radius: 5px; font-size: 0.85em;"></div>
                         </div>
 
@@ -11004,10 +11005,11 @@
                                 <span id="catReservePercent" style="min-width: 40px; text-align: right; font-weight: bold; color: var(--status-success);">25%</span>
                             </div>
                             <div style="display: flex; gap: 10px; align-items: center; margin-top: 6px;">
-                                <input type="number" id="configCatReserve" value="" placeholder="Token amount" min="0" oninput="updateReserveFromInput('cat'); scheduleSettingsUpdate();" style="flex: 1;">
+                                <input type="number" id="configCatReserve" value="" placeholder="Token amount" min="0" oninput="onReserveAmountTyped('cat'); scheduleSettingsUpdate();" style="flex: 1;">
                                 <span id="catReserveUnit" style="font-size: 0.85em; opacity: 0.7;">tokens</span>
                             </div>
                             <div class="v4-settings-hint">Balance: <span id="catReserveBalance" style="font-weight: bold;">--</span> tokens · Reserved: <span id="catReserveAmountDisplay" style="font-weight: bold; color: var(--status-success);">--</span> tokens</div>
+                            <div class="v4-settings-hint" id="catReservePctMode"></div>
                             <div id="catReserveWarning" style="display: none; margin-top: 6px; padding: 6px 10px; border-radius: 5px; font-size: 0.85em;"></div>
                         </div>
                     </div>
@@ -13712,6 +13714,8 @@
                         if (!blankFreshTemplates && xr !== null && xr !== undefined) document.getElementById('configXchReserve').value = xr;
                         const cr = g('CAT_RESERVE');
                         if (!blankFreshTemplates && cr !== null && cr !== undefined) document.getElementById('configCatReserve').value = cr;
+                        setRememberedReservePct('xch', blankFreshTemplates ? null : g('XCH_RESERVE_PCT'));
+                        setRememberedReservePct('cat', blankFreshTemplates ? null : g('CAT_RESERVE_PCT'));
 
                         // F49 (2026-04-09): Topup pool fields (populated by
                         // Smart Settings; loaded here from .env so re-opening
@@ -18854,6 +18858,10 @@
             if (xchReserveEl) xchReserveEl.value = 0;
             const catReserveEl = document.getElementById('configCatReserve');
             if (catReserveEl) catReserveEl.value = 0;
+            if (typeof setRememberedReservePct === 'function') {
+                setRememberedReservePct('xch', null);
+                setRememberedReservePct('cat', null);
+            }
 
             // Toggles that Smart Defaults controls — off until recalculated for the new pair
             const dynSpreadEl = document.getElementById('configDynamicSpreadEnabled');
@@ -20293,6 +20301,10 @@
                     // the post-write gate below will hold the preview until
                     // data catches up on the next poll.
                 }
+
+                // A remembered reserve percentage is recalculated from the
+                // freshly refreshed balance before the plan is sized.
+                applyRememberedReservePcts();
 
                 // Read reserves (Step 1 — capital-first sizing: everything is sized from what's left after reserve)
                 const xchReserve = parseFloat(document.getElementById('configXchReserve')?.value) || 0;
@@ -23663,6 +23675,61 @@
                 : (smartMatchesPair && smartCat > 0 ? smartCat : 0);
         }
         
+        // Remembered reserve percentage per side (null = fixed amount).
+        // Saved as XCH_RESERVE_PCT / CAT_RESERVE_PCT; Smart Settings turns it
+        // back into an amount from the current balance each time it runs.
+        const _rememberedReservePct = { xch: null, cat: null };
+
+        function parseReservePct(raw) {
+            if (raw === null || raw === undefined) return null;
+            const text = String(raw).trim();
+            if (!text) return null;
+            const pct = Number(text);
+            return Number.isFinite(pct) && pct >= 0 && pct <= 75 ? pct : null;
+        }
+
+        function getRememberedReservePct(type) {
+            return _rememberedReservePct[type] ?? null;
+        }
+
+        function setRememberedReservePct(type, pct) {
+            _rememberedReservePct[type] = parseReservePct(pct);
+            updateReservePctModeHint(type);
+        }
+
+        function updateReservePctModeHint(type) {
+            const el = document.getElementById(type === 'xch' ? 'xchReservePctMode' : 'catReservePctMode');
+            if (!el) return;
+            const pct = getRememberedReservePct(type);
+            el.textContent = pct === null
+                ? 'Fixed amount. Pick a percentage to have Smart Settings recalculate it from your balance.'
+                : `Remembered as ${pct}% of your balance, recalculated each time Smart Settings runs.`;
+        }
+
+        function reserveAmountForPct(type, pct) {
+            const balance = getWalletBalance(type);
+            return type === 'xch'
+                ? Math.max(0, Math.round(balance * pct / 100 * 1000) / 1000)
+                : Math.max(0, Math.round(balance * pct / 100));
+        }
+
+        // Recompute each remembered percentage from the current balance.
+        function applyRememberedReservePcts() {
+            ['xch', 'cat'].forEach((type) => {
+                const pct = getRememberedReservePct(type);
+                if (pct === null) return;
+                if (!(getWalletBalance(type) > 0)) return;
+                const input = document.getElementById(type === 'xch' ? 'configXchReserve' : 'configCatReserve');
+                if (input) input.value = reserveAmountForPct(type, pct);
+                updateReserveFromInput(type);
+            });
+        }
+
+        function onReserveAmountTyped(type) {
+            setRememberedReservePct(type, null);
+            updateReserveFromInput(type);
+        }
+
         function setReservePercent(type, pct) {
             const slider = document.getElementById(type === 'xch' ? 'configXchReserveSlider' : 'configCatReserveSlider');
             if (slider) {
@@ -23682,14 +23749,8 @@
             const balance = getWalletBalance(type);
             
             if (pctLabel) pctLabel.textContent = pct + '%';
-            
-            if (type === 'xch') {
-                const amount = Math.round(balance * pct / 100 * 1000) / 1000; // 3 decimal places
-                input.value = amount > 0 ? amount : 0;
-            } else {
-                const amount = Math.round(balance * pct / 100);
-                input.value = amount;
-            }
+            setRememberedReservePct(type, pct);
+            input.value = balance > 0 ? reserveAmountForPct(type, pct) : 0;
             
             updateReserveDisplay(type);
             updateCoinPrepPreview();
@@ -23707,9 +23768,14 @@
             const balance = getWalletBalance(type);
             const amount = parseFloat(input.value) || 0;
 
-            // Calculate percentage from amount, clamped to the 75% ceiling
+            // Calculate percentage from amount, clamped to the 75% ceiling.
+            // A remembered percentage wins so the slider keeps showing what
+            // the user chose even after the balance moves.
             const rawPct = balance > 0 ? (amount / balance) * 100 : 0;
-            const clampedPct = Math.min(75, Math.round(rawPct));
+            const rememberedPct = getRememberedReservePct(type);
+            const clampedPct = rememberedPct !== null
+                ? Math.round(rememberedPct)
+                : Math.min(75, Math.round(rawPct));
             slider.value = clampedPct;
             if (pctLabel) pctLabel.textContent = clampedPct + '%';
 
@@ -34973,6 +35039,8 @@
                 ['# Reserves', null],
                 ['XCH_RESERVE', document.getElementById('configXchReserve')?.value],
                 ['CAT_RESERVE', document.getElementById('configCatReserve')?.value],
+                ['XCH_RESERVE_PCT', String(getRememberedReservePct('xch') ?? '')],
+                ['CAT_RESERVE_PCT', String(getRememberedReservePct('cat') ?? '')],
                 ['', null],
                 ['# Auto-Requote', null],
                 ['AUTO_REQUOTE', document.getElementById('configAutoRequote')?.checked ? 'true' : 'false'],
@@ -35449,6 +35517,8 @@
                 requote_batch_size: parseInt(document.getElementById('configRequoteBatchSize').value),
                 xch_reserve: parseFloat(document.getElementById('configXchReserve').value),
                 cat_reserve: parseFloat(document.getElementById('configCatReserve').value),
+                xch_reserve_pct: getRememberedReservePct('xch') ?? '',
+                cat_reserve_pct: getRememberedReservePct('cat') ?? '',
                 // F49 (2026-04-09): two-tier reserve system — topup pool values
                 // come from Smart Settings (readonly fields above); persist them
                 // so the topup worker knows its budget next cycle.

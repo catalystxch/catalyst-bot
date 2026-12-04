@@ -184,6 +184,36 @@ def _decimal(key: str, default: str = "0") -> Decimal:
         return Decimal(default)
 
 
+RESERVE_PCT_MAX = Decimal("75")
+
+
+def normalize_reserve_pct(raw) -> str:
+    """Return a remembered reserve percentage as text, or "" for none.
+
+    An empty value means the reserve is a fixed amount. Otherwise the value
+    is a percentage of that asset's wallet balance, from 0 to 75. Raises
+    ValueError for anything else.
+    """
+
+    text = _strip_quotes("" if raw is None else str(raw)).strip()
+    if not text:
+        return ""
+    try:
+        value = Decimal(text)
+    except InvalidOperation as exc:
+        raise ValueError("reserve percentage must be a number") from exc
+    if not value.is_finite() or value < 0 or value > RESERVE_PCT_MAX:
+        raise ValueError(f"reserve percentage must be between 0 and {RESERVE_PCT_MAX}")
+    return format(value.normalize(), "f")
+
+
+def _reserve_pct(key: str) -> str:
+    try:
+        return normalize_reserve_pct(os.getenv(key, ""))
+    except ValueError:
+        return ""
+
+
 def _clamped_decimal(key: str, default: str, low: str, high: str) -> Decimal:
     """Load a Decimal and clamp it to [low, high], warning when clamped."""
     value = _decimal(key, default)
@@ -619,6 +649,12 @@ class Config:
             if _str("CAT_RESERVE")
             else _decimal("MZ_RESERVE", "0")
         )
+        # Remembered reserve percentage per side ("" = fixed amount). The
+        # Settings form converts it to XCH_RESERVE / CAT_RESERVE from the
+        # current wallet balance each time Smart Settings runs; every guard
+        # still enforces the fixed amounts above.
+        self.XCH_RESERVE_PCT = _reserve_pct("XCH_RESERVE_PCT")
+        self.CAT_RESERVE_PCT = _reserve_pct("CAT_RESERVE_PCT")
 
         # Topup pool — percentage of (spendable - reserve) that Smart
         # Settings allocates to the coin-splitting budget. Operators can
@@ -1210,6 +1246,8 @@ class Config:
         "XCH_RESERVE",
         "CAT_RESERVE",
         "MZ_RESERVE",
+        "XCH_RESERVE_PCT",
+        "CAT_RESERVE_PCT",
         "TOPUP_POOL_PCT",
         "TOPUP_POOL_XCH",
         "TOPUP_POOL_CAT",
