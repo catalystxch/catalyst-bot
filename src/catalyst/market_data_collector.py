@@ -17,6 +17,7 @@ Key responsibilities:
 
 import time
 import math
+import statistics
 import threading
 import requests
 from datetime import datetime, timezone, timedelta
@@ -1879,6 +1880,23 @@ def analyze_market_data(raw: Dict, asset_id: str) -> Dict:
     return analysis
 
 
+# Trades priced more than this fraction away from the window's median price
+# are treated as outliers by the volatility analysis.
+_VOL_OUTLIER_BAND = 0.5
+
+
+def _calendar_day_gap(earlier: str, later: str) -> int:
+    """Whole calendar days between two YYYY-MM-DD strings, at least 1."""
+    try:
+        gap = (
+            datetime.strptime(later, "%Y-%m-%d")
+            - datetime.strptime(earlier, "%Y-%m-%d")
+        ).days
+    except ValueError:
+        return 1
+    return max(1, gap)
+
+
 def _analyze_volatility(raw: Dict) -> Dict:
     """Calculate volatility metrics from ticker + trade data.
 
@@ -1950,26 +1968,38 @@ def _analyze_volatility(raw: Dict) -> Dict:
     # --- Daily returns from trade history ---
     trade_list = trades.get("trades", [])
     if len(trade_list) >= 10:
-        # Group trades by day and calculate daily average prices
+        # Thin books print the occasional trade far from the market (one
+        # off-price offer taken, a dump into a stale bid). A single such
+        # trade used to become a 300% "daily move" and widen every spread
+        # derived from it (issue #299 follow-up). Drop trades far from the
+        # window's median price, then use each day's median.
+        valid_prices = [t["price"] for t in trade_list if t.get("price", 0) > 0]
+        window_median = statistics.median(valid_prices) if valid_prices else 0
         daily_prices = {}
         for t in trade_list:
-            if t.get("price", 0) > 0:
-                day = t["date"][:10]  # YYYY-MM-DD
-                if day not in daily_prices:
-                    daily_prices[day] = []
-                daily_prices[day].append(t["price"])
+            price = t.get("price", 0)
+            if price <= 0:
+                continue
+            if abs(price - window_median) > window_median * _VOL_OUTLIER_BAND:
+                continue
+            day = t["date"][:10]  # YYYY-MM-DD
+            daily_prices.setdefault(day, []).append(price)
 
-        # Calculate daily averages
         sorted_days = sorted(daily_prices.keys())
-        daily_avgs = [sum(daily_prices[d]) / len(daily_prices[d]) for d in sorted_days]
+        daily_medians = [statistics.median(daily_prices[d]) for d in sorted_days]
 
-        if len(daily_avgs) >= 3:
-            # Daily returns
+        if len(daily_medians) >= 3:
+            # Daily returns. Days without trades are skipped, so a move
+            # across a gap is spread over the days it took rather than
+            # counted as one day's move.
             returns = []
-            for i in range(1, len(daily_avgs)):
-                if daily_avgs[i - 1] > 0:
-                    ret = (daily_avgs[i] - daily_avgs[i - 1]) / daily_avgs[i - 1]
-                    returns.append(ret)
+            for i in range(1, len(daily_medians)):
+                prev_price = daily_medians[i - 1]
+                if prev_price <= 0:
+                    continue
+                gap_days = _calendar_day_gap(sorted_days[i - 1], sorted_days[i])
+                ret = (daily_medians[i] - prev_price) / prev_price / gap_days
+                returns.append(ret)
 
             if returns:
                 # Standard deviation of returns
@@ -1987,7 +2017,7 @@ def _analyze_volatility(raw: Dict) -> Dict:
                     f"30-day vol: std_dev={std_dev * 100:.1f}%, "
                     f"range={result['range_30d_pct']:.1f}%, "
                     f"max_move={max_move * 100:.1f}% "
-                    f"(from {len(daily_avgs)} days of trades)"
+                    f"(from {len(daily_medians)} days of trades)"
                 )
 
     # --- F78 (2026-04-17): own-fill vol cross-check ---
