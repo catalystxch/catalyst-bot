@@ -169,6 +169,18 @@ def test_sell_only_tiny_fee_funded_xch_balance_does_not_shrink_cat_ladder():
     assert plan["fee_prep_count"] > 0
     fee_pool = Decimal(str(plan["fee_coin_size_xch"])) * plan["fee_prep_count"]
     assert Decimal("0") < fee_pool < Decimal("0.2")
-    assert _active_ladder_xch(plan, "sell") / Decimal(
-        str(plan["smart_mid_price"])
-    ) + Decimal(str(plan["topup_pool_cat"])) <= Decimal("1000000")
+    tiers = ("inner", "mid", "outer", "extreme")
+    # CAT is priced at the sell-slot prices, as Coin Prep prepares it.
+    prepared_cat = smart_defaults._sell_ladder_cat_prep_total(
+        mid_price=Decimal(str(plan["smart_mid_price"])),
+        spread_bps=plan["base_spread_bps"],
+        min_edge_bps=plan["min_edge_bps"],
+        max_sell=plan["max_active_sell"],
+        tier_counts={t: plan.get(f"sell_{t}_tier_count") or 0 for t in tiers},
+        tier_spares={t: plan.get(f"sell_{t}_tier_spare_count") or 0 for t in tiers},
+        tier_sizes_xch={t: float(plan.get(f"sell_{t}_size_xch") or 0) for t in tiers},
+        headroom_mult=1.0 + plan["coin_prep_headroom_pct"] / 100.0,
+    )
+    assert Decimal(prepared_cat) + Decimal(str(plan["topup_pool_cat"])) <= Decimal(
+        "1000000"
+    )
