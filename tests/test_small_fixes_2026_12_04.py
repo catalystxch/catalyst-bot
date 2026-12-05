@@ -148,3 +148,12 @@ def test_preflight_log_names_its_warnings():
     block = src[start - 600 : start + 600]
     assert 'c.status == "warn"' in block
     assert "_pf_warn_txt" in block
+
+
+def test_offers_per_side_input_allows_backend_limit():
+    # Smart Settings accepts up to 200 offers per side; the input must not
+    # advertise a lower cap.
+    html = (ROOT / "bot_gui.html").read_text(encoding="utf-8")
+    for el_id in ("configMaxBuy", "configMaxSell"):
+        tag = re.search(r'<input[^>]*id="%s"[^>]*>' % el_id, html).group(0)
+        assert 'max="200"' in tag
