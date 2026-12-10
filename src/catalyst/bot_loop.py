@@ -30,6 +30,7 @@ import database
 import mutation_gate
 import uuid
 import close_gap
+import stale_cancel_guard
 from dataclasses import replace as _dataclass_replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_CEILING
@@ -2371,6 +2372,68 @@ class BotLoop:
         metrics["tibetswap_reason"] = "TIBETSWAP_SHUTDOWN"
         metrics["pricing_mode"] = "offer_book_confidence"
         return health_data
+
+    def _warn_if_sage_missed_confirmed_cancel(self) -> None:
+        """Tell the user when the chain confirmed a cancel Sage never recorded.
+
+        Wallet proof stays the only way a cancel settles; this only replaces a
+        silent pause with an actionable alert (live 2026-12-10, 30-minute
+        stall fixed by a Sage resync).
+        """
+
+        now = time.time()
+        last = getattr(self, "_sage_missed_cancel_checked_at", 0.0)
+        if now - last < stale_cancel_guard.CHECK_INTERVAL_SECONDS:
+            return
+        self._sage_missed_cancel_checked_at = now
+        coinset = getattr(self, "coinset_client", None)
+        lookup = getattr(coinset, "get_coin_by_name", None)
+        if not callable(lookup):
+            return
+        try:
+            finding = stale_cancel_guard.chain_confirmed_stale_cancel(
+                database.get_unresolved_offer_operation_blockers(),
+                get_intent=database.get_offer_intent,
+                coin_lookup=lookup,
+                now=now,
+            )
+        except Exception as exc:
+            log_event(
+                "debug",
+                "sage_missed_cancel_check_failed",
+                f"Could not compare the pending cancel with the chain: "
+                f"{type(exc).__name__}",
+            )
+            return
+        if finding is None:
+            return
+        minutes = max(1, finding["waiting_seconds"] // 60)
+        heights = ", ".join(str(height) for height in finding["spent_heights"])
+        message = (
+            f"A cancel of {finding['operation_count']} offer(s) confirmed on-chain "
+            f"(block {heights}) but Sage has not recorded it after {minutes} min, "
+            "so trading is paused. Resync Sage: Settings > Wallet > Resync "
+            "(leave the delete options off). The bot continues by itself once "
+            "Sage catches up."
+        )
+        log_event("warning", "sage_missed_confirmed_cancel", message, data=finding)
+        self._emit_alert(
+            "sage_missed_cancel",
+            "warning",
+            "Sage is out of sync",
+            message,
+        )
+        self._sage_missed_cancel_alerted = True
+
+    def _clear_sage_missed_cancel_alert(self) -> None:
+        if getattr(self, "_sage_missed_cancel_alerted", False):
+            self._clear_alert("sage_missed_cancel")
+            self._sage_missed_cancel_alerted = False
+            log_event(
+                "info",
+                "sage_missed_cancel_resolved",
+                "Sage recorded the pending cancel; trading resumed",
+            )
 
     def _emit_alert(
         self,
@@ -12015,8 +12078,10 @@ class BotLoop:
                     + self._safety_latch_summary()
                     + "); deferring refresh lineage recovery to the next cycle",
                 )
+                self._warn_if_sage_missed_confirmed_cancel()
                 self._post_queued_offers_while_cancel_pending()
                 return
+            self._clear_sage_missed_cancel_alert()
             lineage_state = self.offer_manager.resume_pending_refresh_lineages(
                 _db_buy_all, _db_sell_all
             )
