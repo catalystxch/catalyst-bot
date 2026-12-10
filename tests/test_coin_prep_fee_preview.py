@@ -93,9 +93,9 @@ def context(tmp_path, monkeypatch):
 
 
 def _preview(context, funding=100):
-    assert callable(
-        getattr(service, "estimate_coin_prep_fee_preview", None)
-    ), "cost-specific read-only fee preview is missing"
+    assert callable(getattr(service, "estimate_coin_prep_fee_preview", None)), (
+        "cost-specific read-only fee preview is missing"
+    )
     scope, plan, stages = context
     return service.estimate_coin_prep_fee_preview(
         scope=scope,
