@@ -442,3 +442,39 @@ def test_inspection_detail_accepts_only_stable_codes():
         "SUMMARY_MISSING"
     )
     assert detail(None) is None
+
+
+def test_one_failed_quote_is_retried_before_pricing_gives_up(monkeypatch, transport):
+    """Live 2026-12-10: one failed fee quote stopped a multi-batch Coin Prep run
+    although the provider answered again seconds later."""
+    service = _service()
+    sleeps = []
+    monkeypatch.setattr(service, "_retry_sleep", sleeps.append)
+    transport["fee"] = 0
+    calls = {"n": 0}
+    real = transport.get("quote_override", {})
+
+    def flaky(cost, attempt):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            transport["quote_override"] = {"available": False}
+        else:
+            transport["quote_override"] = real
+        return 0
+
+    transport["fee"] = flaky
+    result = _price(monkeypatch, transport)
+    assert result["available"] is True, result
+    assert sleeps == [service.QUOTE_RETRY_DELAY_SECONDS]
+
+
+def test_quotes_that_keep_failing_still_stop_pricing(monkeypatch, transport):
+    service = _service()
+    sleeps = []
+    monkeypatch.setattr(service, "_retry_sleep", sleeps.append)
+    transport["quote_override"] = {"available": False}
+    result = _price(monkeypatch, transport)
+    assert result["available"] is False
+    assert result["reason"] == "FEE_ESTIMATE_UNAVAILABLE"
+    assert len(transport["costs"]) == service.QUOTE_ATTEMPTS
+    assert sleeps == list(service.QUOTE_RETRY_DELAYS_SECONDS)
