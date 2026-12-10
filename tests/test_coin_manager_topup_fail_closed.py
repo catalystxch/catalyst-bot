@@ -1716,6 +1716,8 @@ class CoinManagerTopupFailClosedTests(unittest.TestCase):
 
     def test_topup_prioritizes_missing_offers_over_xch_misfit_absorption(self):
         manager = self._make_manager()
+        # Fee-pool priority is covered in test_coin_manager_fee_pool_refill.
+        manager._fee_pool_enabled = lambda: False
         manager._topup_is_drip = True
 
         tier_counts = {"inner": 7, "mid": 7, "outer": 6, "extreme": 4}
@@ -2118,6 +2120,8 @@ class CoinManagerTopupFailClosedTests(unittest.TestCase):
 
     def test_topup_prioritizes_floor_spares_over_xch_misfit_absorption(self):
         manager = self._make_manager()
+        # Fee-pool priority is covered in test_coin_manager_fee_pool_refill.
+        manager._fee_pool_enabled = lambda: False
         manager._topup_is_drip = True
 
         tier_counts = {"inner": 7, "mid": 7, "outer": 6, "extreme": 4}

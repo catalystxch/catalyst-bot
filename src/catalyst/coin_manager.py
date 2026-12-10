@@ -7441,7 +7441,33 @@ class CoinManager:
                         default_idx = 99
                     return (offer_deficit_rank, empty_rank, default_idx)
 
-                _tier_order = sorted(_default_tier_order, key=_empty_first_key)
+                # FEE POOL FIRST WHEN NEARLY EMPTY: every cancel spends one
+                # fee coin, so an empty pool stops requotes and Close the Gap
+                # outright (live 2026-12-10: 50 fee coins drained in ~4.5h
+                # while tier pool rebuilds kept winning the single action).
+                # Below its urgent floor the fee pool outranks the tiers.
+                _fee_refilled_first = False
+                if (
+                    not did_anything
+                    and self._fee_pool_enabled()
+                    and not xch_absorb_settling
+                ):
+                    fee_result = self._refill_fee_pool(
+                        xch_inv,
+                        absorb_deferral,
+                        threshold_pct=_topup_tier_pct("fees", "xch"),
+                        urgent_only=True,
+                    )
+                    if fee_result is not None:
+                        any_tier_needed = True
+                    if fee_result:
+                        did_anything = True
+                        _fee_refilled_first = True
+                _tier_order = (
+                    []
+                    if _fee_refilled_first
+                    else sorted(_default_tier_order, key=_empty_first_key)
+                )
                 _xch_split_done = False  # True only for real splits, not pool rebuilds
                 for tier_name in _tier_order:
                     if self._topup_should_stop():
@@ -7788,6 +7814,7 @@ class CoinManager:
                 # SINGLE-ACTION: skip fee check if a split already ran.
                 if (
                     not did_anything
+                    and not _fee_refilled_first
                     and self._fee_pool_enabled()
                     and not xch_absorb_settling
                 ):
@@ -7798,59 +7825,15 @@ class CoinManager:
                             "Coin top-up stopped during fee replenishment",
                         )
                         return
-                    fee_target = get_fee_pool_count()
-                    fee_threshold = max(
-                        1, int(round(fee_target * _topup_tier_pct("fees", "xch")))
+                    fee_result = self._refill_fee_pool(
+                        xch_inv,
+                        absorb_deferral,
+                        threshold_pct=_topup_tier_pct("fees", "xch"),
+                        urgent_only=False,
                     )
-                    fee_xch_mojos = get_fee_coin_size_mojos()
-                    # Use the purpose-separated DB count that fired
-                    # ``needs_topup``.  The size-classified wallet bucket can
-                    # also contain legacy/unpurposed coins with the same amount
-                    # as fee coins (the live Sage 0.13 reproduction showed 98
-                    # size matches but only 47 authoritative ``fee_reserve``
-                    # coins).  Counting that mixed bucket here makes the worker
-                    # disagree with its trigger and falsely log
-                    # ``drip_adequate``.
-                    fee_xch_have = int(
-                        self._tier_spares.get("xch", {}).get("fees", 0) or 0
-                    )
-                    # While Close the Gap is running or a requote is retiring
-                    # offers, a fee refill would hold the single wallet-effect
-                    # gate for a block and stall live requotes (live
-                    # 2026-11-26: a 41/50 refill blocked a requote).  Refill
-                    # only when the pool is genuinely short.
-                    fee_urgent_floor = max(5, fee_target // 4)
-                    if (
-                        fee_xch_have < fee_threshold
-                        and fee_xch_mojos > 0
-                        and absorb_deferral is not None
-                        and fee_xch_have >= fee_urgent_floor
-                    ):
-                        log_event(
-                            "info",
-                            "topup_fees_deferred_for_requote",
-                            f"XCH fee pool {fee_xch_have}/{fee_target} is above its "
-                            f"urgent floor ({fee_urgent_floor}); refill waits while "
-                            f"{absorb_deferral}.",
-                        )
-                    elif fee_xch_have < fee_threshold and fee_xch_mojos > 0:
+                    if fee_result is not None:
                         any_tier_needed = True
-                        deficit = (fee_target - fee_xch_have) + 2
-                        log_event(
-                            "info",
-                            "topup_xch_fees",
-                            f"XCH fee pool low: {fee_xch_have}/{fee_threshold} threshold "
-                            f"(target {fee_target}) — need {deficit} at {_format_amount_xch(fee_xch_mojos)} each",
-                        )
-                        result = self._smart_topup_wallet(
-                            "XCH-fees",
-                            cfg.WALLET_ID_XCH,
-                            xch_inv,
-                            fee_xch_mojos,
-                            deficit,
-                            is_cat=False,
-                        )
-                        if result:
+                        if fee_result:
                             did_anything = True
 
             else:
@@ -8122,6 +8105,67 @@ class CoinManager:
                     "topup_post_inv_failed",
                     f"log_inventory after topup failed: {_inv_err}",
                 )
+
+    def _refill_fee_pool(
+        self, xch_inv, absorb_deferral, *, threshold_pct: float, urgent_only: bool
+    ):
+        """Top up the XCH fee pool. Returns None when no refill was needed or
+        attempted, else the ``_smart_topup_wallet`` result.
+
+        ``urgent_only`` refills only below the urgent floor; that call runs
+        before the trading tiers so cancels never run out of fee coins.
+        """
+
+        fee_target = get_fee_pool_count()
+        fee_threshold = max(1, int(round(fee_target * threshold_pct)))
+        fee_xch_mojos = get_fee_coin_size_mojos()
+        # Use the purpose-separated DB count that fired ``needs_topup``.  The
+        # size-classified wallet bucket can also contain legacy/unpurposed
+        # coins with the same amount as fee coins (the live Sage 0.13
+        # reproduction showed 98 size matches but only 47 authoritative
+        # ``fee_reserve`` coins).
+        fee_xch_have = int(self._tier_spares.get("xch", {}).get("fees", 0) or 0)
+        # While Close the Gap is running or a requote is retiring offers, a
+        # fee refill holds the single wallet-effect gate for a block and
+        # stalls live requotes (live 2026-11-26: a 41/50 refill blocked a
+        # requote).  Above the urgent floor the refill waits; below it the
+        # pool is refilled regardless, since cancels need it.
+        fee_urgent_floor = max(5, fee_target // 4)
+        if fee_xch_mojos <= 0 or fee_xch_have >= fee_threshold:
+            return None
+        urgent = fee_xch_have < fee_urgent_floor
+        if urgent_only and not urgent:
+            return None
+        if absorb_deferral is not None and not urgent:
+            log_event(
+                "info",
+                "topup_fees_deferred_for_requote",
+                f"XCH fee pool {fee_xch_have}/{fee_target} is above its "
+                f"urgent floor ({fee_urgent_floor}); refill waits while "
+                f"{absorb_deferral}.",
+            )
+            return None
+        deficit = (fee_target - fee_xch_have) + 2
+        log_event(
+            "warning" if urgent else "info",
+            "topup_xch_fees",
+            f"XCH fee pool low: {fee_xch_have}/{fee_threshold} threshold "
+            f"(target {fee_target}) — need {deficit} at "
+            f"{_format_amount_xch(fee_xch_mojos)} each"
+            + (" — refilling before trading tiers" if urgent else ""),
+        )
+        return self._smart_topup_wallet(
+            "XCH-fees",
+            cfg.WALLET_ID_XCH,
+            xch_inv,
+            fee_xch_mojos,
+            deficit,
+            is_cat=False,
+            tier_is_empty=fee_xch_have == 0,
+            soft_budget_bypass_reason=(
+                "fee pool below its urgent floor" if urgent else None
+            ),
+        )
 
     def _smart_topup_wallet(
         self,
