@@ -64,9 +64,10 @@ def _retry_sleep(seconds):
     # The test suite sets this to 0 so provider-failure tests stay fast.
     scale = os.environ.get("CATALYST_FEE_QUOTE_RETRY_SCALE", "1")
     try:
-        seconds = seconds * max(0.0, float(scale))
+        factor = max(0.0, float(scale))
     except ValueError:
-        pass
+        factor = 1.0  # unreadable override: keep the production backoff
+    seconds = seconds * factor
     if seconds:
         time.sleep(seconds)
 
