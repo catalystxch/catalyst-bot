@@ -28,10 +28,18 @@ MAX_PREP_TRANSACTION_COST = SAFE_CANCEL_COST_CAP
 
 
 def prep_batch_constraints(reserve_floors, fee_mojos, max_outputs=None):
-    """Planner limits shared by pricing and dispatch reconstruction."""
+    """Planner limits shared by pricing and dispatch reconstruction.
+
+    Output trimming is always on: a large ladder (100+ offers per side) asks
+    for more tier coins than one transaction may create, so each batch
+    prepares the leading targets that fit and later batches replan the rest.
+    """
     if max_outputs is None:
         return BatchConstraints(
-            reserve_floors, fee_mojos, allow_bounded_prerequisite=True
+            reserve_floors,
+            fee_mojos,
+            allow_bounded_prerequisite=True,
+            trim_to_max_outputs=True,
         )
     return BatchConstraints(
         reserve_floors,

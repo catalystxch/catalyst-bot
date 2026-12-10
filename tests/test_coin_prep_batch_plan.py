@@ -400,3 +400,19 @@ def test_output_limit_without_trim_still_refuses():
     )
     assert isinstance(result, BatchRefusal)
     assert result.code == "OUTPUT_CAP_EXCEEDED"
+
+
+def test_shared_prep_constraints_trim_a_hundred_offer_cat_ladder():
+    """Live 2026-12-10: 151 CAT tier targets (100 sell offers plus spares)
+    must start with the leading 126 that fit beside CAT and fee change,
+    not refuse the whole ladder with OUTPUT_CAP_EXCEEDED."""
+    from coin_prep_fee_pricing import prep_batch_constraints
+
+    targets = tuple(target("cat", "inner", 10, i) for i in range(151))
+    snapshot = CoinSnapshot((coin("cat", "c", 5000), coin("xch", "fee", 100)))
+    plan = plan_batch(
+        snapshot, targets, prep_batch_constraints({"xch": 0, "cat": 0}, 10)
+    )
+    assert isinstance(plan, BatchPlan)
+    assert len(plan.outputs) == 128
+    assert sum(o.ordinal >= 0 for o in plan.outputs) == 126

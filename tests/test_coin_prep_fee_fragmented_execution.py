@@ -382,3 +382,43 @@ def test_live_shape_native_stage_is_split_and_completes_under_the_cost_cap(
     assert len(sent) <= preview["preparation_transaction_count_max"]
     assert account["spent_fee_mojos"] <= preview["estimated_preparation_fee_mojos"]
     assert state["worker"].status.missing == 0
+
+
+def test_hundred_per_side_ladder_is_split_under_the_output_cap(
+    active_worker, monkeypatch
+):
+    """Live 2026-12-10: a 100/100 Smart Settings ladder asked Coin Prep for 151
+    tier coins per side. One batch of 151 targets plus change exceeded the
+    128-output cap and the fee preview refused with OUTPUT_CAP_EXCEEDED
+    instead of preparing the leading targets and replanning the rest."""
+    state = active_worker
+    service = import_module("coin_prep_fee_approval")
+    pricing = import_module("coin_prep_fee_pricing")
+    database = import_module("database")
+    native, cat = _wallet_puzzles(monkeypatch)
+    for tier, count in (("INNER", 45), ("MID", 45), ("OUTER", 38), ("EXTREME", 23)):
+        setattr(state["config"], f"BUY_{tier}_TIER_COUNT", count)
+    for tier in ("INNER", "MID", "OUTER", "EXTREME"):
+        setattr(state["config"], f"SELL_{tier}_TIER_COUNT", 1)
+    state["add_cat_roots"]([300] * 90)
+    state["xch"] = []
+    for index in range(4):
+        amount = 100_000_000_000_000
+        coin = Coin(index.to_bytes(32, "big"), native.get_tree_hash(), amount)
+        row = utils._coin(index, str(amount))
+        row["coin_id"] = coin.name().hex()
+        state["xch"].append(row)
+        state["unsigned_roots"][coin.name().hex()] = (coin, native, None)
+        database.upsert_coin(coin.name().hex(), "xch", amount, purpose="replacement")
+    preview = service.preview_coin_prep_fees({})
+    assert preview["available"] is True, preview
+    assert all(
+        s["cost"] <= pricing.MAX_PREP_TRANSACTION_COST for s in preview["stages"]
+    )
+    sent, account = _simulated_wallet_run(
+        state, monkeypatch, _approve_minimum(preview), native, cat
+    )
+    assert _sent_assets(sent).count("xch") >= 2
+    assert len(sent) <= preview["preparation_transaction_count_max"]
+    assert account["spent_fee_mojos"] <= preview["estimated_preparation_fee_mojos"]
+    assert state["worker"].status.missing == 0
