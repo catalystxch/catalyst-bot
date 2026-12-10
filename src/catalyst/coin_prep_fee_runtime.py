@@ -1239,6 +1239,10 @@ def read_staged_prep_fee_snapshot(request_options: dict, *, quote_provider) -> d
         for parts in range(1, MAX_PREP_BATCHES + 1):
             per_part = -(-len(missing_native) // parts)
             outputs = per_part + 1
+            if outputs > 128:
+                # One transaction creates at most 128 coins; a 100+ offer
+                # ladder needs more native targets than that (live 2026-12-10).
+                continue
             cost = projected_cost(
                 xch_inputs=min(50, max(1, inputs)),
                 cat_inputs=0,
