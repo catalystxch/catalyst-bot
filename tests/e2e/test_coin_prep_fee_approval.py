@@ -1585,3 +1585,87 @@ def test_saving_with_live_offers_does_not_open_coin_prep(page):
     )
     assert result["loading"] == 0
     assert result["check"] == 0
+
+
+_STOPPED_SAVE_SCRIPT = """async resume => {
+    bot_state = {running: false, offers: {}};
+    const calls = {check: 0, resume: 0};
+    window.showCoinPrepConfirmLoading = () => {};
+    window.dismissCoinPrepConfirmLoading = () => {};
+    window.checkIfCoinPrepNeeded = () => { calls.check += 1; };
+    window.showStyledConfirm = async () => true;
+    window.apiFetch = async (path) => {
+        const p = String(path);
+        if (p.endsWith('/settings/validate')) {
+            return new Response(JSON.stringify({valid: true, errors: [], warnings: []}), {status: 200});
+        }
+        if (p.endsWith('/check-resume')) {
+            calls.resume += 1;
+            return new Response(JSON.stringify(resume), {status: 200});
+        }
+        if (p.endsWith('/config')) {
+            return new Response(JSON.stringify({success: true}), {status: 200});
+        }
+        return new Response(JSON.stringify({}), {status: 200});
+    };
+    try { await saveConfig(); } catch (e) { calls.error = String(e); }
+    calls.status = coinPrepStatus;
+    return calls;
+}"""
+
+
+def test_stopped_save_with_open_wallet_offers_does_not_open_coin_prep(page):
+    # Live 2026-12-10: a stopped bot's state carries no offer lists, so a
+    # settings save with 261 open offers opened a full re-split whose fee
+    # estimate failed with FEE_PREP_PRINCIPAL_UNFUNDED (coins were locked).
+    _open_gui(page)
+    result = page.evaluate(
+        _STOPPED_SAVE_SCRIPT,
+        {"can_resume": True, "buy_count": 141, "sell_count": 120},
+    )
+    assert "error" not in result
+    assert result["resume"] == 1
+    assert result["check"] == 0
+    assert result["status"] == "skipped-safe"
+    assert page.evaluate("hasResumedLiveBook()") is True
+
+
+def test_stopped_save_without_open_offers_still_checks_coin_prep(page):
+    _open_gui(page)
+    result = page.evaluate(
+        _STOPPED_SAVE_SCRIPT,
+        {"can_resume": False, "buy_count": 0, "sell_count": 0, "reason": "no offers"},
+    )
+    assert "error" not in result
+    assert result["check"] == 1
+
+
+def test_skip_with_stopped_bot_and_open_wallet_offers_is_safe(page):
+    _open_gui(page)
+    result = page.evaluate(
+        """async () => {
+            bot_state = {running: false, offers: {}};
+            window.apiFetch = async path => {
+                if (!String(path).endsWith('/check-resume')) throw new Error(`Unexpected request: ${path}`);
+                return new Response(JSON.stringify({can_resume: true, buy_count: 141, sell_count: 120}), {status: 200});
+            };
+            await handleSkipCoinPrep();
+            return {
+                status: coinPrepStatus,
+                warning: document.getElementById('skipCoinPrepModal').classList.contains('active'),
+            };
+        }"""
+    )
+    assert result == {"status": "skipped-safe", "warning": False}
+
+
+def test_unfunded_principal_explains_locked_coins(page):
+    _open_gui(page)
+    page.evaluate(
+        "() => showCoinPrepFeeUnavailable('FEE_PREP_PRINCIPAL_UNFUNDED', [], '')"
+    )
+    status = page.locator("#cpFeeStatus")
+    expect(status).to_contain_text("FEE_PREP_PRINCIPAL_UNFUNDED")
+    expect(status).to_contain_text("locked in open offers")
+    expect(status).not_to_contain_text("fee provider are ready")
+    expect(page.locator("#cpConfirmBtn")).to_be_disabled()

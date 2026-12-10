@@ -13417,6 +13417,34 @@
             return offerCount > 0;
         }
 
+        // Open offers own prepared coins, so Coin Prep's free-coin checks see
+        // them as missing. bot_state.offers is only populated while the bot
+        // runs; a stopped bot with a live ladder reported 0 and sent a
+        // settings save into an impossible full re-split whose fee estimate
+        // failed with FEE_PREP_PRINCIPAL_UNFUNDED (live 2026-12-10). Fall back
+        // to the wallet-backed resume check, which counts this pair's open
+        // offers without starting anything.
+        async function countLiveOffersForCoinPrep() {
+            const offers = (bot_state && bot_state.offers) || {};
+            const fromState =
+                (Array.isArray(offers.buy) ? offers.buy.length : Math.max(0, Number(offers.buy_count) || 0))
+                + (Array.isArray(offers.sell) ? offers.sell.length : Math.max(0, Number(offers.sell_count) || 0));
+            if (fromState > 0 || (bot_state && bot_state.running)) return fromState;
+            if (_bootstrapActiveCampaign?.campaign_id) return 0;
+            try {
+                const response = await apiFetch(`${API_URL}/check-resume`, { cache: 'no-store' });
+                if (!response.ok) return 0;
+                const data = await response.json();
+                if (!data || data.can_resume !== true) return 0;
+                const count = (Number(data.buy_count) || 0) + (Number(data.sell_count) || 0);
+                if (count > 0) setResumeSessionSummary(data);
+                return count;
+            } catch (err) {
+                debugWarn('[COIN-PREP] Live offer count unavailable:', err);
+                return 0;
+            }
+        }
+
         async function clearResumeModeForFreshSetup({ openSettings = false } = {}) {
             try {
                 const response = await apiFetch(`${API_URL}/session/fresh-start`, {
@@ -35857,12 +35885,20 @@
 
                     // If the bot already has active offers, skip coin prep entirely.
                     // Coins are locked in those offers so the verify would see 0 free
-                    // coins and incorrectly demand re-preparation.
-                    if (activeOffers > 0) {
+                    // coins and incorrectly demand re-preparation. A stopped bot's
+                    // state carries no offer lists, so ask the wallet as well.
+                    const liveOffers = activeOffers > 0
+                        ? activeOffers
+                        : await countLiveOffersForCoinPrep();
+                    if (liveOffers > 0) {
                         if (preopenedCoinPrepLoading) dismissCoinPrepConfirmLoading();
-                        debugLog(`[SAVE] Skipping coin prep check — ${activeOffers} active offers exist`);
-                        setCoinPrepStatus('done');
-                        showToast(`Settings saved. ${activeOffers} offers still active — restart the bot to apply Setup changes.`, 'warning', 6000);
+                        debugLog(`[SAVE] Skipping coin prep check — ${liveOffers} active offers exist`);
+                        setCoinPrepStatus(activeOffers > 0 ? 'done' : 'skipped-safe');
+                        showToast(
+                            _wasRunning
+                                ? `Settings saved. ${liveOffers} offers still active — restart the bot to apply Setup changes.`
+                                : `Settings saved. ${liveOffers} open offers already use prepared coins — Coin Prep is not needed; Start resumes them.`,
+                            'warning', 6000);
                         setSaveConfigButtonState(false);
                         return;
                     }
@@ -36748,6 +36784,17 @@ function closeCtgErrorModal() {
                 .filter(item => Object.prototype.hasOwnProperty.call(labels, item?.source))
                 .map(item => `${labels[item.source]}: ${Object.prototype.hasOwnProperty.call(reasons, item.reason) ? reasons[item.reason] : 'unavailable'}`);
             const detail = diagnostics.length ? ` ${diagnostics.join('; ')}.` : '';
+            // Funding refusals are about the wallet, not the fee provider:
+            // say what is short instead of "refresh when ready".
+            const fundingHelp = {
+                FEE_PREP_PRINCIPAL_UNFUNDED: 'Not enough unlocked coins to build this plan. Coin Prep can only split coins that are not locked in open offers. If your open offers already use prepared coins, skip Coin Prep and resume them; otherwise cancel the open offers first.',
+                FEE_PREP_FUNDING_INSUFFICIENT: 'Not enough unlocked XCH left over to pay the network fee for this plan. Free some XCH (for example by cancelling open offers) or reduce the plan, then refresh.',
+            };
+            if (Object.prototype.hasOwnProperty.call(fundingHelp, reason)) {
+                setCoinPrepFeeText('cpFeeStatus', `Fee estimate unavailable (${reason}). ${fundingHelp[reason]}`);
+                setCoinPrepFeeLaunchEnabled(false);
+                return;
+            }
             setCoinPrepFeeText('cpFeeStatus', `Fee estimate unavailable${suffix}.${detail} Coin Prep remains safely blocked; refresh when the wallet and fee provider are ready.`);
             setCoinPrepFeeLaunchEnabled(false);
         }
@@ -36971,10 +37018,8 @@ function closeCtgErrorModal() {
         
         async function handleSkipCoinPrep() {
             // Check if offers already exist - if so, coins are likely split, safe to skip
-            const buyCount = bot_state?.offers?.buy?.length || 0;
-            const sellCount = bot_state?.offers?.sell?.length || 0;
-            const hasExistingOffers = (buyCount + sellCount) > 0;
-            
+            const hasExistingOffers = (await countLiveOffersForCoinPrep()) > 0;
+
             if (hasExistingOffers) {
                 // Safe skip - coins already split from previous session
                 setCoinPrepStatus('skipped-safe');
