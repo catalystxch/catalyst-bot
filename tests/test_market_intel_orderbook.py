@@ -211,6 +211,26 @@ class MarketIntelOrderbookTests(unittest.TestCase):
         self.assertEqual(snapshot["observed_at_unix"], 123.0)
         self.assertEqual(snapshot["source_time"], "1970-01-01T00:02:03Z")
 
+    def test_dexie_server_page_cap_marks_the_book_truncated(self):
+        """Live 2026-12-10: we ask for 200 but Dexie serves at most 100, so a
+        100+ offer ladder looked "missing" from Dexie (false health warning)."""
+        truncated = self.market_intel._dexie_page_truncated
+        offers = [{}] * 100
+        self.assertTrue(truncated({"count": 108, "page_size": 100}, offers, 200))
+        self.assertTrue(truncated({"page_size": 100}, offers, 200))
+        self.assertFalse(truncated({"count": 40, "page_size": 100}, [{}] * 40, 200))
+        self.assertFalse(truncated({}, offers, 200))
+        self.assertTrue(truncated({}, [{}] * 200, 200))
+
+    def test_snapshot_reports_server_side_truncation(self):
+        self.intel._orderbook["buy_offers"] = [{"price": Decimal("1")}] * 100
+        self.intel._orderbook["sell_offers"] = [{"price": Decimal("1")}] * 3
+        self.intel._orderbook["buy_page_truncated"] = True
+        self.intel._orderbook["sell_page_truncated"] = False
+        snapshot = self.intel.get_orderbook_snapshot()
+        self.assertTrue(snapshot["buy_truncated"])
+        self.assertFalse(snapshot["sell_truncated"])
+
 
 if __name__ == "__main__":
     unittest.main()
