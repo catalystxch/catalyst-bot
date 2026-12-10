@@ -96,6 +96,10 @@ else:
         raise RuntimeError("pytest data directory has non-isolated Sage settings")
 
 # ---------------------------------------------------------------------------
+# Coin Prep fee-quote retries back off for minutes in production; tests that
+# simulate an unavailable provider must not sleep for real.
+os.environ["CATALYST_FEE_QUOTE_RETRY_SCALE"] = "0"
+
 # Src-layout bootstrap: add src/catalyst/ to sys.path so tests can use
 # flat imports (`from database import X`) against the reorganised source
 # tree.  This runs at conftest load time, before any collection happens.

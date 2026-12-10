@@ -5,6 +5,7 @@ is cost/effect inspection evidence, never permission to dispatch. Live callers
 must revalidate identity/inventory and enforce durable consent and journal fencing.
 """
 
+import os
 import re
 import time
 
@@ -48,6 +49,42 @@ def prep_batch_constraints(reserve_floors, fee_mojos, max_outputs=None):
         allow_bounded_prerequisite=True,
         trim_to_max_outputs=True,
     )
+
+
+# A single failed or stale provider answer used to stop a whole multi-batch
+# Coin Prep run (live 2026-12-10, quotes worked again seconds later). Keep
+# asking with a growing delay (about four minutes in all) before giving up;
+# each answer is still checked as a fresh, cost-specific quote.
+QUOTE_RETRY_DELAYS_SECONDS = (2, 5, 10, 20, 30, 60, 60, 60)
+QUOTE_ATTEMPTS = len(QUOTE_RETRY_DELAYS_SECONDS) + 1
+QUOTE_RETRY_DELAY_SECONDS = QUOTE_RETRY_DELAYS_SECONDS[0]
+
+
+def _retry_sleep(seconds):
+    # The test suite sets this to 0 so provider-failure tests stay fast.
+    scale = os.environ.get("CATALYST_FEE_QUOTE_RETRY_SCALE", "1")
+    try:
+        seconds = seconds * max(0.0, float(scale))
+    except ValueError:
+        pass
+    if seconds:
+        time.sleep(seconds)
+
+
+def _current_quote_with_retry(cost, target_seconds):
+    """Return the first current quote, else the last answer (or None)."""
+    quote = None
+    for attempt in range(QUOTE_ATTEMPTS):
+        if attempt:
+            _retry_sleep(QUOTE_RETRY_DELAYS_SECONDS[attempt - 1])
+        try:
+            quote = quote_fee(cost, target_seconds=target_seconds)
+        except Exception:
+            quote = None
+            continue
+        if is_current_fee_quote(quote, cost, target_seconds):
+            return quote
+    return quote
 
 
 def _now():
@@ -188,10 +225,7 @@ def price_next_prep_batch(
                 return fitted
             plan, inspection = fitted["plan"], fitted["inspection"]
             max_outputs = fitted["max_outputs"]
-        try:
-            quote = quote_fee(inspection["cost"], target_seconds=target_seconds)
-        except Exception:
-            return _unavailable("FEE_ESTIMATE_UNAVAILABLE")
+        quote = _current_quote_with_retry(inspection["cost"], target_seconds)
         if not is_current_fee_quote(quote, inspection["cost"], target_seconds):
             return _unavailable("FEE_ESTIMATE_UNAVAILABLE", quote)
         if quote["fee_mojos"] == fee:

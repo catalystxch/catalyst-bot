@@ -93,9 +93,9 @@ def context(tmp_path, monkeypatch):
 
 
 def _preview(context, funding=100):
-    assert callable(getattr(service, "estimate_coin_prep_fee_preview", None)), (
-        "cost-specific read-only fee preview is missing"
-    )
+    assert callable(
+        getattr(service, "estimate_coin_prep_fee_preview", None)
+    ), "cost-specific read-only fee preview is missing"
     scope, plan, stages = context
     return service.estimate_coin_prep_fee_preview(
         scope=scope,
@@ -126,7 +126,9 @@ def test_projected_upper_count_prices_total_without_charging_fee_principal(conte
     assert result["estimated_total_fee_mojos"] == 80
     assert result["estimated_minimum_fee_mojos"] == 45
     assert result["fee_coin_principal_mojos"] == 1_000
-    assert result["suggested_maximum_fee_mojos"] == 80
+    # 25% headroom over prep + protected cancellation (70 + 10) = 80 + 20.
+    assert result["minimum_cumulative_fee_mojos"] == 80
+    assert result["suggested_maximum_fee_mojos"] == 100
     assert result["target_seconds"] == 300
     assert result["preparation_transaction_count_min"] == 2
     assert result["preparation_transaction_count_max"] == 3
@@ -200,7 +202,7 @@ def test_other_wallet_scope_does_not_inflate_renewal_disclosure(context):
     )
     result = _preview(context)
     assert result["minimum_cancellation_reserve_mojos"] == 10
-    assert result["suggested_maximum_fee_mojos"] == 80
+    assert result["suggested_maximum_fee_mojos"] == 100
 
 
 def test_preview_does_not_create_effect_journal_consent_or_worker_state(context):
@@ -440,3 +442,11 @@ def test_matched_quote_expiring_during_later_stage_pricing_stays_unconfirmable(
     assert result["estimated_total_fee_mojos"] is None
     assert result["stages"][1]["quote"]["observed_at"] == 95
     assert result["stages"][1]["quote"]["expires_at"] == 155
+
+
+def test_suggested_cap_headroom_never_exceeds_fee_funding(context):
+    """Headroom is capped by what the fee coins can fund, and never drops the
+    suggestion below the bare minimum the run needs."""
+    result = _preview(context, funding=90)
+    assert result["minimum_cumulative_fee_mojos"] == 80
+    assert result["suggested_maximum_fee_mojos"] == 90
