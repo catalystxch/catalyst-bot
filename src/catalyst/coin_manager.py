@@ -8106,6 +8106,25 @@ class CoinManager:
                     f"log_inventory after topup failed: {_inv_err}",
                 )
 
+    def fee_pool_urgent(self) -> Optional[dict]:
+        """Return the fee pool's counts when it is below its urgent floor.
+
+        Uses the same purpose-separated count and floor as
+        ``_refill_fee_pool`` so the cycle and the worker agree on "urgent".
+        Returns None when the pool is disabled or at/above the floor.
+        """
+
+        if not self._fee_pool_enabled() or get_fee_coin_size_mojos() <= 0:
+            return None
+        fee_target = get_fee_pool_count()
+        if fee_target <= 0:
+            return None
+        floor = max(5, fee_target // 4)
+        have = int(self._tier_spares.get("xch", {}).get("fees", 0) or 0)
+        if have >= floor:
+            return None
+        return {"have": have, "floor": floor, "target": fee_target}
+
     def _refill_fee_pool(
         self, xch_inv, absorb_deferral, *, threshold_pct: float, urgent_only: bool
     ):

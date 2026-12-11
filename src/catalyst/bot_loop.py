@@ -11091,6 +11091,60 @@ class BotLoop:
                 self.sniper._active_snipe_sides.pop(trade_id, None)
         return confirmed
 
+    # An empty fee pool makes every cancel go out with no fee; each one then
+    # holds the wallet-effect gate for minutes, and the next cycle's cancel
+    # starts the moment it confirms, so the top-up that would refill the pool
+    # never gets a free gate (live 2026-12-11: 0/50 fee coins for 20+ min
+    # while ~17 cancels a cycle went out one at a time).  Below the urgent
+    # floor, start the refill first and hold new cancels while it runs.
+    _FEE_REFILL_PRIORITY_RETRY_SECS = 300
+
+    def _fee_pool_refill_holds_cancels(self, step: str) -> bool:
+        """Start an urgent fee-pool refill; True while new cancels must wait."""
+
+        coin_manager = getattr(self, "coin_manager", None)
+        if coin_manager is None:
+            return False
+        try:
+            urgent = coin_manager.fee_pool_urgent()
+        except Exception:
+            return False
+        if not urgent:
+            self._fee_refill_priority_active = False
+            return False
+        if coin_manager.is_busy():
+            # Only an urgent refill this method started holds cancels; any
+            # other coin work leaves the existing busy gates in charge.
+            return bool(getattr(self, "_fee_refill_priority_active", False))
+        self._fee_refill_priority_active = False
+        now = time.time()
+        last = float(getattr(self, "_fee_refill_priority_last_start", 0.0) or 0.0)
+        if now - last < self._FEE_REFILL_PRIORITY_RETRY_SECS:
+            return False
+        try:
+            from database import get_open_offers
+
+            open_offers = get_open_offers(cat_asset_id=cfg.CAT_ASSET_ID)
+        except Exception:
+            open_offers = []
+        active_buy = sum(1 for o in open_offers if o.get("side") == "buy")
+        active_sell = sum(1 for o in open_offers if o.get("side") == "sell")
+        if not self._enter_runtime_effect_phase("coin_prep"):
+            return False
+        if not coin_manager.start_topup(active_buy, active_sell, is_drip=False):
+            return False
+        self._fee_refill_priority_last_start = now
+        self._fee_refill_priority_active = True
+        log_event(
+            "warning",
+            "fee_pool_refill_priority",
+            f"Fee pool {urgent['have']}/{urgent['target']} is below its urgent "
+            f"floor ({urgent['floor']}); refilling it before new cancels "
+            f"({step}) so they can pay a fee.",
+            data={**urgent, "step": step},
+        )
+        return True
+
     def _run_cancel_retry_pass(self) -> bool:
         """Retry durable cancels without crossing an unresolved submit boundary."""
 
@@ -12082,20 +12136,21 @@ class BotLoop:
                 self._post_queued_offers_while_cancel_pending()
                 return
             self._clear_sage_missed_cancel_alert()
-            lineage_state = self.offer_manager.resume_pending_refresh_lineages(
-                _db_buy_all, _db_sell_all
-            )
-            pending_lineages = {
-                side: reason for side, reason in lineage_state.items() if reason
-            }
-            self._apply_completed_requote_baselines(pending_lineages)
-            if pending_lineages:
-                log_event(
-                    "info",
-                    "refresh_lineage_cycle_resume",
-                    "Durable offer refresh lineage recovery advanced before fill detection",
-                    data=pending_lineages,
+            if not self._fee_pool_refill_holds_cancels("refresh_lineage"):
+                lineage_state = self.offer_manager.resume_pending_refresh_lineages(
+                    _db_buy_all, _db_sell_all
                 )
+                pending_lineages = {
+                    side: reason for side, reason in lineage_state.items() if reason
+                }
+                self._apply_completed_requote_baselines(pending_lineages)
+                if pending_lineages:
+                    log_event(
+                        "info",
+                        "refresh_lineage_cycle_resume",
+                        "Durable offer refresh lineage recovery advanced before fill detection",
+                        data=pending_lineages,
+                    )
 
         if self._cycle_stop_requested("post_wallet_sync"):
             return
@@ -12399,7 +12454,9 @@ class BotLoop:
 
         # ---- Step 7c: Retry failed cancels (V1 parity) ----
         self._set_cycle_step("step7c_cancel_recovery")
-        if not self._run_cancel_retry_pass():
+        if self._fee_pool_refill_holds_cancels("cancel_retry"):
+            pass
+        elif not self._run_cancel_retry_pass():
             self._post_queued_offers_while_cancel_pending()
             return False
 
