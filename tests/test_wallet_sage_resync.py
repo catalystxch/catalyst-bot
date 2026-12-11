@@ -1,6 +1,5 @@
 """Automatic Sage resync for a cancel the chain confirmed but Sage missed."""
 
-
 import pytest
 
 import mutation_gate
