@@ -42,7 +42,7 @@ def test_fee_pool_not_urgent_at_floor_or_disabled():
     assert _urgent(0, enabled=False) is None
 
 
-def _loop(urgent, *, busy=False, started=True):
+def _loop(urgent, *, busy=False, started=True, bootstrap=False):
     cm = MagicMock()
     cm.fee_pool_urgent.return_value = urgent
     cm.is_busy.return_value = busy
@@ -51,6 +51,7 @@ def _loop(urgent, *, busy=False, started=True):
         coin_manager=cm,
         _FEE_REFILL_PRIORITY_RETRY_SECS=300,
         _enter_runtime_effect_phase=lambda phase: True,
+        _bootstrap_campaign_blocks_follow_mutations=lambda: bootstrap,
     )
     hold = bot_loop.BotLoop._fee_pool_refill_holds_cancels.__get__(loop)
     return loop, cm, hold
@@ -110,3 +111,9 @@ def test_cycle_checks_fee_pool_before_issuing_cancels():
     assert lineage_gate < src.index("resume_pending_refresh_lineages(")
     retry_gate = src.index('_fee_pool_refill_holds_cancels("cancel_retry")')
     assert retry_gate < src.index("self._run_cancel_retry_pass()")
+
+
+def test_bootstrap_campaign_never_starts_a_legacy_topup():
+    loop, cm, hold = _loop(URGENT, bootstrap=True)
+    assert hold("refresh_lineage") is False
+    cm.start_topup.assert_not_called()

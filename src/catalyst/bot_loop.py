@@ -11112,6 +11112,17 @@ class BotLoop:
         if not urgent:
             self._fee_refill_priority_active = False
             return False
+        try:
+            # A Bootstrap campaign runs an exact Coin Prep plan and forbids
+            # the legacy top-up worker; honor the same cycle policy here.
+            legacy_topup_allowed = plan_bootstrap_cycle_mutations(
+                bootstrap_active=self._bootstrap_campaign_blocks_follow_mutations()
+            )["legacy_coin_topup"]
+        except Exception:
+            legacy_topup_allowed = False
+        if not legacy_topup_allowed:
+            self._fee_refill_priority_active = False
+            return False
         if coin_manager.is_busy():
             # Only an urgent refill this method started holds cancels; any
             # other coin work leaves the existing busy gates in charge.
