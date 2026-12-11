@@ -526,8 +526,14 @@ def _rerun_latched_reconciliations() -> int:
         # resolved; read_only_status() deliberately never does.
         try:
             api_server.mutation_gate.status()
-        except Exception:
-            pass
+        except Exception as exc:
+            # The latch is already resolved durably; the fence is retried on
+            # the next mutation-boundary status read.
+            log_event(
+                "debug",
+                "cancel_all_fence_refresh_failed",
+                f"Could not refresh the safety fence: {type(exc).__name__}",
+            )
     return remaining
 
 
