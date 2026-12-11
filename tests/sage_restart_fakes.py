@@ -137,7 +137,7 @@ def install_harness(
     monkeypatch.setattr(sage_node, "_is_sage_process_running", sage.is_running)
     monkeypatch.setattr(sage_node, "_launch_sage_exe", sage.launch)
 
-    def fake_login(fp):
+    def fake_login(fp, **_kwargs):
         harness.logins.append(fp)
         sage.identity_fingerprint = int(fp)
         return True

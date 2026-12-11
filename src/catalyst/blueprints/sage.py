@@ -26,6 +26,7 @@ _STARTUP_MESSAGES = {
     "waiting_certs": "Sage needs certificate configuration",
     "waiting_fingerprint": "Wallet connected - select a wallet",
     "version_blocked": "Sage version is not supported",
+    "waiting_safety": "Waiting for CATalyst's startup safety checks",
     "ready": "Wallet is healthy",
     "syncing": "Wallet is syncing...",
     "error": "Wallet startup status unavailable",
@@ -50,6 +51,8 @@ def _safe_startup_phase(status):
         return "waiting_fingerprint"
     if text == "version_blocked":
         return "version_blocked"
+    if text == "waiting_safety":
+        return "waiting_safety"
     if text == "ready":
         return "ready"
     if text == "syncing":
@@ -57,6 +60,39 @@ def _safe_startup_phase(status):
     if text == "error":
         return "error"
     return "starting"
+
+
+_RESYNC_SAGE_HINT = (
+    "If Sage is missing a recent cancel, resync Sage: Settings > Wallet > "
+    "Resync (leave the delete options off). CATalyst continues by itself "
+    "once Sage catches up."
+)
+
+
+def _startup_safety_detail() -> str:
+    """Plain-language reason the Sage login is held by CATalyst's safety gate."""
+
+    try:
+        from database import get_runtime_safety_latch
+
+        latch = get_runtime_safety_latch() or {}
+    except Exception:
+        latch = {}
+    if str(latch.get("state") or "") == "tripped":
+        if latch.get("reason_code") == "UNRESOLVED_OPERATIONS":
+            return (
+                "An earlier wallet action (such as a cancel) has not been "
+                "confirmed yet, so CATalyst will not log in until it is. "
+                + _RESYNC_SAGE_HINT
+            )
+        return (
+            "CATalyst is checking unfinished wallet actions from the last run "
+            "before it logs in. This clears by itself once they are confirmed."
+        )
+    return (
+        "CATalyst is finishing its startup safety checks from the last run. "
+        "This usually takes under a minute."
+    )
 
 
 def _safe_node_status(status):
@@ -455,6 +491,9 @@ def api_chia_startup_status():
             "preload_running": bool(getattr(sage_node, "_preload_running", False)),
             "wallet_type": wallet_type,
         }
+
+        if phase == "waiting_safety":
+            payload["detail"] = _startup_safety_detail()
 
         if phase == "syncing":
             cached_status = getattr(sage_node, "_node_status_cache", {}) or {}

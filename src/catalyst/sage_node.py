@@ -440,6 +440,13 @@ _SAGE_LOGIN_CONNECT_ATTEMPTS = 6
 _SAGE_LOGIN_CONNECT_RETRY_SECONDS = 5
 
 
+_SAGE_LOGIN_SAFETY_RETRY_SECONDS = 10
+_SAFETY_GATE_BLOCK_ERROR = "Wallet mutation blocked by identity safety check"
+
+# Why the Sage login is waiting on CATalyst's own safety gate, for the GUI.
+_sage_login_wait_reason = ""
+
+
 def _is_sage_connection_error(result) -> bool:
     if not isinstance(result, dict):
         return False
@@ -447,7 +454,24 @@ def _is_sage_connection_error(result) -> bool:
     return code == "SAGE_CONNECTION_ERROR"
 
 
-def _log_in_fingerprint(fingerprint: str) -> bool:
+def _is_safety_gate_block(result) -> bool:
+    """True when CATalyst's own mutation gate refused the login, not Sage.
+
+    Startup recovery can still be settling (a dead predecessor's lease, an
+    unconfirmed cancel). That clears by itself, so the login must wait and
+    retry instead of failing for good.
+    """
+    return isinstance(result, dict) and result.get("error") == _SAFETY_GATE_BLOCK_ERROR
+
+
+def _safety_wait_reason(result) -> str:
+    reason = result.get("reason") if isinstance(result, dict) else None
+    if type(reason) is str and reason.isascii() and 0 < len(reason) <= 64:
+        return reason
+    return "MUTATION_GATE_SAFETY_STOP"
+
+
+def _log_in_fingerprint(fingerprint: str, *, wait_for_safety: bool = True) -> bool:
     """Log in to a specific fingerprint via wallet RPC.
 
     Chia: calls log_in RPC (waits up to 60s for wallet to respond).
@@ -457,7 +481,7 @@ def _log_in_fingerprint(fingerprint: str) -> bool:
     For Sage, if _sage_startup_phase is already "ready", returns True
     immediately (another thread already completed login).
     """
-    global _sage_startup_phase
+    global _sage_startup_phase, _sage_login_wait_reason
     wallet_type = os.getenv("WALLET_TYPE", "sage").lower().strip()
 
     if wallet_type == "sage":
@@ -486,15 +510,40 @@ def _log_in_fingerprint(fingerprint: str) -> bool:
 
                 # Sage's RPC can still be coming up right after it reports
                 # started; a connection error then is not a real failure.
-                for _attempt in range(_SAGE_LOGIN_CONNECT_ATTEMPTS):
+                connect_attempts = 0
+                while True:
                     login_result = sage_login(int(fingerprint))
                     success = login_result is True or (
                         isinstance(login_result, dict)
                         and login_result.get("success") is True
                     )
-                    if success or not _is_sage_connection_error(login_result):
+                    if success:
+                        break
+                    if wait_for_safety and _is_safety_gate_block(login_result):
+                        # CATalyst's startup recovery has not released the
+                        # wallet yet. Wait for it instead of failing the
+                        # login for good (live 2026-12-11 08:09).
+                        reason = _safety_wait_reason(login_result)
+                        if reason != _sage_login_wait_reason:
+                            log_event(
+                                "warning",
+                                "sage_startup",
+                                "Sage login is waiting for CATalyst's startup "
+                                f"safety checks to finish ({reason})",
+                            )
+                        _sage_login_wait_reason = reason
+                        with _phase_lock:
+                            _sage_startup_phase = "waiting_safety"
+                        time.sleep(_SAGE_LOGIN_SAFETY_RETRY_SECONDS)
+                        continue
+                    connect_attempts += 1
+                    if (
+                        not _is_sage_connection_error(login_result)
+                        or connect_attempts >= _SAGE_LOGIN_CONNECT_ATTEMPTS
+                    ):
                         break
                     time.sleep(_SAGE_LOGIN_CONNECT_RETRY_SECONDS)
+                _sage_login_wait_reason = ""
                 if success:
                     with _phase_lock:
                         _sage_startup_phase = (
@@ -1415,6 +1464,9 @@ def get_startup_status() -> Dict:
         elif sp == "starting":
             phase = "starting"
             message = "Logging in to Sage wallet..."
+        elif sp == "waiting_safety":
+            phase = "waiting_safety"
+            message = "Waiting for CATalyst's startup safety checks"
         elif sp == "ready":
             phase = "ready"
             message = "Sage wallet is healthy"
@@ -1490,6 +1542,8 @@ def get_startup_status() -> Dict:
         "preload_running": _preload_running,
         "wallet_type": wallet_type,
     }
+    if phase == "waiting_safety":
+        result["wait_reason"] = _sage_login_wait_reason
 
     # Include sync progress for GUI progress bar
     if cached and status in ("syncing", "node_not_synced"):
