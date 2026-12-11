@@ -2424,6 +2424,47 @@ class BotLoop:
             message,
         )
         self._sage_missed_cancel_alerted = True
+        self._auto_resync_sage_for_missed_cancel(now)
+
+    _SAGE_AUTO_RESYNC_MIN_INTERVAL_SECS = 900
+
+    def _auto_resync_sage_for_missed_cancel(self, now: float) -> bool:
+        """Resync Sage (no deletes) instead of waiting for the user to do it.
+
+        Live 2026-12-11 the bot paused twice (once for six hours overnight)
+        until Sage was resynced by hand; each time the cancel confirmed within
+        a minute of the resync. Wallet proof still settles the cancel.
+        """
+
+        if not getattr(cfg, "SAGE_AUTO_RESYNC_ON_MISSED_CANCEL", True):
+            return False
+        last = getattr(self, "_sage_auto_resync_at", 0.0)
+        if now - last < self._SAGE_AUTO_RESYNC_MIN_INTERVAL_SECS:
+            return False
+        self._sage_auto_resync_at = now
+        try:
+            from wallet import resync_sage_wallet_without_deletes
+
+            result = resync_sage_wallet_without_deletes()
+        except Exception as exc:
+            result = {"success": False, "reason": type(exc).__name__}
+        if isinstance(result, dict) and result.get("success") is True:
+            log_event(
+                "info",
+                "sage_auto_resync",
+                "Resynced Sage automatically (no data deleted) so it can record "
+                "the confirmed cancel; trading resumes once the cancel is proven.",
+            )
+            return True
+        reason = result.get("reason") if isinstance(result, dict) else None
+        log_event(
+            "warning",
+            "sage_auto_resync_failed",
+            "Automatic Sage resync did not run "
+            f"({reason or 'unknown'}); resync Sage by hand: Settings > Wallet > "
+            "Resync (leave the delete options off).",
+        )
+        return False
 
     def _clear_sage_missed_cancel_alert(self) -> None:
         if getattr(self, "_sage_missed_cancel_alerted", False):

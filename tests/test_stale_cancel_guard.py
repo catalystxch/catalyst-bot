@@ -97,6 +97,10 @@ def test_no_blockers_means_nothing_to_report():
 class _Loop:
     _warn = __import__("bot_loop").BotLoop._warn_if_sage_missed_confirmed_cancel
     _clear = __import__("bot_loop").BotLoop._clear_sage_missed_cancel_alert
+    _auto_resync_sage_for_missed_cancel = __import__(
+        "bot_loop"
+    ).BotLoop._auto_resync_sage_for_missed_cancel
+    _SAGE_AUTO_RESYNC_MIN_INTERVAL_SECS = 900
 
     def __init__(self, lookup):
         self.coinset_client = types.SimpleNamespace(get_coin_by_name=lookup)
@@ -123,6 +127,11 @@ def test_bot_loop_raises_then_clears_the_sage_out_of_sync_alert(monkeypatch):
     monkeypatch.setattr(bot_loop.database, "get_offer_intent", INTENTS.get)
     monkeypatch.setattr(bot_loop.time, "time", lambda: NOW)
     monkeypatch.setattr(bot_loop, "log_event", lambda *a, **k: None)
+    import wallet
+
+    monkeypatch.setattr(
+        wallet, "resync_sage_wallet_without_deletes", lambda: {"success": True}
+    )
 
     loop._warn()
     assert len(loop.alerts) == 1
@@ -140,3 +149,49 @@ def test_bot_loop_raises_then_clears_the_sage_out_of_sync_alert(monkeypatch):
     loop._clear()
     loop._clear()  # only clears once
     assert loop.cleared == ["sage_missed_cancel"]
+
+
+def _resync_setup(monkeypatch, result, *, enabled=True):
+    import bot_loop
+    import wallet
+
+    calls = []
+    events = []
+
+    def fake_resync():
+        calls.append(1)
+        return result
+
+    monkeypatch.setattr(wallet, "resync_sage_wallet_without_deletes", fake_resync)
+    monkeypatch.setattr(
+        bot_loop, "log_event", lambda lvl, ev, msg, *a, **k: events.append((lvl, ev))
+    )
+    monkeypatch.setattr(
+        bot_loop.cfg, "SAGE_AUTO_RESYNC_ON_MISSED_CANCEL", enabled, raising=False
+    )
+    lookup, _ = _lookup({COIN_A: 9693366})
+    return _Loop(lookup), calls, events
+
+
+def test_missed_cancel_resyncs_sage_at_most_every_15_minutes(monkeypatch):
+    """Live 2026-12-11: trading paused until Sage was resynced by hand."""
+    loop, calls, events = _resync_setup(monkeypatch, {"success": True})
+    assert loop._auto_resync_sage_for_missed_cancel(NOW) is True
+    assert loop._auto_resync_sage_for_missed_cancel(NOW + 600) is False
+    assert loop._auto_resync_sage_for_missed_cancel(NOW + 901) is True
+    assert len(calls) == 2
+    assert ("info", "sage_auto_resync") in events
+
+
+def test_failed_resync_tells_user_to_resync_by_hand(monkeypatch):
+    loop, calls, events = _resync_setup(
+        monkeypatch, {"success": False, "reason": "WALLET_IDENTITY_MISMATCH"}
+    )
+    assert loop._auto_resync_sage_for_missed_cancel(NOW) is False
+    assert ("warning", "sage_auto_resync_failed") in events
+
+
+def test_auto_resync_can_be_turned_off(monkeypatch):
+    loop, calls, _events = _resync_setup(monkeypatch, {"success": True}, enabled=False)
+    assert loop._auto_resync_sage_for_missed_cancel(NOW) is False
+    assert calls == []

@@ -1083,6 +1083,57 @@ def preflight_wallet_identity() -> dict:
         return _blocked_mutation("WALLET_IDENTITY_MALFORMED")
 
 
+def resync_sage_wallet_without_deletes() -> dict:
+    """Ask Sage to rescan the bound wallet, keeping every stored record.
+
+    This deliberately bypasses the mutation gate: it is used exactly when the
+    gate is tripped because Sage missed a cancel the chain already confirmed.
+    A resync spends nothing and creates no offers; it only makes Sage re-read
+    the chain. It runs only for the identity CATalyst is bound to, every
+    delete option is fixed off, and the identity is re-checked afterwards.
+    """
+
+    if WALLET_TYPE != "sage" or not hasattr(_wallet_adapter, "rpc"):
+        return {"success": False, "reason": "WALLET_BACKEND_UNSUPPORTED"}
+    try:
+        binding, adapter = _expected_identity_authority()
+        _revalidate_adapter_authority(adapter, "wallet:sage_resync")
+        before = _identity_from_adapter(adapter)
+        decision = mutation_gate.validate_wallet_identity(binding, before)
+        if decision.get("allowed") is not True:
+            return {
+                "success": False,
+                "reason": str(decision.get("reason") or "WALLET_IDENTITY_MISMATCH"),
+            }
+        fingerprint = before.get("fingerprint")
+        if type(fingerprint) is not int or fingerprint <= 0:
+            return {"success": False, "reason": "WALLET_IDENTITY_MALFORMED"}
+        result = adapter.rpc(
+            "resync",
+            {
+                "fingerprint": fingerprint,
+                "delete_coins": False,
+                "delete_assets": False,
+                "delete_files": False,
+                "delete_offers": False,
+                "delete_addresses": False,
+                "delete_blocks": False,
+            },
+            60,
+        )
+        if not isinstance(result, dict) or result.get("success") is False:
+            return {"success": False, "reason": "SAGE_RESYNC_FAILED"}
+        after = _identity_from_adapter(adapter)
+        decision = mutation_gate.validate_wallet_identity(binding, after)
+        if decision.get("allowed") is not True:
+            return {"success": False, "reason": "WALLET_IDENTITY_CHANGED_AFTER_RESYNC"}
+        return {"success": True, "fingerprint": fingerprint}
+    except mutation_gate.MutationBlocked as exc:
+        return {"success": False, "reason": exc.reason_code}
+    except Exception:
+        return {"success": False, "reason": "SAGE_RESYNC_FAILED"}
+
+
 def validate_runtime_target_fingerprint(target) -> dict:
     """Reject identity selection that differs from the active runtime authority."""
 
