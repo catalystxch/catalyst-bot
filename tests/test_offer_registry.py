@@ -1216,6 +1216,48 @@ def test_parent_retirement_requires_visible_child_but_proven_fill_does_not(outco
     assert fill.allowed is True
 
 
+@pytest.mark.parametrize(
+    "outcome", [TerminalOutcome.CANCELLED, TerminalOutcome.EXPIRED]
+)
+def test_parent_with_a_closed_replacement_can_be_retired_and_cancelled(outcome):
+    """Issue #316: a replacement that closed before its parent was retired can
+    never become visible; requiring it wedged reconcile:<parent> for good."""
+
+    parent = record(child_intent_id="intent-child", state=RegistryState.VISIBLE)
+    child = record(
+        intent_id="intent-child",
+        state=RegistryState.TERMINAL,
+        parent_intent_id=parent.intent_id,
+        generation=2,
+        trade_id="1" * 64,
+        offer_hash="2" * 64,
+    )
+    snapshot = RegistrySnapshot((parent, child))
+    source = (
+        EvidenceSource.AUTHORITATIVE_WALLET
+        if outcome is TerminalOutcome.EXPIRED
+        else EvidenceSource.EXACT_COIN_SPEND
+    )
+    retirement = authorize_transition(
+        snapshot,
+        reference(),
+        RegistryState.TERMINAL,
+        WALLET,
+        NETWORK,
+        evidence=evidence(outcome=outcome, source=source),
+    )
+    checkpoint = authorize_transition(
+        snapshot,
+        reference(),
+        RegistryState.CANCEL_REQUESTED,
+        WALLET,
+        NETWORK,
+    )
+    assert retirement.code is not AuthorizationCode.REPLACEMENT_CHILD_NOT_VISIBLE
+    assert retirement.allowed is True
+    assert checkpoint.code is not AuthorizationCode.REPLACEMENT_CHILD_NOT_VISIBLE
+
+
 def test_terminal_transition_requires_exact_authoritative_proof():
     """Catches absence/status guesses becoming terminal registry truth."""
 

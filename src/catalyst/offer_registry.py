@@ -921,6 +921,11 @@ def _replacement_child_visibility_decision(
     if not record.child_intent_id:
         return None
     child = _records_by_intent(snapshot, record.child_intent_id)[0]
+    if child.state == RegistryState.TERMINAL:
+        # A replacement that already closed can never become visible, so the
+        # parent is an ordinary offer again. Requiring visibility here wedged
+        # the latch on reconcile:<parent> for good (issue #316, 2026-12-11).
+        return None
     if child.state != RegistryState.VISIBLE:
         return _decision(
             False,
