@@ -2251,6 +2251,10 @@ def _initialize_startup_ownership(*, initialize_storage: bool = True) -> dict:
         # latch INVALID_LINEAGE. Re-running the same proof-only pass is safe:
         # every transition is still re-authorized against the registry.
         "INVALID_LINEAGE",
+        # Same for a parent whose replacement was refused as not visible:
+        # once that replacement has closed, the proof pass is authorized
+        # (issue #316: 31 parents stayed latched across restarts).
+        "REPLACEMENT_CHILD_NOT_VISIBLE",
     }
     if authorization.get("allowed") is False and (
         authorization.get("reason_code") in legacy_recovery_reasons

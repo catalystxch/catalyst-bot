@@ -683,6 +683,88 @@ class TestCancelAllPost(_FlaskBase):
         stopped.offer_manager.reconcile_submitted_cancels_only.assert_called_once_with()
         stopped.offer_manager.cancel_offers.assert_not_called()
 
+    def _latched_cancel_all(self, latch, statuses, recover_result):
+        stopped = _make_bot()
+        stopped.is_running.return_value = False
+        states = iter(statuses)
+        recover_calls = []
+
+        def run_now(*, target, **_kwargs):
+            target()
+            return object()
+
+        def recover():
+            recover_calls.append(1)
+            return recover_result
+
+        with (
+            patch.object(api_server, "bot", stopped),
+            patch.object(
+                api_server.mutation_gate,
+                "read_only_status",
+                side_effect=lambda: next(states),
+            ),
+            patch("database.get_runtime_safety_latch", side_effect=latch),
+            patch.object(api_server, "recover_legacy_startup_reservations", recover),
+            patch("threading.Thread") as thread_cls,
+        ):
+            thread_cls.return_value.start.side_effect = lambda: run_now(
+                target=thread_cls.call_args.kwargs["target"]
+            )
+            response = self._post("/api/offers/cancel_all")
+        return response, stopped, recover_calls
+
+    def test_latched_reconciliations_get_a_proof_only_recovery_path(self):
+        """Issue #316: a latch holding only reconcile:<parent> checks
+        (REPLACEMENT_CHILD_NOT_VISIBLE) left Cancel All refused outright."""
+
+        blockers = ["reconcile:" + "b" * 64, "reconcile:" + "c" * 64]
+        tripped = {
+            "state": "tripped",
+            "reason_code": "REPLACEMENT_CHILD_NOT_VISIBLE",
+            "blocking_operation_ids_json": json.dumps(blockers),
+        }
+        latches = iter([tripped, {"state": "resolved"}])
+        blocked = types.SimpleNamespace(
+            allowed=False,
+            reason_code="MUTATION_GATE_SAFETY_STOP",
+            blocking_operation_ids=(),
+        )
+        response, stopped, recover_calls = self._latched_cancel_all(
+            lambda: next(latches),
+            [blocked, types.SimpleNamespace(allowed=True, reason_code="")],
+            {"examined": 2, "recovered": 2, "remaining": 0},
+        )
+
+        self.assertEqual(response.status_code, 202)
+        payload = response.get_json()
+        self.assertTrue(payload["reconciliation_only"])
+        self.assertEqual(payload["reason"], "RECONCILIATION_REQUIRED")
+        self.assertEqual(recover_calls, [1])
+        stopped.offer_manager.cancel_offers.assert_not_called()
+        stopped.offer_manager.reconcile_submitted_cancels_only.assert_not_called()
+
+    def test_latch_with_other_blockers_is_still_refused(self):
+        tripped = {
+            "state": "tripped",
+            "reason_code": "REPLACEMENT_CHILD_NOT_VISIBLE",
+            "blocking_operation_ids_json": json.dumps(
+                ["reconcile:" + "b" * 64, "create:" + "d" * 64]
+            ),
+        }
+        blocked = types.SimpleNamespace(
+            allowed=False,
+            reason_code="MUTATION_GATE_SAFETY_STOP",
+            blocking_operation_ids=(),
+        )
+        response, stopped, recover_calls = self._latched_cancel_all(
+            lambda: tripped, [blocked], {}
+        )
+
+        self.assertEqual(response.status_code, 423)
+        self.assertEqual(recover_calls, [])
+        stopped.offer_manager.cancel_offers.assert_not_called()
+
     def test_requires_token(self):
         resp = self._post("/api/offers/cancel_all", auth=False)
         self.assertEqual(resp.status_code, 401)

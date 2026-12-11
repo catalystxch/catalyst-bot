@@ -488,6 +488,40 @@ def api_open_offer_count():
         )
 
 
+def _latched_reconciliation_blockers() -> tuple:
+    """reconcile:<intent> blockers when they are all the durable latch holds."""
+
+    try:
+        latch = database.get_runtime_safety_latch() or {}
+        if latch.get("state") != "tripped":
+            return ()
+        blockers = json.loads(latch.get("blocking_operation_ids_json") or "[]")
+    except Exception:
+        return ()
+    if (
+        type(blockers) is not list
+        or not blockers
+        or not all(type(op) is str and op.startswith("reconcile:") for op in blockers)
+    ):
+        return ()
+    return tuple(blockers)
+
+
+def _rerun_latched_reconciliations() -> int:
+    """Proof-only pass over latched reconciliations; returns how many remain."""
+
+    try:
+        api_server.recover_legacy_startup_reservations()
+    except Exception as exc:
+        log_event(
+            "warning",
+            "cancel_all_latched_reconciliation_failed",
+            f"Could not re-check the latched reconciliations: {type(exc).__name__}",
+        )
+        return len(_latched_reconciliation_blockers()) or 1
+    return len(_latched_reconciliation_blockers())
+
+
 @bp.route("/api/offers/cancel_all", methods=["POST"])
 def api_cancel_all():
     # A concurrent bot start must not pass while this request is checking the
@@ -570,7 +604,17 @@ def _api_cancel_all_locked():
         durable_manager = (
             getattr(bot, "offer_manager", None) if bot is not None else None
         )
-        if reason != "UNRESOLVED_OPERATIONS" or durable_manager is None:
+        latched_reconciliations = _latched_reconciliation_blockers()
+        if reason == "UNRESOLVED_OPERATIONS" and durable_manager is not None:
+            proof_pass = durable_manager.reconcile_submitted_cancels_only
+        elif latched_reconciliations:
+            # Issue #316: a latch holding only reconcile:<intent> checks (for
+            # example REPLACEMENT_CHILD_NOT_VISIBLE) left Cancel All with no
+            # supported way forward. Re-run the same proof-only pass startup
+            # uses; it submits nothing and re-authorizes every transition.
+            reason = "RECONCILIATION_REQUIRED"
+            proof_pass = _rerun_latched_reconciliations
+        else:
             return (
                 jsonify(
                     {
@@ -582,6 +626,12 @@ def _api_cancel_all_locked():
                 423,
             )
 
+        cancel_proof = proof_pass is not _rerun_latched_reconciliations
+        subject = (
+            "the earlier cancellation"
+            if cancel_proof
+            else "the offers the safety stop is holding"
+        )
         state = _get_cancel_all_state()
         if state.get("running"):
             return (
@@ -596,7 +646,9 @@ def _api_cancel_all_locked():
                 409,
             )
 
-        blocker_ids = tuple(getattr(gate_status, "blocking_operation_ids", ()) or ())
+        blocker_ids = tuple(
+            getattr(gate_status, "blocking_operation_ids", ()) or ()
+        ) or tuple(latched_reconciliations)
         _reset_cancel_all_state(
             running=True,
             complete=False,
@@ -605,15 +657,15 @@ def _api_cancel_all_locked():
             total=len(blocker_ids),
             pending=len(blocker_ids),
             message=(
-                "An earlier cancellation is awaiting authoritative Sage proof. "
-                "Checking it now without submitting another transaction..."
+                f"Checking {subject} against authoritative wallet proof "
+                "without submitting another transaction..."
             ),
             started_at=datetime.now(timezone.utc).isoformat(),
             finished_at=None,
         )
 
         def _reconcile_existing_cancel():
-            result = durable_manager.reconcile_submitted_cancels_only()
+            result = proof_pass()
             refreshed = api_server.mutation_gate.read_only_status()
             allowed = getattr(refreshed, "allowed", False) is True
             refreshed_reason = str(
@@ -629,8 +681,9 @@ def _api_cancel_all_locked():
                     pending=0,
                     finished_at=datetime.now(timezone.utc).isoformat(),
                     message=(
-                        "The earlier cancellation is authoritatively resolved. "
-                        "Cancel All can now be run again for any remaining offers."
+                        f"{subject[0].upper()}{subject[1:]} is authoritatively "
+                        "resolved. Cancel All can now be run again for any "
+                        "remaining offers."
                     ),
                 )
                 return
@@ -642,15 +695,16 @@ def _api_cancel_all_locked():
                 pending=len(blocker_ids),
                 finished_at=datetime.now(timezone.utc).isoformat(),
                 message=(
-                    "No second cancellation was submitted. The earlier request "
-                    "is still awaiting authoritative Sage confirmation."
+                    "No transaction was submitted. "
+                    f"{subject[0].upper()}{subject[1:]} still awaits "
+                    "authoritative wallet proof."
                 ),
             )
             log_event(
                 "warning",
                 "cancel_all_awaiting_authoritative_proof",
-                "Cancel All remains blocked while the earlier Sage cancellation "
-                "awaits authoritative proof",
+                f"Cancel All remains blocked while {subject} awaits "
+                "authoritative proof",
                 data={"reason_code": refreshed_reason},
             )
 
@@ -669,8 +723,8 @@ def _api_cancel_all_locked():
                     "reason": reason,
                     "reconciliation_only": True,
                     "message": (
-                        "Checking the earlier cancellation for authoritative "
-                        "Sage confirmation; no new transaction was submitted."
+                        f"Checking {subject} for authoritative wallet proof; "
+                        "no new transaction was submitted."
                     ),
                 }
             ),

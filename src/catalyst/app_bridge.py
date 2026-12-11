@@ -688,9 +688,15 @@ class AppBridge:
         return _unwrap_flask_response(resp)
 
     @_safe
-    @_mutation_guard("app_bridge:cancel_all_offers")
     def cancel_all_offers(self, body=None):
-        """Cancel all offers. Maps to POST /api/offers/cancel_all."""
+        """Cancel all offers. Maps to POST /api/offers/cancel_all.
+
+        A control method, like the HTTP route: the handler runs its
+        proof-only reconciliation while the gate is closed and takes its own
+        mutation permit before any fresh wallet effect. Under
+        ``_mutation_guard`` the desktop window was refused before reaching
+        that recovery path (issue #316).
+        """
         import api_server
 
         with api_server.app.test_request_context(
@@ -1972,7 +1978,6 @@ _APP_BRIDGE_MUTATION_METHODS = {
     "approve_coin_prep_fees",
     "apply_config",
     "begin_startup",
-    "cancel_all_offers",
     "cancel_offer",
     "cleanup_orphans",
     "clear_logs",
@@ -2008,6 +2013,7 @@ _APP_BRIDGE_MUTATION_METHODS = {
 }
 _APP_BRIDGE_CONTROL_METHODS = {
     "browse_sage_cert",
+    "cancel_all_offers",
     "close_window",
     "confirm_close_window",
     "download_logs",
