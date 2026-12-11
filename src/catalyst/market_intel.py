@@ -38,6 +38,12 @@ def _bps_to_pct(val):
         return str(val)
 
 
+# Dexie serves at most 100 offers a page. The bot alone can hold more than 100
+# offers per side, so its deepest offers sit on page 2 (live 2026-12-11: two
+# replacement buys on page 2 were never seen, freezing buy requotes for hours).
+_DEXIE_MAX_ORDERBOOK_PAGES = 5
+
+
 def _dexie_page_truncated(data, offers, requested_page_size) -> bool:
     """True when a Dexie offers page does not hold the whole active book.
 
@@ -145,6 +151,52 @@ class MarketIntel:
     # Orderbook Monitoring (Dexie GET /v1/offers)
     # -------------------------------------------------------------------
 
+    def _read_remaining_dexie_pages(self, url: str, params: Dict, first_page):
+        """Return every offer on one side of the book plus a truncated flag.
+
+        Follows Dexie's later pages while a page reports more offers than it
+        held. A failed later page keeps what was read and stays truncated, so
+        the refresh still succeeds with the first page's data.
+        """
+
+        data = first_page if isinstance(first_page, dict) else {}
+        offers = list(data.get("offers") or [])
+        seen = {str(o.get("id") or "") for o in offers if isinstance(o, dict)}
+        truncated = _dexie_page_truncated(data, offers, self._orderbook_page_size)
+        page = 1
+        while truncated and page < _DEXIE_MAX_ORDERBOOK_PAGES:
+            page += 1
+            try:
+                resp = self._session.get(
+                    url, params={**params, "page": page}, timeout=10
+                )
+                if resp.status_code != 200:
+                    break
+                data = resp.json()
+            except Exception:
+                break
+            page_offers = list((data or {}).get("offers") or [])
+            fresh = [
+                o
+                for o in page_offers
+                if isinstance(o, dict) and str(o.get("id") or "") not in seen
+            ]
+            seen.update(str(o.get("id") or "") for o in fresh)
+            offers.extend(fresh)
+            if not fresh:
+                break
+            try:
+                total = int(data.get("count"))
+            except (TypeError, ValueError):
+                total = None
+            if total is not None:
+                truncated = total > len(offers)
+            else:
+                truncated = _dexie_page_truncated(
+                    data, page_offers, self._orderbook_page_size
+                )
+        return offers, truncated
+
     def refresh_orderbook(self, force: bool = False) -> Dict:
         """Fetch the current Dexie orderbook for our CAT pair.
 
@@ -239,9 +291,8 @@ class MarketIntel:
 
             # Parse sell side (others selling CAT for XCH)
             data = resp.json()
-            offers = data.get("offers", [])
-            sell_page_truncated = _dexie_page_truncated(
-                data, offers, self._orderbook_page_size
+            offers, sell_page_truncated = self._read_remaining_dexie_pages(
+                url, params, data
             )
             for offer in offers:
                 parsed = self._parse_dexie_offer(offer, "sell")
@@ -250,9 +301,8 @@ class MarketIntel:
 
             # Parse buy side (others buying CAT with XCH)
             data = buy_resp.json()
-            offers = data.get("offers", [])
-            buy_page_truncated = _dexie_page_truncated(
-                data, offers, self._orderbook_page_size
+            offers, buy_page_truncated = self._read_remaining_dexie_pages(
+                url, buy_params, data
             )
             for offer in offers:
                 parsed = self._parse_dexie_offer(offer, "buy")
