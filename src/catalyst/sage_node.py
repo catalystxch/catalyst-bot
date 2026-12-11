@@ -461,7 +461,15 @@ def _is_safety_gate_block(result) -> bool:
     unconfirmed cancel). That clears by itself, so the login must wait and
     retry instead of failing for good.
     """
-    return isinstance(result, dict) and result.get("error") == _SAFETY_GATE_BLOCK_ERROR
+    # The facade reports Sage's own login failures with the same error text,
+    # but only after dispatching (effect attempted) or as WALLET_MUTATION_FAILED.
+    # Those keep their old fail-fast behavior.
+    return (
+        isinstance(result, dict)
+        and result.get("error") == _SAFETY_GATE_BLOCK_ERROR
+        and result.get("_catalyst_effect_attempted") is False
+        and result.get("reason") != "WALLET_MUTATION_FAILED"
+    )
 
 
 def _safety_wait_reason(result) -> str:

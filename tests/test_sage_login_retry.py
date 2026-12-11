@@ -54,6 +54,7 @@ _GATE_BLOCK = {
     "success": False,
     "error": "Wallet mutation blocked by identity safety check",
     "reason": "LEASE_OWNED_BY_OTHER",
+    "_catalyst_effect_attempted": False,
 }
 
 
@@ -78,7 +79,7 @@ def test_login_waits_for_startup_safety_gate_then_succeeds(monkeypatch):
 
 
 def test_startup_status_reports_safety_wait(monkeypatch):
-    calls, events = _setup(monkeypatch, [_GATE_BLOCK, {"success": True}])
+    _setup(monkeypatch, [_GATE_BLOCK, {"success": True}])
     seen = []
 
     def capture(_s):
@@ -102,3 +103,18 @@ def test_sage_restart_login_does_not_wait_for_safety_gate(monkeypatch):
     calls, events = _setup(monkeypatch, [_GATE_BLOCK] * 5)
     assert sage_node._log_in_fingerprint("736588221", wait_for_safety=False) is False
     assert len(calls) == 1
+
+
+def test_sage_login_failure_after_dispatch_is_not_retried(monkeypatch):
+    """Sage rejecting the login reuses the gate's error text; it must still
+    fail fast instead of looping as if a safety check were pending."""
+    failed = {
+        "success": False,
+        "error": "Wallet mutation blocked by identity safety check",
+        "reason": "WALLET_MUTATION_FAILED",
+        "_catalyst_effect_attempted": True,
+    }
+    calls, _events = _setup(monkeypatch, [failed] * 5)
+    assert sage_node._log_in_fingerprint("736588221") is False
+    assert len(calls) == 1
+    assert sage_node._sage_startup_phase != "waiting_safety"
