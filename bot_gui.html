@@ -39379,6 +39379,12 @@ function startupPollUntilReady() {
                 feedbackEl.textContent = status.message || 'Starting ' + _startupWalletLabel + ' wallet...';
             }
 
+            // CATalyst's own startup safety checks are holding the login
+            else if (status.phase === 'waiting_safety') {
+                startupSetPhase('starting', 'Waiting for Safety Checks', status.message || 'Waiting for CATalyst\'s startup safety checks', '');
+                feedbackEl.textContent = status.detail || status.message || 'CATalyst is finishing its startup safety checks...';
+            }
+
             // Update UI with current status
             else if (status.phase === 'syncing') {
                 startupSetPhase('starting', _startupWalletLabel + ' is Syncing', 'Node is catching up...', '');

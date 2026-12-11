@@ -260,7 +260,7 @@ def test_identity_validation_raising_refuses(harness, monkeypatch):
 
 def test_sign_in_failure_after_restart_is_reported(harness, monkeypatch):
     harness.sage.identity_fingerprint = 999
-    monkeypatch.setattr(sage_node, "_log_in_fingerprint", lambda fp: False)
+    monkeypatch.setattr(sage_node, "_log_in_fingerprint", lambda fp, **_k: False)
 
     result = _restart(harness)
 
@@ -272,7 +272,7 @@ def test_sign_in_failure_after_restart_is_reported(harness, monkeypatch):
 def test_sign_in_that_lands_on_wrong_key_is_reported(harness, monkeypatch):
     harness.sage.identity_fingerprint = 999
     # Login "succeeds" but Sage stays on the other key.
-    monkeypatch.setattr(sage_node, "_log_in_fingerprint", lambda fp: True)
+    monkeypatch.setattr(sage_node, "_log_in_fingerprint", lambda fp, **_k: True)
 
     result = _restart(harness)
 
