@@ -519,7 +519,16 @@ def _rerun_latched_reconciliations() -> int:
             f"Could not re-check the latched reconciliations: {type(exc).__name__}",
         )
         return len(_latched_reconciliation_blockers()) or 1
-    return len(_latched_reconciliation_blockers())
+    remaining = len(_latched_reconciliation_blockers())
+    if remaining == 0:
+        # The proof pass resolves the durable latch only. The mirroring status
+        # read releases this process's fence once the latch it mirrors is
+        # resolved; read_only_status() deliberately never does.
+        try:
+            api_server.mutation_gate.status()
+        except Exception:
+            pass
+    return remaining
 
 
 @bp.route("/api/offers/cancel_all", methods=["POST"])

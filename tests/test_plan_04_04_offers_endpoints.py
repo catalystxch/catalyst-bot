@@ -706,6 +706,11 @@ class TestCancelAllPost(_FlaskBase):
             ),
             patch("database.get_runtime_safety_latch", side_effect=latch),
             patch.object(api_server, "recover_legacy_startup_reservations", recover),
+            patch.object(
+                api_server.mutation_gate,
+                "status",
+                side_effect=lambda: recover_calls.append("fence_refresh"),
+            ),
             patch("threading.Thread") as thread_cls,
         ):
             thread_cls.return_value.start.side_effect = lambda: run_now(
@@ -740,7 +745,9 @@ class TestCancelAllPost(_FlaskBase):
         payload = response.get_json()
         self.assertTrue(payload["reconciliation_only"])
         self.assertEqual(payload["reason"], "RECONCILIATION_REQUIRED")
-        self.assertEqual(recover_calls, [1])
+        # Review on #317: the in-process fence must be refreshed after the
+        # durable latch resolves, or Cancel All stays refused.
+        self.assertEqual(recover_calls, [1, "fence_refresh"])
         stopped.offer_manager.cancel_offers.assert_not_called()
         stopped.offer_manager.reconcile_submitted_cancels_only.assert_not_called()
 
