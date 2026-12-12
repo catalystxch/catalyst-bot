@@ -11,5 +11,5 @@ pip-audit>=2.10.1,<3
 pyinstaller>=6.21.0,<7
 # E2E browser tests against the live Flask GUI. After install run:
 #     python -m playwright install chromium
-playwright>=1.60.0,<2
+playwright>=1.65.2,<2
 pytest-playwright>=0.8.0,<1
