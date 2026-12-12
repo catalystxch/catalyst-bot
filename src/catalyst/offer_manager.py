@@ -2168,8 +2168,31 @@ class OfferManager:
 
         return [slot for _offer, _parent, slot in sorted(staged, key=key)]
 
+    @staticmethod
+    def _market_mid_from(confidence: Any) -> Optional[Decimal]:
+        """The trusted market midpoint from offer-book confidence, or None."""
+        if confidence is None:
+            return None
+        if isinstance(confidence, dict):
+            raw = confidence.get("trusted_midpoint")
+        else:
+            raw = getattr(confidence, "trusted_midpoint", None)
+        if raw is None:
+            return None
+        try:
+            mid = Decimal(str(raw))
+        except (ArithmeticError, TypeError, ValueError):
+            return None
+        if not mid.is_finite() or mid <= 0:
+            return None
+        return mid
+
     def _sort_open_offers_for_requote(
-        self, offers: List[Dict], side: str, mid_price: Decimal = None
+        self,
+        offers: List[Dict],
+        side: str,
+        mid_price: Decimal = None,
+        market_mid: Optional[Decimal] = None,
     ) -> List[Dict]:
         """Sort live ladder offers so the most at-risk are cancelled first.
 
@@ -2178,10 +2201,19 @@ class OfferManager:
         Sort by distance from the new mid price (ascending) so these inner
         offers are cancelled first.
 
+        Offers already on the wrong side of ``market_mid`` (the trusted
+        market midpoint: a buy above it, a sell below it) come before all
+        others, deepest first. A capped requote otherwise ranked them by
+        distance from the probe-anchored price and left them behind (live
+        2026-12-12 09:11: two inner sells 8% below the market skipped while
+        6 of 88 sells nearer the anchor were replaced).
+
         When mid_price is not provided, falls back to tier-based inner-out
         ordering (legacy behaviour).
         """
         if mid_price is not None and mid_price > 0:
+            is_buy = (side or "").lower() == "buy"
+
             # Sort by distance from new mid price — closest first (most at risk)
             def _key_distance(offer: Dict):
                 try:
@@ -2191,7 +2223,12 @@ class OfferManager:
                 distance = abs(price - mid_price)
                 # Tiebreaker: created_at so order is deterministic
                 created_at = str(offer.get("created_at") or "")
-                return (distance, created_at)
+                through = Decimal("0")
+                if market_mid is not None and price > 0:
+                    through = price - market_mid if is_buy else market_mid - price
+                if through > 0:
+                    return (0, -through, created_at)
+                return (1, distance, created_at)
 
             return sorted(list(offers or []), key=_key_distance)
 
@@ -5887,7 +5924,14 @@ class OfferManager:
             if not closer(inner_price, outer_price):
                 return price
             fraction = Decimal(slot - inner_slot) / Decimal(outer_slot - inner_slot)
-            return inner_price + (outer_price - inner_price) * fraction
+            between = inner_price + (outer_price - inner_price) * fraction
+            if (
+                mid_price is not None
+                and mid_price > 0
+                and not closer(mid_price, between)
+            ):
+                return price
+            return between
 
         neighbour = inner_slot if inner_price is not None else outer_slot
         neighbour_price = others[neighbour]
@@ -5901,6 +5945,13 @@ class OfferManager:
             return price
         candidate = neighbour_price + (grid_self - grid_neighbour)
         if candidate <= 0:
+            return price
+        if mid_price is not None and mid_price > 0 and not closer(mid_price, candidate):
+            # The neighbour is stale on the wrong side of the market. Following
+            # it would quote through the mid, which the profitability check
+            # refuses every cycle (live 2026-12-12 08:28-08:48: two buy slots
+            # clamped to 0.0000703 above a 0.0000508 mid, book stuck 98/100).
+            # Keep the grid price; the stale neighbour is requoted on its own.
             return price
         if neighbour == inner_slot and closer(neighbour_price, candidate):
             return candidate
@@ -6115,7 +6166,10 @@ class OfferManager:
             # capacity-owning until Task 9 commits exact terminal proof.
             # Sort most-at-risk first so cancels prioritise the stale-est offers.
             open_offers = self._sort_open_offers_for_requote(
-                open_offers, side, mid_price=current_price
+                open_offers,
+                side,
+                mid_price=current_price,
+                market_mid=self._market_mid_from(market_confidence),
             )
 
             # ── Graduated response: tier filter + budget cap ──
