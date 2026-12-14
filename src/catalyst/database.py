@@ -24177,7 +24177,8 @@ def _prepare_offer_cancel_in_transaction(
                     or reconciled_prior["phase"] != "RECONCILED"
                     or reconciled_prior["outcome"] != "CANCEL_FAILED"
                     or reconciled_prior["blocks_mutation"] != 0
-                    or reconciled_prior["reason_code"] != "SAGE_RELAY_REJECTED"
+                    or reconciled_prior["reason_code"]
+                    not in {"SAGE_RELAY_REJECTED", "CANCEL_TRANSACTION_EXPIRED"}
                     or reconciled_prior["transaction_id"]
                     != finalized_prior["transaction_id"]
                 ):
@@ -25550,6 +25551,170 @@ def resolve_cancel_superseded_by_terminal(operation_id: str) -> Dict[str, Any]:
         )
         conn.commit()
         return {"resolved": True, "event": event}
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+# Sage 0.14 bounds every cancel transaction with ASSERT_BEFORE_SECONDS_ABSOLUTE.
+# Wait this long past the bound before trusting "offer still active": blocks
+# confirmed just before the bound must have synced into Sage's coin state.
+CANCEL_TRANSACTION_EXPIRY_MARGIN_SECONDS = 600
+
+
+def resolve_cancel_transaction_expired(
+    operation_id: str,
+    *,
+    observed_at_unix: int,
+    active_proof: Any,
+) -> Dict[str, Any]:
+    """Close a submitted cancel whose transaction expired unconfirmed.
+
+    Sage 0.14 adds ASSERT_BEFORE_SECONDS_ABSOLUTE to every cancel it builds.
+    Past that bound the cancel can never confirm and Sage drops it, yet the
+    offer stays active with its coins locked.  Given the journalled bound,
+    an observation at least the margin past it, and the caller's Task 9
+    ACTIVE_PROVEN classification for this exact intent (inputs owned,
+    unspent, still linked), the cancel provably had no effect: record
+    RECONCILED/CANCEL_FAILED (non-blocking) so the ordinary retry path can
+    cancel again, and resolve only this cancel's latch blocker.  Single
+    cancels only; database proof only, in one transaction.
+    """
+
+    op = _required_stability_text(operation_id, "cancel operation_id")
+    if not op.startswith("cancel:"):
+        raise ValueError("expired cancel requires a cancel operation")
+    observed = _exact_integer(observed_at_unix, "observed_at_unix", minimum=1)
+    conn = _stability_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        rows = conn.execute(
+            "SELECT * FROM offer_operation_journal WHERE operation_id=? "
+            "ORDER BY sequence",
+            (op,),
+        ).fetchall()
+        events = [validate_offer_operation_event(dict(row)) for row in rows]
+        if (
+            len(events) < 2
+            or events[-2]["phase"] != "PREPARED"
+            or events[-1]["phase"] != "FINALIZED"
+            or events[-2]["attempt"] != events[-1]["attempt"]
+            or events[-1]["outcome"]
+            not in {"CANCEL_SUBMITTED_UNCONFIRMED", "CANCEL_UNKNOWN"}
+            or events[-1]["blocks_mutation"] != 1
+        ):
+            conn.commit()
+            return {"resolved": False, "reason": "cancel_not_submitted_unconfirmed"}
+        prepared, finalized = events[-2], events[-1]
+        prepared_evidence = json.loads(prepared["evidence_json"])
+        finalized_evidence = json.loads(finalized["evidence_json"])
+        if "cohort_size" in prepared_evidence:
+            # A shared bulk transaction needs every member proven together.
+            conn.commit()
+            return {"resolved": False, "reason": "cohort_cancel_not_supported"}
+        expires_at = finalized_evidence.get("transaction_expires_at")
+        if type(expires_at) is not int or expires_at <= 0:
+            conn.commit()
+            return {"resolved": False, "reason": "no_transaction_expiry"}
+        if observed < expires_at + CANCEL_TRANSACTION_EXPIRY_MARGIN_SECONDS:
+            conn.commit()
+            return {"resolved": False, "reason": "transaction_not_expired"}
+        intent_id = finalized["intent_id"]
+        trade_id = finalized_evidence.get("trade_id")
+        intent_row = conn.execute(
+            "SELECT * FROM offer_intents WHERE intent_id=?", (intent_id,)
+        ).fetchone()
+        intent = dict(intent_row) if intent_row is not None else None
+        if (
+            type(active_proof) is not dict
+            or active_proof.get("classification") != "ACTIVE_PROVEN"
+            or active_proof.get("intent_id") != intent_id
+            or active_proof.get("trade_id") != trade_id
+            or intent is None
+            or intent["lifecycle_state"] == "terminal"
+            or "cancel:" + str(intent["sage_trade_id"]) != op
+        ):
+            conn.commit()
+            return {"resolved": False, "reason": "offer_not_proven_active"}
+        from cancel_outcomes import cancellation_result
+
+        transaction_id = finalized["transaction_id"] or ""
+        cancel_result = cancellation_result(
+            "CANCEL_FAILED",
+            method="sage_transaction_expiry",
+            raw_response={"success": False, "transaction_id": transaction_id},
+            transaction_id=transaction_id,
+        )
+        reason_code = active_proof.get("reason_code")
+        evidence = {
+            "trade_id": trade_id,
+            "attempt": finalized["attempt"],
+            "cohort_id": finalized_evidence.get("cohort_id"),
+            "member_id": finalized_evidence.get("member_id"),
+            "effect_attempted": True,
+            "cancel_result": cancel_result,
+            "transaction_expiry": {
+                "transaction_expires_at": expires_at,
+                "margin_seconds": CANCEL_TRANSACTION_EXPIRY_MARGIN_SECONDS,
+                "observed_at_unix": observed,
+                "active_classification": "ACTIVE_PROVEN",
+                "active_reason_code": (
+                    reason_code if type(reason_code) is str else None
+                ),
+            },
+        }
+        when = _stability_wall_clock()
+        journal = _journal_values(
+            event_id=f"{op}:attempt:{finalized['attempt']}:reconciled",
+            operation_id=op,
+            intent_id=intent_id,
+            operation_type="CANCEL",
+            attempt=finalized["attempt"],
+            phase="RECONCILED",
+            outcome="CANCEL_FAILED",
+            request_timestamp=when,
+            wallet_identity_json=json.loads(finalized["wallet_identity_json"]),
+            transaction_id=finalized["transaction_id"],
+            spend_identity=None,
+            evidence_json=evidence,
+            evidence_sha256=None,
+            reason_code="CANCEL_TRANSACTION_EXPIRED",
+            blocks_mutation=False,
+            created_at=when,
+        )
+        event = _insert_offer_operation_event(conn, journal)
+        # The offer is still live: undo the cancel_requested marker exactly
+        # as a relay rejection does, so the retry sees an open offer.
+        prior_state = prepared_evidence.get("prior_lifecycle_state") or "open"
+        conn.execute(
+            "UPDATE offers SET lifecycle_state=? WHERE trade_id=? AND status='open'",
+            (prior_state, trade_id),
+        )
+        latch = conn.execute(
+            "SELECT wallet_fingerprint_hash, network FROM runtime_safety_latch "
+            "WHERE singleton_id=1"
+        ).fetchone()
+        _reconciliation_latch_update(
+            conn,
+            operation_id=op,
+            wallet_fingerprint_hash=str(
+                (latch["wallet_fingerprint_hash"] if latch else None)
+                or intent["wallet_fingerprint_hash"]
+            ),
+            network=str((latch["network"] if latch else None) or intent["network"]),
+            reason_code="CANCEL_TRANSACTION_EXPIRED",
+            reason="the cancel transaction expired unconfirmed; the offer is active",
+            reconciled_at=when,
+            blocking=False,
+        )
+        conn.commit()
+        return {
+            "resolved": True,
+            "event": event,
+            "transaction_expires_at": expires_at,
+        }
     except Exception:
         conn.rollback()
         raise

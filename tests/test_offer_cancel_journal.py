@@ -7141,3 +7141,387 @@ def test_active_or_filled_peer_still_contradicts_a_bulk_cancel(
         is None
     )
     assert member["trade_id"] == cohort.trade_ids[1]
+
+
+# ---------------------------------------------------------------------------
+# Sage 0.14: a cancel transaction carries ASSERT_BEFORE_SECONDS_ABSOLUTE.
+# If it has not confirmed by then it never will; Sage drops it while the
+# offer stays active.  Prove that from the journal and Task 9 evidence, then
+# let the ordinary retry path cancel again.
+# ---------------------------------------------------------------------------
+
+TX_EXPIRES_AT = 1_800_000_000
+TX_EXPIRY_SETTLED_AT = TX_EXPIRES_AT + database.CANCEL_TRANSACTION_EXPIRY_MARGIN_SECONDS
+
+
+def _utc_text(unix_seconds: int) -> str:
+    return (
+        datetime.fromtimestamp(unix_seconds, tz=timezone.utc)
+        .isoformat(timespec="microseconds")
+        .replace("+00:00", "Z")
+    )
+
+
+def _submit_cancel_with_tx_expiry(monkeypatch, *, expires_at, seed, later=None):
+    """Submit one single cancel through the real journal; return its context."""
+
+    intent_id = _seed_task7_created_offer(
+        trade_id=TRADE_ID,
+        coin_id=COIN_ID,
+        intent_seed=seed,
+    )
+    effects = []
+
+    def effect(trade_id, *_args, _identity_recheck=None, **_kwargs):
+        _identity_recheck("cancel_offer")
+        effects.append(trade_id)
+        if len(effects) > 1 and later is not None:
+            return later(len(effects))
+        result = cancellation_result(
+            CANCEL_SUBMITTED_UNCONFIRMED,
+            method="single_rpc",
+            raw_response={"success": True, "transaction_id": "e" * 64},
+            transaction_id="e" * 64,
+        )
+        if expires_at is not None:
+            result["_catalyst_transaction_expires_at"] = expires_at
+        return result
+
+    _stub_cancel_continuation_authority(monkeypatch, effect=effect, identity_count=12)
+    manager = OfferManager()
+    manager._cancel_retry_backoff_seconds = 0
+    submitted = manager.cancel_offers([TRADE_ID], force_storm=True)
+    assert submitted[TRADE_ID]["outcome"] == CANCEL_SUBMITTED_UNCONFIRMED
+    assert "_catalyst_transaction_expires_at" not in submitted[TRADE_ID]
+    return SimpleNamespace(manager=manager, effects=effects, intent_id=intent_id)
+
+
+def _active_proof(intent_id: str) -> dict:
+    return {
+        "classification": offer_reconciliation.ACTIVE_PROVEN,
+        "reason_code": "AUTHORITATIVE_ACTIVE_PROOF",
+        "intent_id": intent_id,
+        "trade_id": TRADE_ID,
+    }
+
+
+def _stub_active_evidence(monkeypatch, *, observed_at_unix, classification=None):
+    monkeypatch.setattr(offer_manager.cfg, "CANCEL_MAX_WAIT_SECS", 0)
+    monkeypatch.setattr(
+        offer_reconciliation, "load_authoritative_evidence", lambda _i: {"w": 1}
+    )
+    monkeypatch.setattr(
+        offer_reconciliation, "_derive_single_cancel_context", lambda *_a, **_k: None
+    )
+    monkeypatch.setattr(
+        offer_reconciliation,
+        "_clock_utc",
+        lambda *_a: _utc_text(observed_at_unix),
+    )
+    monkeypatch.setattr(
+        offer_reconciliation,
+        "classify_terminal_evidence",
+        lambda *_a, **_k: {
+            "classification": classification or offer_reconciliation.ACTIVE_PROVEN,
+            "reason_code": "AUTHORITATIVE_ACTIVE_PROOF",
+        },
+    )
+    monkeypatch.setattr(
+        offer_reconciliation,
+        "reconcile_offer",
+        lambda *_a, **_k: pytest.fail("an active offer must not be reconciled"),
+    )
+    releases = []
+    monkeypatch.setattr(
+        mutation_gate,
+        "current_runtime",
+        lambda: SimpleNamespace(
+            release_resolved=lambda generation, operation_ids: (
+                releases.append((generation, operation_ids))
+                or {"released": True, "reason": "released"}
+            )
+        ),
+    )
+    return releases
+
+
+def test_submitted_cancel_journals_its_transaction_expiry(
+    isolated_database, monkeypatch
+):
+    _submit_cancel_with_tx_expiry(
+        monkeypatch, expires_at=TX_EXPIRES_AT, seed="tx-expiry-recorded"
+    )
+    finalized = database.get_offer_operation_events(OPERATION_ID)[-1]
+    assert finalized["phase"] == "FINALIZED"
+    evidence = json.loads(finalized["evidence_json"])
+    assert evidence["transaction_expires_at"] == TX_EXPIRES_AT
+    # The durable reader still projects the exact submitted blocker.
+    manager = OfferManager()
+    projection = manager._read_existing_cancel_result(
+        manager._canonical_cancel_intent(TRADE_ID)
+    )
+    assert projection.result["outcome"] == CANCEL_SUBMITTED_UNCONFIRMED
+    assert projection.latch_binding is not None
+
+
+def test_submitted_cancel_without_expiry_journals_nothing_new(
+    isolated_database, monkeypatch
+):
+    _submit_cancel_with_tx_expiry(monkeypatch, expires_at=None, seed="tx-no-expiry")
+    finalized = database.get_offer_operation_events(OPERATION_ID)[-1]
+    assert set(json.loads(finalized["evidence_json"])) == {
+        "trade_id",
+        "attempt",
+        "cohort_id",
+        "member_id",
+        "effect_attempted",
+        "cancel_result",
+    }
+
+
+@pytest.mark.parametrize("bad_expiry", [True, 0, -5, "1800000000", 1.5])
+def test_malformed_adapter_expiry_is_not_journalled(
+    isolated_database, monkeypatch, bad_expiry
+):
+    _submit_cancel_with_tx_expiry(
+        monkeypatch, expires_at=bad_expiry, seed=f"tx-bad-{bad_expiry!r}"
+    )
+    finalized = database.get_offer_operation_events(OPERATION_ID)[-1]
+    assert "transaction_expires_at" not in json.loads(finalized["evidence_json"])
+
+
+def test_expired_cancel_resolver_refuses_before_expiry_plus_margin(
+    isolated_database, monkeypatch
+):
+    ctx = _submit_cancel_with_tx_expiry(
+        monkeypatch, expires_at=TX_EXPIRES_AT, seed="tx-early"
+    )
+    for observed in (TX_EXPIRES_AT - 1, TX_EXPIRES_AT, TX_EXPIRY_SETTLED_AT - 1):
+        result = database.resolve_cancel_transaction_expired(
+            OPERATION_ID,
+            observed_at_unix=observed,
+            active_proof=_active_proof(ctx.intent_id),
+        )
+        assert result == {"resolved": False, "reason": "transaction_not_expired"}
+    assert database.get_offer_operation_events(OPERATION_ID)[-1]["phase"] == (
+        "FINALIZED"
+    )
+    assert database.get_runtime_safety_latch()["state"] == "tripped"
+
+
+@pytest.mark.parametrize(
+    "proof",
+    [
+        None,
+        {},
+        "ACTIVE_PROVEN",
+        {"classification": "UNKNOWN"},
+        {"classification": "EXPIRED_PROVEN"},
+        "wrong_intent",
+        "wrong_trade",
+    ],
+)
+def test_expired_cancel_resolver_requires_active_proof(
+    isolated_database, monkeypatch, proof
+):
+    ctx = _submit_cancel_with_tx_expiry(
+        monkeypatch, expires_at=TX_EXPIRES_AT, seed="tx-proof"
+    )
+    if proof == "wrong_intent":
+        proof = {**_active_proof(ctx.intent_id), "intent_id": "other"}
+    elif proof == "wrong_trade":
+        proof = {**_active_proof(ctx.intent_id), "trade_id": "b" * 64}
+    elif type(proof) is dict and proof:
+        proof = {**_active_proof(ctx.intent_id), **proof}
+    result = database.resolve_cancel_transaction_expired(
+        OPERATION_ID, observed_at_unix=TX_EXPIRY_SETTLED_AT, active_proof=proof
+    )
+    assert result == {"resolved": False, "reason": "offer_not_proven_active"}
+    assert database.get_runtime_safety_latch()["state"] == "tripped"
+
+
+def test_expired_cancel_resolver_requires_a_recorded_expiry(
+    isolated_database, monkeypatch
+):
+    ctx = _submit_cancel_with_tx_expiry(monkeypatch, expires_at=None, seed="tx-none")
+    result = database.resolve_cancel_transaction_expired(
+        OPERATION_ID,
+        observed_at_unix=TX_EXPIRY_SETTLED_AT + 10**6,
+        active_proof=_active_proof(ctx.intent_id),
+    )
+    assert result == {"resolved": False, "reason": "no_transaction_expiry"}
+    assert database.get_runtime_safety_latch()["state"] == "tripped"
+
+
+def test_expired_cancel_resolver_requires_the_submitted_journal_shape(
+    isolated_database, monkeypatch
+):
+    # Nothing journalled at all.
+    assert database.resolve_cancel_transaction_expired(
+        OPERATION_ID,
+        observed_at_unix=TX_EXPIRY_SETTLED_AT,
+        active_proof=_active_proof(INTENT_ID),
+    ) == {"resolved": False, "reason": "cancel_not_submitted_unconfirmed"}
+    # PREPARED only.
+    _prepare_cancel()
+    assert database.resolve_cancel_transaction_expired(
+        OPERATION_ID,
+        observed_at_unix=TX_EXPIRY_SETTLED_AT,
+        active_proof=_active_proof(INTENT_ID),
+    ) == {"resolved": False, "reason": "cancel_not_submitted_unconfirmed"}
+    # A no-effect failure is not a submitted cancel.
+    _finalize_cancel(CANCEL_FAILED)
+    assert database.resolve_cancel_transaction_expired(
+        OPERATION_ID,
+        observed_at_unix=TX_EXPIRY_SETTLED_AT,
+        active_proof=_active_proof(INTENT_ID),
+    ) == {"resolved": False, "reason": "cancel_not_submitted_unconfirmed"}
+    with pytest.raises(ValueError):
+        database.resolve_cancel_transaction_expired(
+            "reconcile:x",
+            observed_at_unix=TX_EXPIRY_SETTLED_AT,
+            active_proof=_active_proof(INTENT_ID),
+        )
+
+
+def test_expired_cancel_resolver_closes_the_cancel_once(isolated_database, monkeypatch):
+    ctx = _submit_cancel_with_tx_expiry(
+        monkeypatch, expires_at=TX_EXPIRES_AT, seed="tx-resolve"
+    )
+    assert database.get_offer(TRADE_ID)["lifecycle_state"] == "cancel_requested"
+    result = database.resolve_cancel_transaction_expired(
+        OPERATION_ID,
+        observed_at_unix=TX_EXPIRY_SETTLED_AT,
+        active_proof=_active_proof(ctx.intent_id),
+    )
+    assert result["resolved"] is True
+    reconciled = database.get_offer_operation_events(OPERATION_ID)[-1]
+    assert reconciled["phase"] == "RECONCILED"
+    assert reconciled["outcome"] == CANCEL_FAILED
+    assert reconciled["reason_code"] == "CANCEL_TRANSACTION_EXPIRED"
+    assert reconciled["blocks_mutation"] == 0
+    assert reconciled["transaction_id"] == "e" * 64
+    evidence = json.loads(reconciled["evidence_json"])
+    assert evidence["transaction_expiry"] == {
+        "transaction_expires_at": TX_EXPIRES_AT,
+        "margin_seconds": database.CANCEL_TRANSACTION_EXPIRY_MARGIN_SECONDS,
+        "observed_at_unix": TX_EXPIRY_SETTLED_AT,
+        "active_classification": "ACTIVE_PROVEN",
+        "active_reason_code": "AUTHORITATIVE_ACTIVE_PROOF",
+    }
+    assert database.get_runtime_safety_latch()["state"] == "resolved"
+    assert database.get_unresolved_offer_operation_blockers() == []
+    assert database.get_offer(TRADE_ID)["lifecycle_state"] == "open"
+    # The durable reader projects a retryable no-effect failure.
+    manager = OfferManager()
+    existing = manager._existing_cancel_result(
+        manager._canonical_cancel_intent(TRADE_ID)
+    )
+    assert existing["outcome"] == CANCEL_FAILED
+    assert existing["_catalyst_attempt"] == 1
+    assert [
+        row["trade_id"] for row in database.get_retryable_failed_offer_cancels()
+    ] == [TRADE_ID]
+    # A second call never appends another event.
+    again = database.resolve_cancel_transaction_expired(
+        OPERATION_ID,
+        observed_at_unix=TX_EXPIRY_SETTLED_AT,
+        active_proof=_active_proof(ctx.intent_id),
+    )
+    assert again == {"resolved": False, "reason": "cancel_not_submitted_unconfirmed"}
+    assert len(database.get_offer_operation_events(OPERATION_ID)) == 3
+
+
+def test_expired_cancel_is_not_resent_before_expiry_plus_margin(
+    isolated_database, monkeypatch
+):
+    ctx = _submit_cancel_with_tx_expiry(
+        monkeypatch, expires_at=TX_EXPIRES_AT, seed="tx-wait"
+    )
+    releases = _stub_active_evidence(
+        monkeypatch, observed_at_unix=TX_EXPIRY_SETTLED_AT - 1
+    )
+    assert ctx.manager.retry_failed_cancels(wait=False) == -1
+    assert ctx.effects == [TRADE_ID]
+    assert releases == []
+    assert database.get_runtime_safety_latch()["state"] == "tripped"
+    assert database.get_offer_operation_events(OPERATION_ID)[-1]["phase"] == (
+        "FINALIZED"
+    )
+
+
+def test_expired_cancel_settles_then_the_retry_cancels_again(
+    isolated_database, monkeypatch
+):
+    def second_submission(_count):
+        return cancellation_result(
+            CANCEL_SUBMITTED_UNCONFIRMED,
+            method="single_rpc",
+            raw_response={"success": True, "transaction_id": "f" * 64},
+            transaction_id="f" * 64,
+        )
+
+    ctx = _submit_cancel_with_tx_expiry(
+        monkeypatch,
+        expires_at=TX_EXPIRES_AT,
+        seed="tx-retry",
+        later=second_submission,
+    )
+    releases = _stub_active_evidence(monkeypatch, observed_at_unix=TX_EXPIRY_SETTLED_AT)
+    logged = []
+    monkeypatch.setattr(
+        offer_manager,
+        "log_event",
+        lambda level, event, message, **kwargs: logged.append((level, event, message)),
+    )
+
+    # The expired cancel is closed, the latch released, and the retry path
+    # submits a fresh cancel (which now awaits its own confirmation).
+    assert ctx.manager.retry_failed_cancels(wait=False) == -1
+    assert ctx.effects == [TRADE_ID, TRADE_ID]
+    assert releases[0] == (1, [OPERATION_ID])
+    expired_logs = [
+        entry for entry in logged if entry[1] == "cancel_transaction_expired"
+    ]
+    assert len(expired_logs) == 1
+    assert "expired unconfirmed (Sage 0.14 transaction expiry)" in expired_logs[0][2]
+    assert "still live, cancelling again" in expired_logs[0][2]
+
+    events = database.get_offer_operation_events(OPERATION_ID)
+    assert [(e["attempt"], e["phase"], e["outcome"]) for e in events] == [
+        (1, "PREPARED", "PREPARED"),
+        (1, "FINALIZED", CANCEL_SUBMITTED_UNCONFIRMED),
+        (1, "RECONCILED", CANCEL_FAILED),
+        (2, "PREPARED", "PREPARED"),
+        (2, "FINALIZED", CANCEL_SUBMITTED_UNCONFIRMED),
+    ]
+    assert events[-1]["transaction_id"] == "f" * 64
+    # The second attempt is the live blocker and reads back exactly.
+    assert [
+        row["operation_id"]
+        for row in database.get_unresolved_offer_operation_blockers()
+    ] == [OPERATION_ID]
+    projection = ctx.manager._read_existing_cancel_result(
+        ctx.manager._canonical_cancel_intent(TRADE_ID)
+    )
+    assert projection.result["outcome"] == CANCEL_SUBMITTED_UNCONFIRMED
+    assert projection.result["_catalyst_attempt"] == 2
+    # The second attempt has no recorded expiry, so it is never closed here.
+    assert ctx.manager.retry_failed_cancels(wait=False) == -1
+    assert ctx.effects == [TRADE_ID, TRADE_ID]
+
+
+def test_cancel_without_recorded_expiry_keeps_blocking_while_active(
+    isolated_database, monkeypatch
+):
+    ctx = _submit_cancel_with_tx_expiry(
+        monkeypatch, expires_at=None, seed="tx-unchanged"
+    )
+    releases = _stub_active_evidence(
+        monkeypatch, observed_at_unix=TX_EXPIRY_SETTLED_AT + 10**6
+    )
+    assert ctx.manager.retry_failed_cancels(wait=False) == -1
+    assert ctx.effects == [TRADE_ID]
+    assert releases == []
+    assert database.get_runtime_safety_latch()["state"] == "tripped"
+    assert len(database.get_offer_operation_events(OPERATION_ID)) == 2

@@ -38,6 +38,8 @@ from config import cfg
 import mutation_gate
 from cancel_outcomes import (
     CANCEL_FAILED,
+    CANCEL_SUBMITTED_UNCONFIRMED,
+    CANCEL_UNKNOWN,
     cancellation_result,
     normalize_cancel_response,
     validate_cancel_result,
@@ -3393,6 +3395,32 @@ def _unsigned_bundle_execution(result: Dict):
         return ("invalid", None)
 
 
+def cancel_transaction_expires_at(result: Any) -> Optional[int]:
+    """Earliest ASSERT_BEFORE_SECONDS_ABSOLUTE in an executed bundle, or None.
+
+    Sage 0.14 adds ``now + 3600`` (user-configurable, 0 = off) to every
+    non-offer transaction it builds, including offer cancels.  Past that
+    bound the cancel can never confirm and Sage drops it.  Read-only: the
+    bundle is executed, never signed or submitted.
+    """
+    try:
+        execution = _unsigned_bundle_conditions(result)
+        if execution is None:
+            return None
+        _spends, conditions = execution
+        bounds = [getattr(conditions, "before_seconds_absolute", None)]
+        if bounds[0] is None:
+            bounds = [
+                getattr(spend, "before_seconds_absolute", None)
+                for spend in getattr(conditions, "spends", None) or ()
+            ]
+        values = [int(bound) for bound in bounds if bound is not None]
+        values = [value for value in values if value > 0]
+        return min(values) if values else None
+    except Exception:
+        return None
+
+
 def estimate_unsigned_transaction_cost(result: Dict) -> Optional[int]:
     """Return executable cost only; this alone does not prove effect identity."""
     execution = _unsigned_bundle_conditions(result)
@@ -4964,7 +4992,17 @@ def cancel_offer(
             _track_pending_identity=True,
         )
 
-        return normalize_cancel_response(result, method="single_rpc")
+        normalized = normalize_cancel_response(result, method="single_rpc")
+        if normalized.get("outcome") in {
+            CANCEL_SUBMITTED_UNCONFIRMED,
+            CANCEL_UNKNOWN,
+        }:
+            expires_at = cancel_transaction_expires_at(result)
+            if expires_at is not None:
+                # Not part of the canonical result: OfferManager strips it
+                # and journals it as the cancel's transaction_expires_at.
+                normalized["_catalyst_transaction_expires_at"] = expires_at
+        return normalized
 
     except mutation_gate.MutationBlocked:
         raise

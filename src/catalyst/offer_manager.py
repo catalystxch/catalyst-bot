@@ -7462,7 +7462,8 @@ class OfferManager:
                         or reconciled["phase"] != "RECONCILED"
                         or reconciled["outcome"] != CANCEL_FAILED
                         or reconciled["blocks_mutation"] != 0
-                        or reconciled["reason_code"] != "SAGE_RELAY_REJECTED"
+                        or reconciled["reason_code"]
+                        not in {"SAGE_RELAY_REJECTED", "CANCEL_TRANSACTION_EXPIRED"}
                         or reconciled["transaction_id"]
                         != prior_finalized["transaction_id"]
                     ):
@@ -7690,8 +7691,14 @@ class OfferManager:
                 finalized["phase"] == "RECONCILED"
                 and finalized["reason_code"] == "CANCEL_SUPERSEDED_BY_TERMINAL"
             )
+            is_tx_expired = (
+                finalized["phase"] == "RECONCILED"
+                and finalized["reason_code"] == "CANCEL_TRANSACTION_EXPIRED"
+            )
             is_relay_rejection = (
-                finalized["phase"] == "RECONCILED" and not is_superseded
+                finalized["phase"] == "RECONCILED"
+                and not is_superseded
+                and not is_tx_expired
             )
             if is_relay_rejection:
                 final_evidence_keys.add("relay_rejection")
@@ -7699,12 +7706,22 @@ class OfferManager:
                 # database.resolve_cancel_superseded_by_terminal: the offer
                 # was proven filled/expired before the submitted cancel landed.
                 final_evidence_keys.add("superseded_by")
+            if is_tx_expired:
+                # database.resolve_cancel_transaction_expired: the Sage 0.14
+                # cancel expired unconfirmed while the offer stayed active.
+                final_evidence_keys.add("transaction_expiry")
             expected_blocks = int(
                 result["outcome"] in {CANCEL_SUBMITTED_UNCONFIRMED, CANCEL_UNKNOWN}
             )
-            expected_suffix = (
-                "reconciled" if is_relay_rejection or is_superseded else "finalized"
+            records_tx_expiry = (
+                finalized["phase"] == "FINALIZED"
+                and expected_blocks == 1
+                and "transaction_expires_at" in final_evidence
             )
+            if records_tx_expiry:
+                final_evidence_keys.add("transaction_expires_at")
+            is_reconciled = is_relay_rejection or is_superseded or is_tx_expired
+            expected_suffix = "reconciled" if is_reconciled else "finalized"
             if (
                 finalized["event_id"]
                 != f"{intent.operation_id}:attempt:{latest_attempt}:{expected_suffix}"
@@ -7713,9 +7730,7 @@ class OfferManager:
                 or finalized["operation_type"] != "CANCEL"
                 or finalized["attempt"] != latest_attempt
                 or finalized["phase"]
-                != (
-                    "RECONCILED" if is_relay_rejection or is_superseded else "FINALIZED"
-                )
+                != ("RECONCILED" if is_reconciled else "FINALIZED")
                 or finalized["outcome"] != result["outcome"]
                 or finalized["transaction_id"] != (result["transaction_id"] or None)
                 or finalized["spend_identity"] != (result["spend_identity"] or None)
@@ -7726,6 +7741,7 @@ class OfferManager:
                     and finalized["reason_code"] == "SAGE_RELAY_REJECTED"
                 )
                 and not is_superseded
+                and not is_tx_expired
                 or finalized["request_timestamp"] != finalized["created_at"]
                 or finalized["wallet_identity_json"] != prepared["wallet_identity_json"]
                 or type(final_evidence) is not dict
@@ -7746,6 +7762,26 @@ class OfferManager:
                 )
                 or type(final_evidence.get("effect_attempted")) is not bool
                 or final_evidence.get("cancel_result") != result
+                or (
+                    records_tx_expiry
+                    and (
+                        type(final_evidence["transaction_expires_at"]) is not int
+                        or final_evidence["transaction_expires_at"] <= 0
+                    )
+                )
+                or (
+                    is_tx_expired
+                    and (
+                        len(events) != 3
+                        or events[1]["phase"] != "FINALIZED"
+                        or events[1]["outcome"]
+                        not in {CANCEL_SUBMITTED_UNCONFIRMED, CANCEL_UNKNOWN}
+                        or events[1]["blocks_mutation"] != 1
+                        or events[1]["transaction_id"] != finalized["transaction_id"]
+                        or result["outcome"] != CANCEL_FAILED
+                        or type(final_evidence.get("transaction_expiry")) is not dict
+                    )
+                )
                 or (
                     is_superseded
                     and (
@@ -7999,11 +8035,22 @@ class OfferManager:
                 type(raw_result) is dict
                 and raw_result.get("_catalyst_effect_attempted") is True
             )
+            # Sage 0.14 bounds the cancel with ASSERT_BEFORE_SECONDS_ABSOLUTE
+            # (wallet_sage.cancel_transaction_expires_at).
+            transaction_expires_at = (
+                raw_result.get("_catalyst_transaction_expires_at")
+                if type(raw_result) is dict
+                else None
+            )
             typed_candidate = (
                 {
                     key: value
                     for key, value in raw_result.items()
-                    if key != "_catalyst_effect_attempted"
+                    if key
+                    not in {
+                        "_catalyst_effect_attempted",
+                        "_catalyst_transaction_expires_at",
+                    }
                 }
                 if type(raw_result) is dict
                 else raw_result
@@ -8033,6 +8080,12 @@ class OfferManager:
                 "effect_attempted": effect_attempted,
                 "cancel_result": result,
             }
+            if (
+                type(transaction_expires_at) is int
+                and transaction_expires_at > 0
+                and result["outcome"] in {CANCEL_SUBMITTED_UNCONFIRMED, CANCEL_UNKNOWN}
+            ):
+                final_evidence["transaction_expires_at"] = transaction_expires_at
             self._offer_cancel_crash_boundary("before_final_commit", intent)
             try:
                 database.finalize_offer_cancel(
@@ -10113,6 +10166,15 @@ class OfferManager:
                     now=observed_at,
                 )
                 terminal_classification = classification.get("classification")
+                if (
+                    terminal_classification == offer_reconciliation.ACTIVE_PROVEN
+                    and OfferManager._close_expired_cancel_transaction(
+                        intent, classification, observed_at
+                    )
+                ):
+                    return OfferManager._release_settled_cancel_latch(
+                        generation, intent.operation_id
+                    )
                 terminal_outcomes = {
                     offer_reconciliation.CANCELLED_PROVEN,
                     offer_reconciliation.FILLED_PROVEN,
@@ -10181,37 +10243,8 @@ class OfferManager:
                         and reconciled.get("classification") == terminal_classification
                         and reconciled.get("applied") is True
                     ):
-                        runtime = mutation_gate.current_runtime()
-                        if runtime is None:
-                            return False
-                        released = runtime.release_resolved(
-                            generation,
-                            [intent.operation_id],
-                        )
-                        if released.get("released") is True:
-                            return True
-                        # The transactional reconciliation may have resolved
-                        # the durable latch itself.  In that case, accept the
-                        # transition only when this exact generation is clear
-                        # and the live runtime independently reports allowed.
-                        post_latch = database.get_runtime_safety_latch()
-                        post_blockers = (
-                            database.get_unresolved_offer_operation_blockers()
-                        )
-                        status_reader = getattr(runtime, "status", None)
-                        runtime_status = (
-                            status_reader() if callable(status_reader) else None
-                        )
-                        runtime_allowed = (
-                            runtime_status.get("allowed") is True
-                            if type(runtime_status) is dict
-                            else getattr(runtime_status, "allowed", False) is True
-                        )
-                        return bool(
-                            post_latch.get("state") == "resolved"
-                            and post_latch.get("generation") == generation
-                            and not post_blockers
-                            and runtime_allowed
+                        return OfferManager._release_settled_cancel_latch(
+                            generation, intent.operation_id
                         )
             except Exception:
                 # Read-only evidence can be briefly incomplete while Sage is
@@ -10222,6 +10255,82 @@ class OfferManager:
             if remaining <= 0:
                 return False
             time.sleep(min(poll_interval, remaining))
+
+    @staticmethod
+    def _release_settled_cancel_latch(generation: int, operation_id: str) -> bool:
+        """Release the runtime latch after this cancel's blocker was proven."""
+
+        runtime = mutation_gate.current_runtime()
+        if runtime is None:
+            return False
+        released = runtime.release_resolved(generation, [operation_id])
+        if released.get("released") is True:
+            return True
+        # The transactional proof may have resolved the durable latch itself.
+        # In that case, accept the transition only when this exact generation
+        # is clear and the live runtime independently reports allowed.
+        post_latch = database.get_runtime_safety_latch()
+        post_blockers = database.get_unresolved_offer_operation_blockers()
+        status_reader = getattr(runtime, "status", None)
+        runtime_status = status_reader() if callable(status_reader) else None
+        runtime_allowed = (
+            runtime_status.get("allowed") is True
+            if type(runtime_status) is dict
+            else getattr(runtime_status, "allowed", False) is True
+        )
+        return bool(
+            post_latch.get("state") == "resolved"
+            and post_latch.get("generation") == generation
+            and not post_blockers
+            and runtime_allowed
+        )
+
+    @staticmethod
+    def _close_expired_cancel_transaction(
+        intent: _CanonicalOfferCancelIntent,
+        classification: dict,
+        observed_at: Any,
+    ) -> bool:
+        """Close a submitted cancel whose Sage 0.14 transaction expired.
+
+        Only an ACTIVE_PROVEN offer observed at least the database margin past
+        the journalled ASSERT_BEFORE_SECONDS_ABSOLUTE bound qualifies; the
+        database re-proves everything.  Afterwards the cancel is an ordinary
+        retryable CANCEL_FAILED, so retry_failed_cancels cancels again.
+        """
+
+        try:
+            observed = datetime.fromisoformat(
+                str(observed_at).strip().replace("Z", "+00:00")
+            )
+            if observed.tzinfo is None:
+                return False
+            resolved = database.resolve_cancel_transaction_expired(
+                intent.operation_id,
+                observed_at_unix=int(observed.timestamp()),
+                active_proof={
+                    "classification": classification.get("classification"),
+                    "reason_code": classification.get("reason_code"),
+                    "intent_id": intent.intent_id,
+                    "trade_id": intent.trade_id,
+                },
+            )
+        except Exception:
+            return False
+        if resolved.get("resolved") is not True:
+            return False
+        log_event(
+            "warning",
+            "cancel_transaction_expired",
+            f"Cancel for offer {intent.trade_id[:16]}... expired unconfirmed "
+            "(Sage 0.14 transaction expiry); offer is still live, cancelling again",
+            data={
+                "trade_id": intent.trade_id,
+                "operation_id": intent.operation_id,
+                "transaction_expires_at": resolved.get("transaction_expires_at"),
+            },
+        )
+        return True
 
     @staticmethod
     def _reconcile_elapsed_cancel_retry(
