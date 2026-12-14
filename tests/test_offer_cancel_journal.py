@@ -2517,6 +2517,141 @@ def test_sage_bulk_cancel_accepts_exact_height_evidence_when_sage_omits_txid(
     assert database.get_unresolved_offer_operation_blockers() == []
 
 
+def _add_same_block_spend(evidence: dict, *, asset_id: str) -> None:
+    """Sage groups a block's spends into one record: add an unrelated offer
+    fill (one input of ``asset_id`` out, its payment in) to the cancel's."""
+
+    record = evidence["transaction_history"]["records"][0]
+    coins = evidence["coin_records"]["records"]
+    filled_coin_id = f"{0x5000:064x}"
+    payment_coin_id = f"{0x5001:064x}"
+    payment_asset = "xch" if asset_id != "xch" else ASSET_ID
+    for coin_id, asset, amount, spent in (
+        (filled_coin_id, asset_id, 13_325_249, True),
+        (payment_coin_id, payment_asset, 925_000_000, False),
+    ):
+        (record["spent"] if spent else record["created"]).append(
+            {
+                "coin_id": coin_id,
+                "asset_id": asset,
+                "amount": amount,
+                "address_kind": "own",
+            }
+        )
+        # Sage clears a spent coin's offer link, as it did live.
+        coins[coin_id] = {
+            "coin_id": coin_id,
+            "asset_id": asset,
+            "amount": amount,
+            "created_height": 1 if spent else 42,
+            "spent_height": 42 if spent else None,
+            "transaction_id": record["transaction_id"],
+            "offer_id": None,
+            "owned": True,
+        }
+
+
+@pytest.mark.parametrize("extra_asset, proven", [("cat", True), ("xch", False)])
+def test_sage_bulk_cancel_proven_when_an_offer_fills_in_the_same_block(
+    isolated_database,
+    monkeypatch,
+    extra_asset,
+    proven,
+):
+    """Live 2026-12-12 12:47: two MZ sells filled in the block that confirmed a
+    fee-paying 19-offer bulk cancel. Sage's height record held both, the
+    spent set never equalled the cancel's, and trading stayed paused for
+    hours. A CAT input cannot fund the cancel's XCH fee, so it is set aside;
+    an extra XCH input still blocks the proof."""
+
+    trade_ids = [f"{0x100 + index:064x}" for index in range(3)]
+    source_coin_ids = [f"{0x1000 + index:064x}" for index in range(3)]
+    fee_coin_id = f"{0x2000:064x}"
+    submitted_transaction_id = "1" * 64
+    wallet_fingerprint_hash = mutation_gate.wallet_fingerprint_hash(
+        _binding().fingerprint
+    )
+    for index, (trade_id, coin_id) in enumerate(
+        zip(trade_ids, source_coin_ids), start=1
+    ):
+        _seed_task7_created_offer(
+            trade_id=trade_id,
+            coin_id=coin_id,
+            intent_seed=f"sage-bulk-same-block-fill-{index}",
+            wallet_fingerprint_hash=wallet_fingerprint_hash,
+        )
+
+    def batch_effect(selected_trade_ids, *_args, _identity_recheck=None, **_kwargs):
+        _identity_recheck("cancel_offers")
+        shared = cancellation_result(
+            CANCEL_SUBMITTED_UNCONFIRMED,
+            method="bulk_rpc",
+            raw_response={
+                "success": True,
+                "transaction_id": submitted_transaction_id,
+            },
+            transaction_id=submitted_transaction_id,
+        )
+        return {trade_id: dict(shared) for trade_id in selected_trade_ids}
+
+    _stub_cancel_continuation_authority(
+        monkeypatch,
+        effect=lambda *_args, **_kwargs: pytest.fail("serial cancel is forbidden"),
+        batch_effect=batch_effect,
+        identity_count=len(trade_ids) * 4,
+    )
+    monkeypatch.setattr(
+        offer_manager,
+        "get_effective_transaction_fee_mojos",
+        lambda: 13_079_100,
+    )
+    manager = OfferManager()
+    manager._fee_pool = SimpleNamespace(
+        reserve=lambda minimum_amount_mojos=0: fee_coin_id
+    )
+    manager.cancel_offers(trade_ids, force_storm=True)
+
+    evidence = _confirmed_sage_bulk_cancel_evidence(
+        trade_ids=trade_ids,
+        source_coin_ids=source_coin_ids,
+        fee_coin_id=fee_coin_id,
+        transaction_id="",
+        spend_identity="sha256:" + "2" * 64,
+    )
+    _add_same_block_spend(
+        evidence, asset_id=ASSET_ID if extra_asset == "cat" else "xch"
+    )
+    monkeypatch.setattr(
+        offer_reconciliation,
+        "load_authoritative_evidence",
+        lambda _intent: evidence,
+    )
+    monkeypatch.setattr(
+        offer_reconciliation,
+        "_clock_utc",
+        lambda: evidence["observed_at"],
+    )
+    monkeypatch.setattr(offer_manager.cfg, "CANCEL_MAX_WAIT_SECS", 0)
+    monkeypatch.setattr(
+        mutation_gate,
+        "current_runtime",
+        lambda: SimpleNamespace(
+            release_resolved=lambda *_args, **_kwargs: {"released": True},
+            status=lambda: {"allowed": True},
+        ),
+    )
+
+    OfferManager().retry_failed_cancels()
+
+    blockers = database.get_unresolved_offer_operation_blockers()
+    if proven:
+        assert blockers == []
+        for trade_id in trade_ids:
+            assert database.get_offer(trade_id)["status"] == "cancelled"
+    else:
+        assert len(blockers) == len(trade_ids)
+
+
 def test_retry_failed_cancels_settles_one_confirmed_sage_bulk_cohort(
     isolated_database,
     monkeypatch,

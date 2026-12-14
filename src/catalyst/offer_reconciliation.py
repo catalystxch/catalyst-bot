@@ -1268,7 +1268,15 @@ def _cancel_proof(
         expected_offer_inputs | set(auxiliary)
     ).issubset(spent_by_id):
         return None
-    if unrelated and auxiliary:
+    if (
+        unrelated
+        and auxiliary
+        and any(spent_by_id[coin_id][1] == "xch" for coin_id in unrelated)
+    ):
+        # The reserved fee coins pay the cancel's fee in XCH, so an extra XCH
+        # input could belong to that fee path. A CAT input cannot (live
+        # 2026-12-12 12:47: two MZ sells filled in the same block as a
+        # fee-paying 19-offer cancel), so only those are set aside.
         return None
     for member in members:
         selected = {_hex_id(value) for value in member["selected_coin_ids"]}
@@ -1438,6 +1446,21 @@ def _cancel_proof(
         # The unrelated spend's own inputs and outputs (fills receive CAT,
         # combines pay fees) are not this cancel's flows; nothing of theirs
         # is balanced against or charged to the cancel.
+        if auxiliary:
+            # The cancel's fee is still exact: exactly one own XCH output
+            # sits just below the reserved fee coins' total, within the fee
+            # bound, and the commit checks it against the journalled fee.
+            auxiliary_in = sum(spent_by_id[coin_id][2] for coin_id in auxiliary)
+            change = [
+                flow
+                for flow in available.values()
+                if flow[1] == "xch"
+                and flow[3] == "own"
+                and auxiliary_in - _MAX_CANCEL_FEE_MOJOS <= flow[2] < auxiliary_in
+            ]
+            if len(change) != 1:
+                return None
+            fee = auxiliary_in - change[0][2]
         remaining_spent = []
         available = {}
     else:
@@ -4189,7 +4212,12 @@ def _derive_sage_bulk_cancel_context(
             for entry in transaction["spent"]
             if (flow := _flow(entry)) is not None
         }
-        if spent_ids != expected_spent_ids:
+        # Sage groups confirmed spends by block height, so an offer filled in
+        # the same block as the cancel adds its own inputs to this record
+        # (live 2026-12-12 12:47: two sells filled alongside a 19-offer
+        # cancel and the pause never cleared). The cancel must spend all of
+        # its coins; ``_cancel_proof`` vets every extra input.
+        if not expected_spent_ids.issubset(spent_ids):
             continue
         transaction_id = _hex_id(transaction.get("transaction_id")) or None
         spend_identity = transaction.get("spend_identity")
