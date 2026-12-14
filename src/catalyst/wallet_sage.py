@@ -1487,6 +1487,8 @@ _RETRYABLE_SAGE_READ_ENDPOINTS = frozenset(
         "get_derivations",
         "get_key",
         "get_keys",
+        "get_wallet",
+        "get_wallets",
         "get_offer",
         "get_offers",
         "get_peers",
@@ -1831,6 +1833,47 @@ def full_node_rpc(endpoint: str, payload: dict, timeout: int = 5):
 # ==================== KEY / FINGERPRINT MANAGEMENT ====================
 
 
+# Sage 0.14 split keys from wallets. ``get_key`` then needs a fingerprint and
+# returns only {fingerprint, kind, public_key, has_secrets}; the active wallet's
+# name, kind and network come from ``get_wallet``.  ``None`` means not yet known,
+# True means the 0.14 shape answered last, False means the 0.13 shape did.
+_sage_wallet_api_v014: Optional[bool] = None
+
+
+def _reset_sage_wallet_api_cache() -> None:
+    global _sage_wallet_api_v014
+    _sage_wallet_api_v014 = None
+
+
+def _sage_wallet_kind(kind) -> Optional[str]:
+    """Return a 0.13/0.14 wallet kind as a plain string ("bls", "watch")."""
+    if type(kind) is str:
+        return kind
+    if type(kind) is dict and len(kind) == 1:
+        (name,) = kind.keys()
+        if type(name) is str:
+            return name
+    return None
+
+
+def _sage_wallet_record(wallet: dict, key: Optional[dict]) -> dict:
+    """Merge a 0.14 WalletInfo with its KeyInfo into the 0.13 key shape."""
+    kind = _sage_wallet_kind(wallet.get("kind"))
+    has_secrets = key.get("has_secrets") if isinstance(key, dict) else None
+    if kind != "bls":
+        # Watch wallets can't sign, whatever a keychain record says.
+        has_secrets = False
+    return {
+        "name": wallet.get("name"),
+        "fingerprint": wallet.get("fingerprint"),
+        "public_key": key.get("public_key") if isinstance(key, dict) else None,
+        "kind": kind,
+        "has_secrets": has_secrets,
+        "network_id": wallet.get("network_id"),
+        "emoji": wallet.get("emoji"),
+    }
+
+
 def get_sage_keys() -> list:
     """Get all available keys/fingerprints from Sage wallet.
 
@@ -1840,10 +1883,28 @@ def get_sage_keys() -> list:
     """
     try:
         result = rpc("get_keys", {}, timeout=10)
-        if result and isinstance(result, dict):
-            return result.get("keys", [])
-        elif result and isinstance(result, list):
-            return result
+        keys = []
+        if _rpc_succeeded(result):
+            keys = result.get("keys", [])
+        elif isinstance(result, list):
+            keys = result
+        if not isinstance(keys, list):
+            keys = []
+        # 0.13 key records carry the wallet's name; 0.14 ones don't.
+        if keys and all(isinstance(k, dict) and "name" in k for k in keys):
+            return keys
+        wallets_result = rpc("get_wallets", {}, timeout=10)
+        if not _rpc_succeeded(wallets_result):
+            return keys
+        wallets = wallets_result.get("wallets")
+        if not isinstance(wallets, list):
+            return keys
+        by_fingerprint = {k.get("fingerprint"): k for k in keys if isinstance(k, dict)}
+        return [
+            _sage_wallet_record(w, by_fingerprint.get(w.get("fingerprint")))
+            for w in wallets
+            if isinstance(w, dict)
+        ]
     except Exception as e:
         _console(f"  [Sage] get_sage_keys error: {e}")
     return []
@@ -1858,12 +1919,46 @@ def get_current_key() -> dict:
     return _get_current_key_read_only()
 
 
+def _read_active_key_v013() -> tuple[bool, Optional[dict]]:
+    result = rpc("get_key", {}, timeout=5)
+    if _rpc_succeeded(result) and "key" in result:
+        key = result.get("key")
+        return True, key if isinstance(key, dict) else None
+    return False, None
+
+
+def _read_active_key_v014() -> tuple[bool, Optional[dict]]:
+    result = rpc("get_wallet", {}, timeout=5)
+    if not _rpc_succeeded(result) or "wallet" not in result:
+        return False, None
+    wallet = result.get("wallet")
+    if not isinstance(wallet, dict):
+        return True, None
+    key = None
+    fingerprint = wallet.get("fingerprint")
+    if _sage_wallet_kind(wallet.get("kind")) == "bls" and type(fingerprint) is int:
+        key_result = rpc("get_key", {"fingerprint": fingerprint}, timeout=5)
+        if not _rpc_succeeded(key_result) or not isinstance(
+            key_result.get("key"), dict
+        ):
+            # Without the key record, signing capability is unknown.
+            return True, None
+        key = key_result["key"]
+    return True, _sage_wallet_record(wallet, key)
+
+
 def _get_current_key_read_only() -> Optional[dict]:
     """Read Sage's active key without triggering session initialization."""
+    global _sage_wallet_api_v014
+    readers = [(False, _read_active_key_v013), (True, _read_active_key_v014)]
+    if _sage_wallet_api_v014:
+        readers.reverse()
     try:
-        result = rpc("get_key", {}, timeout=5)
-        if _rpc_succeeded(result) and isinstance(result.get("key"), dict):
-            return result["key"]
+        for is_v014, reader in readers:
+            answered, key = reader()
+            if answered:
+                _sage_wallet_api_v014 = is_v014
+                return key
     except Exception:
         pass
     return None
