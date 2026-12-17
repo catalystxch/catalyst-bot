@@ -190,6 +190,58 @@ class TestStatsAndCounters(_CC):
 # ===========================================================================
 
 
+class TestLatestBlockTime(_CC):
+    """The node's own chain time shows whether its answers are current."""
+
+    def setUp(self):
+        super().setUp()
+        cache = patch.object(CoinsetClient, "_latest_block_time_cache", None)
+        cache.start()
+        self.addCleanup(cache.stop)
+
+    def _answer(self, state, record=None):
+        posted = []
+
+        def post(url, json=None, **_kwargs):
+            posted.append(url.rsplit("/", 1)[-1])
+            body = (
+                {"success": True, "blockchain_state": state}
+                if url.endswith("get_blockchain_state")
+                else {"success": True, "block_record": record}
+            )
+            response = MagicMock(status_code=200)
+            response.json.return_value = body
+            return response
+
+        with patch.object(_cc_mod.requests, "post", side_effect=post):
+            first = self._client.get_latest_block_time()
+            second = self._client.get_latest_block_time()
+        self.assertEqual(first, second)
+        return first, posted
+
+    def test_transaction_block_peak_gives_its_own_time(self):
+        answer, posted = self._answer({"peak": {"height": 9, "timestamp": 1797504802}})
+        self.assertEqual(answer, 1797504802)
+        self.assertEqual(posted, ["get_blockchain_state"])
+
+    def test_other_peak_uses_its_previous_transaction_block(self):
+        answer, _posted = self._answer(
+            {
+                "peak": {
+                    "height": 9,
+                    "timestamp": None,
+                    "prev_transaction_block_height": 7,
+                }
+            },
+            {"height": 7, "timestamp": 1797504700},
+        )
+        self.assertEqual(answer, 1797504700)
+
+    def test_unusable_answer_is_unknown(self):
+        answer, _posted = self._answer({})
+        self.assertIsNone(answer)
+
+
 class TestGuardClauses(_CC):
     def test_verify_coin_spent_disabled_returns_none(self):
         with patch.object(_cc_mod, "cfg", _FAKE_CFG_DISABLED):
