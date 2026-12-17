@@ -282,6 +282,7 @@ _KEY_MAP = {
     "enable_coin_prep": "ENABLE_COIN_PREP",
     "enable_runtime_coin_health": "ENABLE_RUNTIME_COIN_HEALTH",
     "sage_set_change_address": "SAGE_SET_CHANGE_ADDRESS",
+    "sage_priced_single_cancels": "SAGE_PRICED_SINGLE_CANCELS",
 }
 
 

@@ -395,6 +395,10 @@ class Config:
         self.SAGE_AUTO_RESYNC_ON_MISSED_CANCEL = _bool(
             "SAGE_AUTO_RESYNC_ON_MISSED_CANCEL", True
         )
+        # Sage 0.14+: single cancels pay from a fee coin CATalyst picks, and
+        # Sage raises the fee to the transaction's real cost. Bulk cancels
+        # already do both. Sage 0.13 ignores the extra fields.
+        self.SAGE_PRICED_SINGLE_CANCELS = _bool("SAGE_PRICED_SINGLE_CANCELS", False)
         # Public Reown identifier used only for interactive, non-financial
         # Bootstrap manifest/proof signatures through Sage WalletConnect.
         self.WALLETCONNECT_PROJECT_ID = _str("WALLETCONNECT_PROJECT_ID")
@@ -1275,6 +1279,7 @@ class Config:
         "TRANSACTION_FEE_XCH",
         "TRANSACTION_FEE_TARGET_SECS",
         "TRANSACTION_FEE_ESTIMATE_COST",
+        "SAGE_PRICED_SINGLE_CANCELS",
         "FEE_PREP_COUNT",
         "FEE_COIN_SIZE_XCH",
         "LADDER_CREATE_PARALLELISM",
