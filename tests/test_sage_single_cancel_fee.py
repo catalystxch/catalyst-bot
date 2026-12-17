@@ -13,7 +13,6 @@ import super_log
 import wallet
 import wallet_sage
 from cancel_outcomes import CANCEL_SUBMITTED_UNCONFIRMED
-from offer_manager import OfferManager
 
 TRADE = "a" * 64
 FEE_COIN = "b" * 64
@@ -100,7 +99,7 @@ def test_a_refused_or_implausible_build_falls_back_to_a_plain_cancel(
 
 def _manager(monkeypatch, *, enabled=True, kind="sage", fee=1000, coin=FEE_COIN):
     asked = []
-    manager = OfferManager()
+    manager = offer_manager.OfferManager()
     manager._fee_pool = SimpleNamespace(
         reserve=lambda minimum_amount_mojos: asked.append(minimum_amount_mojos) or coin
     )
