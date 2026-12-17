@@ -5,9 +5,12 @@ single coin holding their exact sum, the cancel was never recognised, and the
 safety latch stayed closed.
 """
 
-import database
+import sys
+
 import pytest
-from offer_reconciliation import CANCELLED_PROVEN, reconcile_offer
+from offer_reconciliation import CANCELLED_PROVEN
+
+import test_offer_reconciliation as base
 
 from test_offer_reconciliation import (  # noqa: F401  (isolated_database fixture)
     AFTER,
@@ -35,6 +38,20 @@ from test_offer_reconciliation import (  # noqa: F401  (isolated_database fixtur
 )
 
 FILLED_TRADE = "ab" * 32
+
+
+@pytest.fixture(autouse=True)
+def _one_database_module(monkeypatch):
+    """Make the code under test use the database the base helpers patch.
+
+    Some earlier tests in a full run replace ``sys.modules["database"]``;
+    reconcile_offer imports it at call time, and the base helpers hold the
+    module they imported first.
+    """
+
+    monkeypatch.setitem(sys.modules, "database", base.database)
+
+
 FILLED_COIN = "cd" * 32
 
 
@@ -271,7 +288,9 @@ def _persisted_buy_merged_with_its_fee_coin():
 
 
 def _reconcile(context, evidence):
-    return reconcile_offer(
+    # The base module's own references: some of its tests reload modules, and
+    # its isolated_database fixture patches the database it imported.
+    return base.reconcile_offer(
         "intent-task9", evidence=evidence, cancel_context=context, now=AFTER
     )
 
@@ -281,9 +300,9 @@ def test_merged_coin_is_stored_without_one_members_tier(isolated_database):  # n
 
     assert result["classification"] == CANCELLED_PROVEN
     assert result["fee_mojos"] == 10
-    assert database.get_offer(TRADE)["status"] == "cancelled"
-    assert database.get_coin_state(COIN)["status"] == "spent"
-    merged = database.get_coin_state(RETURN)
+    assert base.database.get_offer(TRADE)["status"] == "cancelled"
+    assert base.database.get_coin_state(COIN)["status"] == "spent"
+    merged = base.database.get_coin_state(RETURN)
     assert (merged["status"], merged["amount_mojos"]) == ("free", 1090)
     assert (merged["designation"], merged["assigned_tier"]) == ("unknown", "none")
 
@@ -294,14 +313,14 @@ def test_merged_coin_already_in_use_does_not_block_the_next_member(
     """Every member names the same coin, so a later one can find it in use."""
 
     context, evidence = _persisted_buy_merged_with_its_fee_coin()
-    assert database.upsert_coin(
+    assert base.database.upsert_coin(
         RETURN, "xch", 1090, designation="reserve", assigned_tier="none"
     )
-    assert database.lock_coin(RETURN, "another-offer")
+    assert base.database.lock_coin(RETURN, "another-offer")
 
     result = _reconcile(context, evidence)
 
     assert result["classification"] == CANCELLED_PROVEN
-    merged = database.get_coin_state(RETURN)
+    merged = base.database.get_coin_state(RETURN)
     assert (merged["status"], merged["trade_id"]) == ("locked", "another-offer")
     assert merged["designation"] == "reserve"
