@@ -131,6 +131,14 @@ def test_sage_014_shape_is_remembered(monkeypatch):
     assert ("get_key", {}) not in fake.calls
 
 
+def test_sage_014_first_read_skips_the_013_request(monkeypatch):
+    """0.14 is the minimum, so startup must not log a 422 from ``get_key {}``."""
+    fake = FakeSage014()
+    monkeypatch.setattr(wallet_sage, "rpc", fake)
+    _assert_identity(wallet_sage.get_wallet_identity())
+    assert ("get_key", {}) not in fake.calls
+
+
 def test_switches_back_when_sage_is_downgraded(monkeypatch):
     monkeypatch.setattr(wallet_sage, "rpc", FakeSage014())
     wallet_sage.get_wallet_identity()

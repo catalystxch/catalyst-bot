@@ -1953,17 +1953,20 @@ def _read_active_key_v014() -> tuple[bool, Optional[dict]]:
 def _get_current_key_read_only() -> Optional[dict]:
     """Read Sage's active key without triggering session initialization."""
     global _sage_wallet_api_v014
-    readers = [(False, _read_active_key_v013), (True, _read_active_key_v014)]
-    if _sage_wallet_api_v014:
+    # 0.14 is the minimum CATalyst starts with, so ask its way first and fall
+    # back to the 0.13 shape only once 0.13 has answered.
+    readers = [(True, _read_active_key_v014), (False, _read_active_key_v013)]
+    if _sage_wallet_api_v014 is False:
         readers.reverse()
-    try:
-        for is_v014, reader in readers:
+    for is_v014, reader in readers:
+        try:
             answered, key = reader()
-            if answered:
-                _sage_wallet_api_v014 = is_v014
-                return key
-    except Exception:
-        pass
+        except Exception:
+            # One shape failing must not hide the other.
+            continue
+        if answered:
+            _sage_wallet_api_v014 = is_v014
+            return key
     return None
 
 
