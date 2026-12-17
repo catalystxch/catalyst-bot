@@ -123,7 +123,8 @@ def test_bulk_cancel_reports_the_shared_transaction_expiry(
     monkeypatch.setattr(sage, "cancel_transaction_expires_at", lambda _r: expires_at)
     trades = [TRADE, "b" * 64]
     results = sage.cancel_offers_batch(trades, fee_mojos=0)
-    assert results.pop("_catalyst_transaction_expires_at", None) == expires_at
+    reported = results.pop("_catalyst_transaction_expires_at", None)
+    assert reported == expires_at
     assert set(results) == set(trades)
     for result in results.values():
         assert result["outcome"] == CANCEL_SUBMITTED_UNCONFIRMED
