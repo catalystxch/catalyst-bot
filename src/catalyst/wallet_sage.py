@@ -6015,6 +6015,90 @@ def _validate_cancel_unsigned_component(result, expected_fee, expected_root_ids=
     return result
 
 
+def _cancel_returns_are_merged(result, offer_count: int) -> bool:
+    """Did this unsigned batch give back fewer coins than it has offers?"""
+
+    inputs = result["summary"]["inputs"]
+    spent = {_canonical_hex(item.get("coin_id")) for item in inputs}
+    returned = {
+        _canonical_hex(output.get("coin_id"))
+        for item in inputs
+        for output in item.get("outputs") or ()
+    } - spent
+    return 0 < len(returned) < offer_count
+
+
+def _separate_cancel_returns(
+    result, trade_ids: list, source_coin_ids: Optional[list], *, _identity_recheck=None
+):
+    """Rebuild a fee-free cancel batch so that each offer's coin returns alone.
+
+    Sage 0.14 spends a whole batch at once and returns one coin per asset,
+    which would glue the ladder's ready-made coins together on every bulk
+    cancel (live 2026-12-17).  Building each offer's cancel and joining them is
+    still one atomic transaction.  ``result`` is returned unchanged when its
+    coins are separate already, or when the split cannot be built: taking the
+    offers down matters more than the coin sizes.
+    """
+
+    if (
+        not source_coin_ids
+        or len(trade_ids) < 2
+        or type(result) is not dict
+        or result.get("success") is False
+        or result.get("error")
+        or not result.get("coin_spends")
+        or not _cancel_returns_are_merged(result, len(trade_ids))
+    ):
+        return result
+    inputs: list = []
+    coin_spends: list = []
+    failure = None
+    try:
+        for trade_id, source_coin_id in zip(trade_ids, source_coin_ids):
+            single = _validate_cancel_unsigned_component(
+                _sage_post(
+                    "cancel_offers",
+                    {"offer_ids": [trade_id], "fee": "0", "auto_submit": False},
+                    timeout=60,
+                    retry_transport_error=False,
+                    _identity_recheck=_identity_recheck,
+                ),
+                0,
+                [source_coin_id],
+            )
+            if (
+                type(single) is not dict
+                or single.get("success") is False
+                or single.get("error")
+                or not single.get("coin_spends")
+            ):
+                failure = "REJECTED"
+                break
+            inputs.extend(single["summary"]["inputs"])
+            coin_spends.extend(single["coin_spends"])
+    except (SageHTTPError, SageOperationalError, ConnectionError) as exc:
+        failure = getattr(exc, "error_code", None) or type(exc).__name__
+    if failure is None:
+        separate = _validate_cancel_unsigned_component(
+            {"summary": {"fee": 0, "inputs": inputs}, "coin_spends": coin_spends},
+            0,
+            source_coin_ids,
+        )
+        if separate.get("success") is not False:
+            return separate
+        failure = "REJECTED"
+    from super_log import slog
+
+    slog(
+        "WALLET",
+        "Bulk cancel returns one merged coin; its offers could not be split",
+        {"offers": len(trade_ids), "reason": failure},
+        level="warn",
+    )
+    return result
+
+
 def build_cancel_offers_batch_unsigned(
     trade_ids: list,
     *,
@@ -6061,6 +6145,12 @@ def build_cancel_offers_batch_unsigned(
     )
     cancel_result = _validate_cancel_unsigned_component(
         cancel_result, 0, normalized_source_ids
+    )
+    cancel_result = _separate_cancel_returns(
+        cancel_result,
+        unique_trade_ids,
+        normalized_source_ids,
+        _identity_recheck=_identity_recheck,
     )
     if not (
         type(cancel_result) is dict
@@ -6354,6 +6444,13 @@ def cancel_offers_batch(
             0 if composite_fee else resolved_fee,
             normalized_source_ids,
         )
+        if composite_fee or resolved_fee == 0:
+            result = _separate_cancel_returns(
+                result,
+                unique_trade_ids,
+                normalized_source_ids,
+                _identity_recheck=_identity_recheck,
+            )
         if composite_fee and not (
             type(result) is dict
             and result.get("success") is not False

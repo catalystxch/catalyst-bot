@@ -29210,12 +29210,13 @@ def commit_offer_reconciliation(
         raise ValueError("coin_rebindings must be an exact list")
     safe_rebindings = []
     for raw in raw_rebindings:
-        if type(raw) is not dict or set(raw) != {
-            "input_coin_id",
-            "return_coin_id",
-            "asset_id",
-            "amount",
-        }:
+        # ``merged`` marks Sage 0.14's one return coin for a whole batch.
+        if (
+            type(raw) is not dict
+            or set(raw) - {"merged"}
+            != {"input_coin_id", "return_coin_id", "asset_id", "amount"}
+            or raw.get("merged", True) is not True
+        ):
             raise ValueError("coin_rebinding fields are invalid")
         input_bare, input_registry = _reconciliation_coin_identity(
             raw["input_coin_id"], "input_coin_id"
@@ -29235,11 +29236,24 @@ def commit_offer_reconciliation(
                 "return_registry": return_registry,
                 "asset_id": asset_id,
                 "amount": amount,
+                "merged": "merged" in raw,
             }
         )
+    # A merged return coin may stand for several inputs; every row naming it
+    # must then be merged and agree on its asset and amount.
+    rows_by_return: dict[str, list[dict[str, Any]]] = {}
+    for row in safe_rebindings:
+        rows_by_return.setdefault(row["return_bare"], []).append(row)
     if len({row["input_bare"] for row in safe_rebindings}) != len(
         safe_rebindings
-    ) or len({row["return_bare"] for row in safe_rebindings}) != len(safe_rebindings):
+    ) or any(
+        len(rows) > 1
+        and (
+            not all(row["merged"] for row in rows)
+            or len({(row["asset_id"], row["amount"]) for row in rows}) != 1
+        )
+        for rows in rows_by_return.values()
+    ):
         raise ValueError("coin_rebindings contain duplicate identities")
     if safe_classification == "CANCELLED_PROVEN" and not safe_rebindings:
         raise ValueError("proven cancellation requires exact returned coins")
@@ -29752,6 +29766,18 @@ def commit_offer_reconciliation(
                     raise ValueError(
                         "cancellation return asset differs from selected coin"
                     )
+                # A merged coin holds several offers' funds, so it is not any
+                # one tier's coin; the coin manager classifies it afresh.
+                label = (
+                    (None, "unknown", "none", None)
+                    if rebinding["merged"]
+                    else (
+                        source["tier"],
+                        source["designation"],
+                        source["assigned_tier"],
+                        source["purpose"],
+                    )
+                )
                 returned = conn.execute(
                     "SELECT * FROM coins WHERE coin_id=?",
                     (rebinding["return_registry"],),
@@ -29769,12 +29795,10 @@ def commit_offer_reconciliation(
                             rebinding["return_registry"],
                             wallet_type,
                             rebinding["amount"],
-                            source["tier"],
+                            label[0],
                             when,
                             when,
-                            source["designation"],
-                            source["assigned_tier"],
-                            source["purpose"],
+                            *label[1:],
                         ),
                     )
                 else:
@@ -29782,12 +29806,21 @@ def commit_offer_reconciliation(
                     if (
                         returned_dict["wallet_type"] != wallet_type
                         or int(returned_dict["amount_mojos"]) != rebinding["amount"]
-                        or returned_dict["status"] != "free"
-                        or returned_dict["trade_id"] is not None
+                        or (
+                            not rebinding["merged"]
+                            and (
+                                returned_dict["status"] != "free"
+                                or returned_dict["trade_id"] is not None
+                            )
+                        )
                     ):
                         raise ValueError(
                             "returned coin conflicts with durable coin state"
                         )
+                    if rebinding["merged"]:
+                        # Already recorded, by an earlier member of the batch
+                        # or a wallet sync, and possibly in use since.
+                        continue
                     conn.execute(
                         """
                         UPDATE coins SET tier=?, designation=?, assigned_tier=?, purpose=?,
