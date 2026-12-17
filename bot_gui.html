@@ -11683,6 +11683,12 @@
                                     <div class="v4-settings-hint" style="margin: 0; color: var(--slate-400);">Bigger fee coins are fine. Change returns to the fee pool.</div>
                                 </div>
                             </div>
+                            <div class="form-group" style="margin-bottom: 10px;">
+                                <label style="display: flex; align-items: center; gap: 10px;">
+                                    <input type="checkbox" id="configSagePricedCancels" style="width: auto; margin: 0;">
+                                    <span>Price single cancels by cost (Sage 0.14+) <span class="cc-help">?<span class="cc-tooltip">When the bot cancels one offer on its own, pay the fee from a coin in the fee pool and let Sage raise the fee to match the transaction's real cost, so the cancel confirms more reliably. The manual fee above stays the minimum. Fee coins below about 0.0005 XCH are too small for this, so Sage picks the coin instead. Bulk cancels already work this way. No effect on Sage 0.13.</span></span></span>
+                                </label>
+                            </div>
                         </div>
                         <div class="v4-settings-hint" id="feeStatusHint" style="margin-bottom: 10px; color: var(--slate-400);">
                             Fee status loading...
@@ -14049,6 +14055,7 @@
                             const tfsecs = parseInt(g('TRANSACTION_FEE_TARGET_SECS') || 0); if (tfsecs >= 0) document.getElementById('configTransactionFeeTargetSecs').value = tfsecs;
                             const fpc = parseInt(g('FEE_PREP_COUNT') || 0); if (fpc >= 0) document.getElementById('configFeePrepCount').value = fpc;
                             const fcs = g('FEE_COIN_SIZE_XCH'); if (fcs !== null && fcs !== undefined) document.getElementById('configFeeCoinSizeXch').value = fcs;
+                            document.getElementById('configSagePricedCancels').checked = String(g('SAGE_PRICED_SINGLE_CANCELS')).toLowerCase() === 'true';
                         }
 
                         const sc = document.getElementById('configCatSelector');
@@ -20541,6 +20548,7 @@
                 if (data.transaction_fee_target_secs !== undefined) document.getElementById('configTransactionFeeTargetSecs').value = data.transaction_fee_target_secs;
                 if (data.fee_prep_count !== undefined) document.getElementById('configFeePrepCount').value = data.fee_prep_count;
                 if (data.fee_coin_size_xch !== undefined) document.getElementById('configFeeCoinSizeXch').value = data.fee_coin_size_xch;
+                if (data.sage_priced_single_cancels !== undefined) document.getElementById('configSagePricedCancels').checked = data.sage_priced_single_cancels === true || data.sage_priced_single_cancels === 'true';
                 if (data.splash_enabled !== undefined) document.getElementById('configSplashEnabled').checked = data.splash_enabled;
                 if (data.enable_coin_prep !== undefined) { document.getElementById('configCoinPrepEnabled').checked = data.enable_coin_prep; document.getElementById('coinPrepDisableWarning').style.display = data.enable_coin_prep ? 'none' : 'block'; }
                 if (data.enable_runtime_coin_health !== undefined) { document.getElementById('configRuntimeCoinHealth').checked = data.enable_runtime_coin_health; document.getElementById('runtimeCoinWarning').style.display = data.enable_runtime_coin_health ? 'none' : 'block'; }
@@ -21072,7 +21080,7 @@
             'configSniperRearmPriceMovePct', 'configSniperRearmGapMovePct',
             'configTransactionFeeEnabled', 'configTransactionFeeXch',
             'configTransactionFeeTargetSecs', 'configFeePrepCount',
-            'configFeeCoinSizeXch', 'configSplashEnabled',
+            'configFeeCoinSizeXch', 'configSagePricedCancels', 'configSplashEnabled',
             'configCoinPrepEnabled', 'configRuntimeCoinHealth',
             'configSageChangeAddress'
         ];
@@ -34816,7 +34824,7 @@
             'configSniperEnabled','configSniperSizeXch','configSniperPrepCount',
             'configSniperRearmPriceMovePct','configSniperRearmGapMovePct',
             'configTransactionFeeEnabled','configTransactionFeeXch','configTransactionFeeTargetSecs',
-            'configFeePrepCount','configFeeCoinSizeXch',
+            'configFeePrepCount','configFeeCoinSizeXch','configSagePricedCancels',
             'configSplashEnabled','configCoinPrepEnabled','configRuntimeCoinHealth',
             'configSageChangeAddress','configCoinPrepMultiplier','configCoinPrepHeadroomPct',
         ];
@@ -35705,6 +35713,7 @@
                 transaction_fee_target_secs: parseInt(document.getElementById('configTransactionFeeTargetSecs').value) || 300,
                 fee_prep_count: parseInt(document.getElementById('configFeePrepCount').value) || 0,
                 fee_coin_size_xch: parseFloat(document.getElementById('configFeeCoinSizeXch').value) || 0,
+                sage_priced_single_cancels: document.getElementById('configSagePricedCancels').checked,
                 splash_enabled: document.getElementById('configSplashEnabled').checked,
                 enable_coin_prep: document.getElementById('configCoinPrepEnabled').checked,
                 enable_runtime_coin_health: document.getElementById('configRuntimeCoinHealth').checked,

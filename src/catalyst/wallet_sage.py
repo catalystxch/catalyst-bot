@@ -36,6 +36,7 @@ from decimal import Decimal, ROUND_DOWN
 from tx_fees import get_effective_transaction_fee_mojos
 from config import cfg
 import mutation_gate
+import sage_cancel_contract
 from cancel_outcomes import (
     CANCEL_FAILED,
     CANCEL_SUBMITTED_UNCONFIRMED,
@@ -5021,12 +5022,28 @@ def create_offer(
     return result
 
 
+def _single_cancel_fee_is_plausible(result: Any, floor: int, rate: int) -> bool:
+    """Bound the fee Sage chose by twice CATalyst's own cost estimate."""
+    try:
+        summary = result["summary"]
+        ceiling = (
+            2
+            * rate
+            * sage_cancel_contract.estimated_cancel_cost(len(summary["inputs"]))
+        )
+        return floor <= _exact_summary_mojos(summary["fee"]) <= max(floor, ceiling)
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
 def cancel_offer(
     trade_id: str,
     secure: bool = True,
     timeout: int = 60,
     fee_mojos: Optional[int] = None,
     *,
+    fee_coin_id: Optional[str] = None,
+    fee_per_cost: Optional[int] = None,
     _identity_recheck=None,
 ):
     """Cancel an offer via Sage.
@@ -5034,9 +5051,10 @@ def cancel_offer(
     Sage's cancel_offer takes offer_id and optional fee.
     The 'secure' flag maps to whether we pay a fee for on-chain cancel.
 
-    NOTE: This single-offer compatibility endpoint does not accept coin_ids, so
-    any fee coin is auto-selected by Sage. Multi-offer cancellation uses Sage's
-    native ``cancel_offers`` endpoint below with an explicitly planned fee coin.
+    ``fee_coin_id`` (spent first for the fee) and ``fee_per_cost`` (mojos per
+    cost; Sage raises ``fee`` until it covers the real cost) need Sage 0.14;
+    0.13 ignores both and picks the fee coin itself. If Sage refuses them, or
+    picks an implausible fee, the cancel is rebuilt without them.
     The make_offer coin_ids parameter selects the offered tier coin; it is not
     a dedicated transaction-fee coin.
 
@@ -5072,14 +5090,44 @@ def cancel_offer(
     # on failure (rpc() swallows the error details)
     if _identity_recheck is not None:
         _identity_recheck("cancel_offer")
-    try:
-        result = _sage_post(
+    fee_options: Dict[str, Any] = {}
+    if resolved_fee > 0:
+        if fee_coin_id:
+            fee_options["coin_ids"] = [_canonical_hex(fee_coin_id)]
+        if fee_per_cost:
+            fee_options["fee_per_cost"] = int(fee_per_cost)
+
+    def _build(request):
+        return _sage_post(
             "cancel_offer",
-            payload,
+            request,
             timeout=timeout,
             retry_transport_error=False,
             _identity_recheck=_identity_recheck,
         )
+
+    try:
+        result = None
+        if fee_options:
+            # Nothing is signed or submitted yet, so rebuilding is free.
+            try:
+                result = _build({**payload, **fee_options})
+            except (SageHTTPError, SageOperationalError):
+                result = None
+            if not _single_cancel_fee_is_plausible(
+                result, resolved_fee, int(fee_per_cost or 1)
+            ):
+                from super_log import slog
+
+                slog(
+                    "WALLET",
+                    "Cost-priced cancel not usable; using the plain fee",
+                    {"offer_id": payload["offer_id"], "fee_mojos": resolved_fee},
+                    level="warn",
+                )
+                result = None
+        if result is None:
+            result = _build(payload)
         result = _submit_coin_spends_if_needed(
             result,
             "cancel_offer",

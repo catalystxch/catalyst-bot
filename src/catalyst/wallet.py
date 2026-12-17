@@ -1544,7 +1544,19 @@ def cancel_offer(
     _cancel_continuation=None,
     _cancel_operation_id: str = None,
     _cancel_intent_id: str = None,
+    *,
+    fee_coin_id: str = None,
+    fee_per_cost: int = None,
 ):
+    # Sage-only options; an adapter never sees one that was not asked for.
+    fee_options = {
+        key: value
+        for key, value in (
+            ("fee_coin_id", fee_coin_id),
+            ("fee_per_cost", fee_per_cost),
+        )
+        if value is not None
+    }
     continuation_arguments = (
         _cancel_continuation,
         _cancel_operation_id,
@@ -1561,7 +1573,7 @@ def cancel_offer(
             adapter_method="cancel_offer",
             blocked_result=_blocked_offer_cancel_continuation,
             callback_args=(trade_id, secure, timeout, fee_mojos),
-            callback_kwargs={},
+            callback_kwargs=fee_options,
             target_trade_id=(trade_id if type(trade_id) is str else None),
         )
     return _blocked_offer_cancel_continuation(

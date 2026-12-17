@@ -6849,6 +6849,34 @@ class OfferManager:
                     return member_count
         return 1
 
+    def _single_cancel_fee_options(self) -> Dict[str, Any]:
+        """Fee coin and cost rate for one single Sage cancel (opt-in).
+
+        Bulk cancels already choose their fee coin and pay by cost; without
+        this, a single cancel pays the flat configured fee from whichever
+        coin Sage picks.  With no fee coin large enough, Sage still picks.
+        """
+
+        try:
+            if (
+                getattr(cfg, "SAGE_PRICED_SINGLE_CANCELS", False) is not True
+                or get_wallet_type() != "sage"
+                or get_effective_transaction_fee_mojos() <= 0
+            ):
+                return {}
+            options: Dict[str, Any] = {
+                "fee_per_cost": sage_cancel_contract.FEE_MOJOS_PER_COST
+            }
+            if self._fee_pool is not None:
+                fee_coin_id = self._fee_pool.reserve(
+                    minimum_amount_mojos=self._sage_bulk_cancel_fee_mojos(1)
+                )
+                if fee_coin_id:
+                    options["fee_coin_id"] = fee_coin_id
+            return options
+        except Exception:
+            return {}
+
     def _plan_sage_bulk_cancel(self, members: list[tuple]) -> Optional[dict]:
         """Select exact roots for Sage's one-transaction bulk cancel path.
 
@@ -8036,6 +8064,7 @@ class OfferManager:
                     _cancel_continuation=continuation,
                     _cancel_operation_id=intent.operation_id,
                     _cancel_intent_id=intent.intent_id,
+                    **self._single_cancel_fee_options(),
                 )
                 continuation = None
             else:
