@@ -182,7 +182,7 @@ def _safe_wallet_start_result(result):
         installed = _safe_version_text(result.get("sage_version"), "unknown")
         minimum = _safe_version_text(
             result.get("sage_min_required_version"),
-            str(getattr(api_server, "MIN_SUPPORTED_SAGE_VERSION", "0.12.10")),
+            str(getattr(api_server, "MIN_SUPPORTED_SAGE_VERSION", "0.14.0")),
         )
         payload.update(
             {
@@ -513,7 +513,10 @@ def api_chia_startup_status():
                 installed = _safe_version_text(version_gate.get("installed_version"))
                 if installed and installed != "unknown":
                     payload["sage_version"] = installed
-                if version_gate.get("supported") is False:
+                if installed == "unknown" and phase != "version_blocked":
+                    # Sage is still opening; "unknown" is not "too old".
+                    payload["sage_version_supported"] = None
+                elif version_gate.get("supported") is False:
                     payload["sage_version_supported"] = False
                     payload["sage_version_requirement_message"] = (
                         "Sage version is not supported"

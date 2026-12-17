@@ -8586,9 +8586,10 @@
                 <div style="padding: 18px 22px; background: rgba(251,191,36,0.08); border: 1px solid rgba(251,191,36,0.28); border-radius: 12px; margin-bottom: 16px; text-align: left;">
                     <div style="color: var(--warning-300); font-size: 15px; font-weight: 600; margin-bottom: 6px;">Sage Update Required</div>
                     <div style="color: var(--slate-400); font-size: 14px; line-height: 1.7;">
-                        Sage <strong style="color: var(--slate-200);" id="startupUnsupportedDetectedVersion">0.12.9</strong> detected.
-                        This bot now requires Sage <strong style="color: var(--slate-200);" id="startupUnsupportedMinimumVersion">0.12.10</strong> or later
-                        because that build includes the coin selection fixes needed for safe coin prep and offer handling.
+                        Sage <strong style="color: var(--slate-200);" id="startupUnsupportedDetectedVersion">unknown</strong> detected.
+                        This bot now requires Sage <strong style="color: var(--slate-200);" id="startupUnsupportedMinimumVersion">0.14.0</strong> or later
+                        to read your wallet and cancel offers safely. Update Sage, reopen it, then press Retry.
+                        Offers you already have stay live until you cancel them or they expire.
                     </div>
                     <div id="startupUnsupportedReason" style="color: var(--slate-50); font-size: 13px; line-height: 1.6; margin-top: 10px; display: none;"></div>
                     <div style="display: flex; gap: 8px; margin-top: 14px;">
@@ -38785,8 +38786,8 @@ function finalDismiss() {
 let _startupWalletType = 'sage';
 let _startupWalletLabel = 'Sage';
 
-// Minimum Sage build required for the coin selection fixes.
-const MIN_SUPPORTED_SAGE_VERSION = '0.12.10';
+// Keep equal to MIN_SUPPORTED_SAGE_VERSION in sage_node.py (tested).
+const MIN_SUPPORTED_SAGE_VERSION = '0.14.0';
 
 // Simple semver comparison: returns -1 if a<b, 0 if equal, 1 if a>b
 function compareSageVersions(a, b) {
