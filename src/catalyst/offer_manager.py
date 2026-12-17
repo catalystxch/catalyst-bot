@@ -526,6 +526,14 @@ def _coin_spent_on_chain(coin_id: str) -> Optional[bool]:
     return CoinsetClient().verify_coin_spent_on_chain(coin_id)
 
 
+def _full_node_block_time() -> Optional[int]:
+    """Unix time of the newest block the full node behind Coinset has seen."""
+
+    from coinset_client import CoinsetClient
+
+    return CoinsetClient().get_latest_block_time()
+
+
 class OfferManager:
     """Manages the full lifecycle of market-making offers.
 
@@ -10338,14 +10346,22 @@ class OfferManager:
         )
 
     @staticmethod
-    def _cancel_inputs_unspent_on_chain(intent_id: str) -> bool:
+    def _cancel_inputs_unspent_on_chain(operation_id: str, intent_id: str) -> bool:
         """Ask a full node whether every coin of this offer is still unspent.
 
         Sage can miss a confirmed cancel and keep calling the offer active
         (live 2026-12-10). No answer counts as no, which leaves the cancel
-        blocking where stale_cancel_guard can resync Sage.
+        blocking where stale_cancel_guard can resync Sage. Neither does the
+        answer of a node whose own chain has not passed the expiry yet: it
+        calls a coin unspent whose cancel it has not seen confirm (live
+        2026-12-17, Coinset about ten minutes behind).
         """
 
+        node_time = _full_node_block_time()
+        if type(node_time) is not int or not OfferManager._cancel_expiry_elapsed(
+            operation_id, datetime.fromtimestamp(node_time, timezone.utc)
+        ):
+            return False
         coin_ids = json.loads(
             database.get_offer_intent(intent_id)["selected_coin_ids_json"]
         )
@@ -10385,7 +10401,9 @@ class OfferManager:
                 if classification.get(
                     "classification"
                 ) != offer_reconciliation.ACTIVE_PROVEN or not (
-                    OfferManager._cancel_inputs_unspent_on_chain(member["intent_id"])
+                    OfferManager._cancel_inputs_unspent_on_chain(
+                        operation_id, member["intent_id"]
+                    )
                 ):
                     return False
                 intent = _CanonicalOfferCancelIntent(
@@ -10425,7 +10443,9 @@ class OfferManager:
             )
             if not OfferManager._cancel_expiry_elapsed(
                 intent.operation_id, observed_at
-            ) or not OfferManager._cancel_inputs_unspent_on_chain(intent.intent_id):
+            ) or not OfferManager._cancel_inputs_unspent_on_chain(
+                intent.operation_id, intent.intent_id
+            ):
                 return False
             resolved = database.resolve_cancel_transaction_expired(
                 intent.operation_id,

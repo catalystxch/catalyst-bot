@@ -42,6 +42,9 @@ class CoinsetClient:
     - Track hit/miss/fallback statistics for monitoring
     """
 
+    # (monotonic read time, unix block time), shared by all instances.
+    _latest_block_time_cache: Optional[tuple] = None
+
     def __init__(self):
         # Puzzle hash cache: wallet_id → set of puzzle hashes
         self._puzzle_hashes: Dict[int, Set[str]] = {}
@@ -519,6 +522,54 @@ class CoinsetClient:
                 f"get_block_record_by_height({height}) failed: {e}",
             )
         return None
+
+    def get_latest_block_time(self) -> Optional[int]:
+        """Unix time of the newest transaction block this node has, or None.
+
+        Coinset can run minutes behind the chain (live 2026-12-17), so "not
+        spent" only means something up to this time.  Kept for 15 seconds
+        across instances; an older reading is the cautious one.
+        """
+        cached = CoinsetClient._latest_block_time_cache
+        if cached is not None and time.monotonic() - cached[0] < 15:
+            return cached[1]
+        if not getattr(cfg, "COINSET_ENABLED", True):
+            return None
+        if time.time() < self._rate_limited_until:
+            return None
+
+        api_url = getattr(cfg, "COINSET_API_URL", "https://api.coinset.org")
+        self._record_api_call("get_blockchain_state")
+        try:
+            r = requests.post(
+                f"{api_url.rstrip('/')}/get_blockchain_state",
+                json={},
+                headers=COINSET_HEADERS,
+                timeout=getattr(cfg, "COINSET_TIMEOUT", 5),
+            )
+            if r.status_code != 200:
+                return None
+            block = (r.json().get("blockchain_state") or {}).get("peak") or {}
+            if not block.get("timestamp"):
+                # Only transaction blocks carry a time.
+                block = (
+                    self.get_block_record_by_height(
+                        block.get("prev_transaction_block_height")
+                    )
+                    or {}
+                )
+            block_time = int(block.get("timestamp") or 0)
+        except Exception as e:
+            log_event(
+                "debug",
+                "coinset_block_time_error",
+                f"get_latest_block_time failed: {e}",
+            )
+            return None
+        if block_time <= 0:
+            return None
+        CoinsetClient._latest_block_time_cache = (time.monotonic(), block_time)
+        return block_time
 
     # -------------------------------------------------------------------
     # F35 (2026-04-08): Block-level reconstruction.

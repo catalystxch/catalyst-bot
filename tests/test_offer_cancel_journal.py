@@ -7211,8 +7211,19 @@ def _active_proof(intent_id: str) -> dict:
 
 
 def _stub_active_evidence(
-    monkeypatch, *, observed_at_unix, classification=None, spent_on_chain=False
+    monkeypatch,
+    *,
+    observed_at_unix,
+    classification=None,
+    spent_on_chain=False,
+    node_time="current",
 ):
+    monkeypatch.setattr(
+        offer_manager,
+        "_full_node_block_time",
+        lambda: observed_at_unix if node_time == "current" else node_time,
+        raising=False,
+    )
     monkeypatch.setattr(
         offer_manager, "_coin_spent_on_chain", lambda _coin_id: spent_on_chain
     )
@@ -7679,6 +7690,28 @@ def test_expired_bulk_cancel_closes_nothing_when_one_coin_was_spent(
         offer_manager,
         "_coin_spent_on_chain",
         lambda coin_id: coin_id.removeprefix("0x") == cohort.source_coin_ids[-1],
+    )
+    monkeypatch.setattr(
+        offer_reconciliation, "_derive_sage_bulk_cancel_context", lambda *_a, **_k: None
+    )
+    assert cohort.manager.reconcile_submitted_cancels_only(wait=False) == -1
+    assert _last_phases(operations) == ["FINALIZED"] * 3
+
+
+@pytest.mark.parametrize("node_time", [TX_EXPIRES_AT - 60, None])
+def test_expired_bulk_cancel_waits_for_a_full_node_that_is_behind(
+    isolated_database, monkeypatch, node_time
+):
+    """A lagging node still says "unspent" about a cancel that confirmed.
+
+    Live 2026-12-17: Coinset ran about ten minutes behind and reported four
+    cancelled coins as unspent.
+    """
+    cohort, operations = _submit_bulk_cancel_with_tx_expiry(
+        monkeypatch, seed="bulk-tx-lag"
+    )
+    _stub_active_evidence(
+        monkeypatch, observed_at_unix=TX_EXPIRY_SETTLED_AT, node_time=node_time
     )
     monkeypatch.setattr(
         offer_reconciliation, "_derive_sage_bulk_cancel_context", lambda *_a, **_k: None
