@@ -111,3 +111,19 @@ def test_cancel_offer_without_expiry_is_unchanged(sage, monkeypatch):
     result = sage.cancel_offer(TRADE, fee_mojos=0)
     assert result["outcome"] == CANCEL_SUBMITTED_UNCONFIRMED
     assert "_catalyst_transaction_expires_at" not in result
+
+
+@pytest.mark.parametrize("expires_at", [1_800_000_000, None])
+def test_bulk_cancel_reports_the_shared_transaction_expiry(
+    sage, monkeypatch, expires_at
+):
+    built = {"success": True, "transaction_id": "1" * 64}
+    monkeypatch.setattr(sage, "_require_signing_capability", lambda: True)
+    monkeypatch.setattr(sage, "_sage_post", lambda *_a, **_k: dict(built))
+    monkeypatch.setattr(sage, "cancel_transaction_expires_at", lambda _r: expires_at)
+    trades = [TRADE, "b" * 64]
+    results = sage.cancel_offers_batch(trades, fee_mojos=0)
+    assert results.pop("_catalyst_transaction_expires_at", None) == expires_at
+    assert set(results) == set(trades)
+    for result in results.values():
+        assert result["outcome"] == CANCEL_SUBMITTED_UNCONFIRMED

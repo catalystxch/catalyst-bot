@@ -6605,6 +6605,7 @@ def _submit_v2_sage_bulk_cohort(
     pool_coin_amount: int,
     submitted_transaction_id: str,
     seed: str,
+    transaction_expires_at=None,
 ):
     trade_ids = [f"{0x100 + index:064x}" for index in range(member_count)]
     source_coin_ids = [f"{0x1000 + index:064x}" for index in range(member_count)]
@@ -6651,7 +6652,10 @@ def _submit_v2_sage_bulk_cohort(
             raw_response={"success": True, "transaction_id": submitted_transaction_id},
             transaction_id=submitted_transaction_id,
         )
-        return {trade_id: dict(shared) for trade_id in selected_trade_ids}
+        results = {trade_id: dict(shared) for trade_id in selected_trade_ids}
+        if transaction_expires_at is not None:
+            results["_catalyst_transaction_expires_at"] = transaction_expires_at
+        return results
 
     _stub_cancel_continuation_authority(
         monkeypatch,
@@ -7569,3 +7573,136 @@ def test_cancel_without_recorded_expiry_keeps_blocking_while_active(
     assert releases == []
     assert database.get_runtime_safety_latch()["state"] == "tripped"
     assert len(database.get_offer_operation_events(OPERATION_ID)) == 2
+
+
+def _submit_bulk_cancel_with_tx_expiry(monkeypatch, *, seed, expires_at=TX_EXPIRES_AT):
+    cohort = _submit_v2_sage_bulk_cohort(
+        monkeypatch,
+        member_count=3,
+        pool_coin_count=3,
+        pool_coin_amount=500_000_000,
+        submitted_transaction_id="1" * 64,
+        seed=seed,
+        transaction_expires_at=expires_at,
+    )
+    assert set(cohort.submitted) == set(cohort.trade_ids)
+    operations = [f"cancel:{trade_id}" for trade_id in cohort.trade_ids]
+    return cohort, operations
+
+
+def _last_phases(operations):
+    return [
+        database.get_offer_operation_events(operation)[-1]["phase"]
+        for operation in operations
+    ]
+
+
+def test_submitted_bulk_cancel_journals_its_expiry_on_every_member(
+    isolated_database, monkeypatch
+):
+    cohort, operations = _submit_bulk_cancel_with_tx_expiry(monkeypatch, seed="bulk-tx")
+    for trade_id, operation in zip(cohort.trade_ids, operations):
+        finalized = database.get_offer_operation_events(operation)[-1]
+        evidence = json.loads(finalized["evidence_json"])
+        assert evidence["transaction_expires_at"] == TX_EXPIRES_AT
+        projection = cohort.manager._read_existing_cancel_result(
+            cohort.manager._canonical_cancel_intent(trade_id)
+        )
+        assert projection.result["outcome"] == CANCEL_SUBMITTED_UNCONFIRMED
+
+
+def test_expired_bulk_cancel_frees_every_offer_for_a_retry(
+    isolated_database, monkeypatch
+):
+    cohort, operations = _submit_bulk_cancel_with_tx_expiry(
+        monkeypatch, seed="bulk-tx-settle"
+    )
+    releases = _stub_active_evidence(monkeypatch, observed_at_unix=TX_EXPIRY_SETTLED_AT)
+
+    assert cohort.manager.reconcile_submitted_cancels_only(wait=False) == 0
+
+    assert releases == [(1, operations)]
+    assert len(cohort.batch_effects) == 1  # settling never sends a cancel
+    assert database.get_unresolved_offer_operation_blockers() == []
+    assert database.get_runtime_safety_latch()["state"] == "resolved"
+    assert {
+        row["trade_id"] for row in database.get_retryable_failed_offer_cancels()
+    } == set(cohort.trade_ids)
+    for trade_id, operation in zip(cohort.trade_ids, operations):
+        closed = database.get_offer_operation_events(operation)[-1]
+        assert closed["phase"] == "RECONCILED"
+        assert closed["outcome"] == CANCEL_FAILED
+        assert closed["reason_code"] == "CANCEL_TRANSACTION_EXPIRED"
+        assert database.get_offer(trade_id)["lifecycle_state"] == "open"
+        existing = cohort.manager._existing_cancel_result(
+            cohort.manager._canonical_cancel_intent(trade_id)
+        )
+        assert existing["outcome"] == CANCEL_FAILED
+
+
+@pytest.mark.parametrize(
+    "seed,expires_at,observed_at,spent",
+    [
+        ("early", TX_EXPIRES_AT, TX_EXPIRY_SETTLED_AT - 1, False),
+        ("spent", TX_EXPIRES_AT, TX_EXPIRY_SETTLED_AT, True),
+        ("unknown", TX_EXPIRES_AT, TX_EXPIRY_SETTLED_AT, None),
+        ("no-expiry", None, TX_EXPIRY_SETTLED_AT, False),
+    ],
+)
+def test_bulk_cancel_keeps_blocking_without_full_proof(
+    isolated_database, monkeypatch, seed, expires_at, observed_at, spent
+):
+    cohort, operations = _submit_bulk_cancel_with_tx_expiry(
+        monkeypatch, seed=f"bulk-tx-{seed}", expires_at=expires_at
+    )
+    releases = _stub_active_evidence(
+        monkeypatch, observed_at_unix=observed_at, spent_on_chain=spent
+    )
+    monkeypatch.setattr(
+        offer_reconciliation, "_derive_sage_bulk_cancel_context", lambda *_a, **_k: None
+    )
+    assert cohort.manager.reconcile_submitted_cancels_only(wait=False) == -1
+    assert releases == []
+    assert _last_phases(operations) == ["FINALIZED"] * 3
+    assert database.get_runtime_safety_latch()["state"] == "tripped"
+
+
+def test_expired_bulk_cancel_closes_nothing_when_one_coin_was_spent(
+    isolated_database, monkeypatch
+):
+    """The bundle is atomic, so one spent coin puts the whole expiry in doubt."""
+    cohort, operations = _submit_bulk_cancel_with_tx_expiry(
+        monkeypatch, seed="bulk-tx-mixed"
+    )
+    _stub_active_evidence(monkeypatch, observed_at_unix=TX_EXPIRY_SETTLED_AT)
+    monkeypatch.setattr(
+        offer_manager,
+        "_coin_spent_on_chain",
+        lambda coin_id: coin_id.removeprefix("0x") == cohort.source_coin_ids[-1],
+    )
+    monkeypatch.setattr(
+        offer_reconciliation, "_derive_sage_bulk_cancel_context", lambda *_a, **_k: None
+    )
+    assert cohort.manager.reconcile_submitted_cancels_only(wait=False) == -1
+    assert _last_phases(operations) == ["FINALIZED"] * 3
+
+
+def test_expired_coin_prep_cancel_stays_held(isolated_database, monkeypatch):
+    """Coin Prep's protected fee hold has no release path for an expiry."""
+    cohort, operations = _submit_bulk_cancel_with_tx_expiry(
+        monkeypatch, seed="bulk-tx-prep"
+    )
+    monkeypatch.setattr(
+        database, "_has_coin_prep_cancellation_fee", lambda *_args: True
+    )
+    intent = database.get_offer_intent_by_trade_id(cohort.trade_ids[0])
+    result = database.resolve_cancel_transaction_expired(
+        operations[0],
+        observed_at_unix=TX_EXPIRY_SETTLED_AT,
+        active_proof={
+            **_active_proof(intent["intent_id"]),
+            "trade_id": cohort.trade_ids[0],
+        },
+    )
+    assert result == {"resolved": False, "reason": "coin_prep_cancel_not_supported"}
+    assert _last_phases(operations) == ["FINALIZED"] * 3

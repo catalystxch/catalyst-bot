@@ -8316,11 +8316,20 @@ class OfferManager:
             type(raw_results) is dict
             and raw_results.get("_catalyst_effect_attempted") is True
         )
+        transaction_expires_at = (
+            raw_results.get("_catalyst_transaction_expires_at")
+            if type(raw_results) is dict
+            else None
+        )
         raw_members = (
             {
                 key: value
                 for key, value in raw_results.items()
-                if key != "_catalyst_effect_attempted"
+                if key
+                not in {
+                    "_catalyst_effect_attempted",
+                    "_catalyst_transaction_expires_at",
+                }
             }
             if type(raw_results) is dict
             else {}
@@ -8347,6 +8356,14 @@ class OfferManager:
             )
         self._offer_cancel_crash_boundary("after_response", representative)
 
+        expiry_evidence = {}
+        if (
+            type(transaction_expires_at) is int
+            and transaction_expires_at > 0
+            and shared_result["outcome"]
+            in {CANCEL_SUBMITTED_UNCONFIRMED, CANCEL_UNKNOWN}
+        ):
+            expiry_evidence["transaction_expires_at"] = transaction_expires_at
         requests = []
         for intent, attempt, member_id in members:
             journal = member_authorities[intent.trade_id][1]
@@ -8366,6 +8383,7 @@ class OfferManager:
                         "member_id": member_id,
                         "effect_attempted": effect_attempted,
                         "cancel_result": shared_result,
+                        **expiry_evidence,
                     },
                 }
             )
@@ -9935,6 +9953,12 @@ class OfferManager:
         )
         if relay_resolution is not None:
             return relay_resolution
+        if OfferManager._close_expired_bulk_cancel(
+            exact_manifest, blocking_operation_ids
+        ):
+            return OfferManager._release_settled_cancel_latch(
+                generation, blocking_operation_ids
+            )
 
         # The bot loop checks once per cycle (wait=False): it re-checks every
         # cycle anyway, and blocking up to CANCEL_MAX_WAIT_SECS per call made
@@ -10181,7 +10205,7 @@ class OfferManager:
                     )
                 ):
                     return OfferManager._release_settled_cancel_latch(
-                        generation, intent.operation_id
+                        generation, [intent.operation_id]
                     )
                 terminal_outcomes = {
                     offer_reconciliation.CANCELLED_PROVEN,
@@ -10252,7 +10276,7 @@ class OfferManager:
                         and reconciled.get("applied") is True
                     ):
                         return OfferManager._release_settled_cancel_latch(
-                            generation, intent.operation_id
+                            generation, [intent.operation_id]
                         )
             except Exception:
                 # Read-only evidence can be briefly incomplete while Sage is
@@ -10265,13 +10289,15 @@ class OfferManager:
             time.sleep(min(poll_interval, remaining))
 
     @staticmethod
-    def _release_settled_cancel_latch(generation: int, operation_id: str) -> bool:
-        """Release the runtime latch after this cancel's blocker was proven."""
+    def _release_settled_cancel_latch(
+        generation: int, operation_ids: List[str]
+    ) -> bool:
+        """Release the runtime latch after these cancels' blockers were proven."""
 
         runtime = mutation_gate.current_runtime()
         if runtime is None:
             return False
-        released = runtime.release_resolved(generation, [operation_id])
+        released = runtime.release_resolved(generation, operation_ids)
         if released.get("released") is True:
             return True
         # The transactional proof may have resolved the durable latch itself.
@@ -10294,6 +10320,92 @@ class OfferManager:
         )
 
     @staticmethod
+    def _cancel_expiry_elapsed(operation_id: str, observed_at: Any) -> bool:
+        """Is this cancel's journalled transaction expiry safely in the past?"""
+
+        observed = datetime.fromisoformat(
+            str(observed_at).strip().replace("Z", "+00:00")
+        )
+        events = database.get_offer_operation_events(operation_id)
+        expires_at = json.loads(events[-1]["evidence_json"]).get(
+            "transaction_expires_at"
+        )
+        return bool(
+            observed.tzinfo is not None
+            and type(expires_at) is int
+            and observed.timestamp()
+            >= expires_at + database.CANCEL_TRANSACTION_EXPIRY_MARGIN_SECONDS
+        )
+
+    @staticmethod
+    def _cancel_inputs_unspent_on_chain(intent_id: str) -> bool:
+        """Ask a full node whether every coin of this offer is still unspent.
+
+        Sage can miss a confirmed cancel and keep calling the offer active
+        (live 2026-12-10). No answer counts as no, which leaves the cancel
+        blocking where stale_cancel_guard can resync Sage.
+        """
+
+        coin_ids = json.loads(
+            database.get_offer_intent(intent_id)["selected_coin_ids_json"]
+        )
+        return bool(coin_ids) and all(
+            _coin_spent_on_chain(coin_id) is False for coin_id in coin_ids
+        )
+
+    @staticmethod
+    def _close_expired_bulk_cancel(manifest: dict, operation_ids: list[str]) -> bool:
+        """Close a bulk cancel whose shared Sage 0.14 transaction expired.
+
+        Checks every blocking member before closing any: the bundle is atomic,
+        so one spent coin or one offer that is not active puts the expiry in
+        doubt and leaves them all to the ordinary proof path.
+        """
+
+        import offer_reconciliation
+
+        try:
+            observed_at = offer_reconciliation._clock_utc()
+            if not all(
+                OfferManager._cancel_expiry_elapsed(operation_id, observed_at)
+                for operation_id in operation_ids
+            ):
+                return False
+            members = {row["operation_id"]: row for row in manifest["members"]}
+            proven = []
+            for operation_id in operation_ids:
+                member = members[operation_id]
+                intent_row = database.get_offer_intent(member["intent_id"])
+                classification = offer_reconciliation.classify_terminal_evidence(
+                    intent_row,
+                    offer_reconciliation.load_authoritative_evidence(intent_row),
+                    cancel_context=None,
+                    now=observed_at,
+                )
+                if classification.get(
+                    "classification"
+                ) != offer_reconciliation.ACTIVE_PROVEN or not (
+                    OfferManager._cancel_inputs_unspent_on_chain(member["intent_id"])
+                ):
+                    return False
+                intent = _CanonicalOfferCancelIntent(
+                    trade_id=member["trade_id"],
+                    intent_id=member["intent_id"],
+                    operation_id=operation_id,
+                )
+                proven.append((intent, classification))
+        except Exception:
+            return False
+        return all(
+            [
+                OfferManager._close_expired_cancel_transaction(
+                    intent, classification, observed_at
+                )
+                for intent, classification in proven
+            ]
+        )
+
+    @staticmethod
     def _close_expired_cancel_transaction(
         intent: _CanonicalOfferCancelIntent,
         classification: dict,
@@ -10311,28 +10423,9 @@ class OfferManager:
             observed = datetime.fromisoformat(
                 str(observed_at).strip().replace("Z", "+00:00")
             )
-            if observed.tzinfo is None:
-                return False
-            events = database.get_offer_operation_events(intent.operation_id)
-            expires_at = json.loads(events[-1]["evidence_json"]).get(
-                "transaction_expires_at"
-            )
-            if (
-                type(expires_at) is not int
-                or observed.timestamp()
-                < expires_at + database.CANCEL_TRANSACTION_EXPIRY_MARGIN_SECONDS
-            ):
-                return False
-            # Sage can miss a confirmed cancel and keep calling the offer
-            # active (live 2026-12-10), so ask a full node as well. No answer
-            # or any spent coin leaves the cancel blocking, where
-            # stale_cancel_guard can resync Sage.
-            coin_ids = json.loads(
-                database.get_offer_intent(intent.intent_id)["selected_coin_ids_json"]
-            )
-            if not coin_ids or not all(
-                _coin_spent_on_chain(coin_id) is False for coin_id in coin_ids
-            ):
+            if not OfferManager._cancel_expiry_elapsed(
+                intent.operation_id, observed_at
+            ) or not OfferManager._cancel_inputs_unspent_on_chain(intent.intent_id):
                 return False
             resolved = database.resolve_cancel_transaction_expired(
                 intent.operation_id,

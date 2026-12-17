@@ -25564,6 +25564,16 @@ def resolve_cancel_superseded_by_terminal(operation_id: str) -> Dict[str, Any]:
 CANCEL_TRANSACTION_EXPIRY_MARGIN_SECONDS = 600
 
 
+def _has_coin_prep_cancellation_fee(conn: sqlite3.Connection, cohort_id: Any) -> bool:
+    return (
+        conn.execute(
+            "SELECT 1 FROM approved_fee_reservations WHERE operation_id=?",
+            (_coin_prep_cancellation_fee_operation_id({"cohort_id": cohort_id}),),
+        ).fetchone()
+        is not None
+    )
+
+
 def resolve_cancel_transaction_expired(
     operation_id: str,
     *,
@@ -25581,8 +25591,12 @@ def resolve_cancel_transaction_expired(
     inputs are unspent (Sage can miss a confirmed cancel and keep calling the
     offer active), the cancel provably had no effect: record
     RECONCILED/CANCEL_FAILED (non-blocking) so the ordinary retry path can
-    cancel again, and resolve only this cancel's latch blocker.  Single
-    cancels only; database proof only, in one transaction.
+    cancel again, and resolve only this cancel's latch blocker.
+
+    A bulk member closes on the same proof: its bundle is atomic, so this
+    member's unspent coin shows the whole bundle never confirmed.  Coin Prep's
+    protected cancels stay blocked, because their fee hold can only be released
+    by a relay rejection.  Database proof only, in one transaction.
     """
 
     op = _required_stability_text(operation_id, "cancel operation_id")
@@ -25612,10 +25626,11 @@ def resolve_cancel_transaction_expired(
         prepared, finalized = events[-2], events[-1]
         prepared_evidence = json.loads(prepared["evidence_json"])
         finalized_evidence = json.loads(finalized["evidence_json"])
-        if "cohort_size" in prepared_evidence:
-            # A shared bulk transaction needs every member proven together.
+        if "cohort_size" in prepared_evidence and _has_coin_prep_cancellation_fee(
+            conn, prepared_evidence.get("cohort_id")
+        ):
             conn.commit()
-            return {"resolved": False, "reason": "cohort_cancel_not_supported"}
+            return {"resolved": False, "reason": "coin_prep_cancel_not_supported"}
         expires_at = finalized_evidence.get("transaction_expires_at")
         if type(expires_at) is not int or expires_at <= 0:
             conn.commit()

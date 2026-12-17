@@ -6133,6 +6133,20 @@ def cancel_offers_batch(
             typed = normalize_cancel_response(result, method="bulk_rpc")
         return {trade_id: dict(typed) for trade_id in unique_trade_ids}
 
+    def _submitted_members(result):
+        members = _for_every_member(
+            normalize_cancel_response(result, method="bulk_rpc")
+        )
+        expires_at = cancel_transaction_expires_at(result)
+        if expires_at is not None and members[unique_trade_ids[0]]["outcome"] in {
+            CANCEL_SUBMITTED_UNCONFIRMED,
+            CANCEL_UNKNOWN,
+        }:
+            # One bound for the one shared transaction. OfferManager strips
+            # it and journals it on every member.
+            members["_catalyst_transaction_expires_at"] = expires_at
+        return members
+
     def _unsigned_refusal():
         return {
             "success": False,
@@ -6279,9 +6293,7 @@ def cancel_offers_batch(
                 _identity_recheck=_identity_recheck,
                 _track_pending_identity=True,
             )
-            return _for_every_member(
-                normalize_cancel_response(result, method="bulk_rpc")
-            )
+            return _submitted_members(result)
         result = _sage_post(
             "cancel_offers",
             payload,
@@ -6350,7 +6362,7 @@ def cancel_offers_batch(
             _identity_recheck=_identity_recheck,
             _track_pending_identity=True,
         )
-        return _for_every_member(normalize_cancel_response(result, method="bulk_rpc"))
+        return _submitted_members(result)
     except mutation_gate.MutationBlocked:
         raise
     except SageHTTPError as exc:
