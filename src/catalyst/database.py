@@ -25577,7 +25577,9 @@ def resolve_cancel_transaction_expired(
     offer stays active with its coins locked.  Given the journalled bound,
     an observation at least the margin past it, and the caller's Task 9
     ACTIVE_PROVEN classification for this exact intent (inputs owned,
-    unspent, still linked), the cancel provably had no effect: record
+    unspent, still linked), plus an independent full-node reading that those
+    inputs are unspent (Sage can miss a confirmed cancel and keep calling the
+    offer active), the cancel provably had no effect: record
     RECONCILED/CANCEL_FAILED (non-blocking) so the ordinary retry path can
     cancel again, and resolve only this cancel's latch blocker.  Single
     cancels only; database proof only, in one transaction.
@@ -25632,6 +25634,7 @@ def resolve_cancel_transaction_expired(
             or active_proof.get("classification") != "ACTIVE_PROVEN"
             or active_proof.get("intent_id") != intent_id
             or active_proof.get("trade_id") != trade_id
+            or active_proof.get("inputs_unspent_on_chain") is not True
             or intent is None
             or intent["lifecycle_state"] == "terminal"
             or "cancel:" + str(intent["sage_trade_id"]) != op
@@ -25660,6 +25663,7 @@ def resolve_cancel_transaction_expired(
                 "margin_seconds": CANCEL_TRANSACTION_EXPIRY_MARGIN_SECONDS,
                 "observed_at_unix": observed,
                 "active_classification": "ACTIVE_PROVEN",
+                "inputs_unspent_on_chain": True,
                 "active_reason_code": (
                     reason_code if type(reason_code) is str else None
                 ),

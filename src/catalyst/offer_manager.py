@@ -518,6 +518,14 @@ def mojos_to_cat(mojos: int, decimals: int) -> Decimal:
 # ---------------------------------------------------------------------------
 # Offer Manager
 # ---------------------------------------------------------------------------
+def _coin_spent_on_chain(coin_id: str) -> Optional[bool]:
+    """Full-node reading of one coin: spent, unspent, or None if unknown."""
+
+    from coinset_client import CoinsetClient
+
+    return CoinsetClient().verify_coin_spent_on_chain(coin_id)
+
+
 class OfferManager:
     """Manages the full lifecycle of market-making offers.
 
@@ -10305,6 +10313,27 @@ class OfferManager:
             )
             if observed.tzinfo is None:
                 return False
+            events = database.get_offer_operation_events(intent.operation_id)
+            expires_at = json.loads(events[-1]["evidence_json"]).get(
+                "transaction_expires_at"
+            )
+            if (
+                type(expires_at) is not int
+                or observed.timestamp()
+                < expires_at + database.CANCEL_TRANSACTION_EXPIRY_MARGIN_SECONDS
+            ):
+                return False
+            # Sage can miss a confirmed cancel and keep calling the offer
+            # active (live 2026-12-10), so ask a full node as well. No answer
+            # or any spent coin leaves the cancel blocking, where
+            # stale_cancel_guard can resync Sage.
+            coin_ids = json.loads(
+                database.get_offer_intent(intent.intent_id)["selected_coin_ids_json"]
+            )
+            if not coin_ids or not all(
+                _coin_spent_on_chain(coin_id) is False for coin_id in coin_ids
+            ):
+                return False
             resolved = database.resolve_cancel_transaction_expired(
                 intent.operation_id,
                 observed_at_unix=int(observed.timestamp()),
@@ -10313,6 +10342,7 @@ class OfferManager:
                     "reason_code": classification.get("reason_code"),
                     "intent_id": intent.intent_id,
                     "trade_id": intent.trade_id,
+                    "inputs_unspent_on_chain": True,
                 },
             )
         except Exception:

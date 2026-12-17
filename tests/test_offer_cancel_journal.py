@@ -7202,10 +7202,16 @@ def _active_proof(intent_id: str) -> dict:
         "reason_code": "AUTHORITATIVE_ACTIVE_PROOF",
         "intent_id": intent_id,
         "trade_id": TRADE_ID,
+        "inputs_unspent_on_chain": True,
     }
 
 
-def _stub_active_evidence(monkeypatch, *, observed_at_unix, classification=None):
+def _stub_active_evidence(
+    monkeypatch, *, observed_at_unix, classification=None, spent_on_chain=False
+):
+    monkeypatch.setattr(
+        offer_manager, "_coin_spent_on_chain", lambda _coin_id: spent_on_chain
+    )
     monkeypatch.setattr(offer_manager.cfg, "CANCEL_MAX_WAIT_SECS", 0)
     monkeypatch.setattr(
         offer_reconciliation, "load_authoritative_evidence", lambda _i: {"w": 1}
@@ -7407,6 +7413,7 @@ def test_expired_cancel_resolver_closes_the_cancel_once(isolated_database, monke
         "margin_seconds": database.CANCEL_TRANSACTION_EXPIRY_MARGIN_SECONDS,
         "observed_at_unix": TX_EXPIRY_SETTLED_AT,
         "active_classification": "ACTIVE_PROVEN",
+        "inputs_unspent_on_chain": True,
         "active_reason_code": "AUTHORITATIVE_ACTIVE_PROOF",
     }
     assert database.get_runtime_safety_latch()["state"] == "resolved"
@@ -7509,6 +7516,43 @@ def test_expired_cancel_settles_then_the_retry_cancels_again(
     # The second attempt has no recorded expiry, so it is never closed here.
     assert ctx.manager.retry_failed_cancels(wait=False) == -1
     assert ctx.effects == [TRADE_ID, TRADE_ID]
+
+
+@pytest.mark.parametrize("spent_on_chain", [True, None])
+def test_expired_cancel_is_not_resent_when_the_chain_disagrees_with_sage(
+    isolated_database, monkeypatch, spent_on_chain
+):
+    """Sage can miss a confirmed cancel and still call the offer active."""
+    ctx = _submit_cancel_with_tx_expiry(
+        monkeypatch, expires_at=TX_EXPIRES_AT, seed="tx-stale-sage"
+    )
+    releases = _stub_active_evidence(
+        monkeypatch,
+        observed_at_unix=TX_EXPIRY_SETTLED_AT,
+        spent_on_chain=spent_on_chain,
+    )
+    assert ctx.manager.retry_failed_cancels(wait=False) == -1
+    assert ctx.effects == [TRADE_ID]
+    assert releases == []
+    assert database.get_runtime_safety_latch()["state"] == "tripped"
+    # Still a submitted cancel, so the missed-cancel guard can resync Sage.
+    assert [
+        row["outcome"] for row in database.get_unresolved_offer_operation_blockers()
+    ] == [CANCEL_SUBMITTED_UNCONFIRMED]
+
+
+def test_expired_cancel_resolver_requires_chain_proof(isolated_database, monkeypatch):
+    ctx = _submit_cancel_with_tx_expiry(
+        monkeypatch, expires_at=TX_EXPIRES_AT, seed="tx-no-chain"
+    )
+    proof = _active_proof(ctx.intent_id)
+    del proof["inputs_unspent_on_chain"]
+    assert (
+        database.resolve_cancel_transaction_expired(
+            OPERATION_ID, observed_at_unix=TX_EXPIRY_SETTLED_AT, active_proof=proof
+        )["resolved"]
+        is False
+    )
 
 
 def test_cancel_without_recorded_expiry_keeps_blocking_while_active(
