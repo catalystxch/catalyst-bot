@@ -47,7 +47,9 @@ _preload_running = False
 # PID of the Sage process CATalyst itself launched (None if Sage was opened
 # by the user). Used by sage_restart on platforms without image-name kill.
 _launched_sage_pid: Optional[int] = None
-MIN_SUPPORTED_SAGE_VERSION = "0.12.9"
+# 0.14.0 moved the active wallet to get_wallet and gave cancels a one-hour
+# expiry. bot_gui.html carries the same value (a test keeps them equal).
+MIN_SUPPORTED_SAGE_VERSION = "0.14.0"
 
 # Fingerprint selection state
 _selected_fingerprint: Optional[str] = None
@@ -132,18 +134,18 @@ def _load_current_sage_version() -> str:
 def get_sage_version_requirement() -> Dict:
     """Return the installed Sage version and whether it meets the minimum."""
     installed_version = _load_current_sage_version()
+    # An unreadable version compares as equal, so it must not reach the check.
+    readable = _parse_sage_version(installed_version) is not None
     requirement = {
-        "installed_version": installed_version if installed_version else "unknown",
+        "installed_version": installed_version if readable else "unknown",
         "minimum_required_version": MIN_SUPPORTED_SAGE_VERSION,
         "supported": False,
         "reason": "",
     }
 
     if (
-        compare_sage_versions(
-            requirement["installed_version"], MIN_SUPPORTED_SAGE_VERSION
-        )
-        >= 0
+        readable
+        and compare_sage_versions(installed_version, MIN_SUPPORTED_SAGE_VERSION) >= 0
     ):
         requirement["supported"] = True
         return requirement
@@ -151,13 +153,12 @@ def get_sage_version_requirement() -> Dict:
     if requirement["installed_version"] == "unknown":
         requirement["reason"] = (
             f"Could not verify Sage version. This bot requires Sage v{MIN_SUPPORTED_SAGE_VERSION} "
-            "or later because that build includes the coin selection fixes."
+            "or later. Check that Sage is open, then try again."
         )
     else:
         requirement["reason"] = (
             f"Sage v{requirement['installed_version']} is too old. This bot requires "
-            f"Sage v{MIN_SUPPORTED_SAGE_VERSION} or later because earlier versions do not "
-            "include the coin selection fixes."
+            f"Sage v{MIN_SUPPORTED_SAGE_VERSION} or later. Update Sage, then try again."
         )
     return requirement
 

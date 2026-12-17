@@ -192,7 +192,7 @@ toxicity guard can react before the next normal cycle.
 - Windows 10/11 (64-bit) or Linux for packaged releases.
 - macOS can run from source from the GitHub repository, but packaged macOS
   releases are not currently published.
-- [Sage wallet](https://sagewallet.net/) installed with RPC enabled
+- [Sage wallet](https://sagewallet.net/) 0.14.0 or later, with RPC enabled
   (Settings -> Advanced -> Enable RPC).
 - XCH for fees and inventory, plus the CAT token you want to trade.
 - Python 3.12 if running from source. Packaged releases have no external Python

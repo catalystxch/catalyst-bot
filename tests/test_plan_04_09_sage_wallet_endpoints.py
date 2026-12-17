@@ -318,6 +318,28 @@ class TestSageStartupStatus(_FlaskBase):
         self.assertEqual(body["sage_version"], "0.12.10")
         self.assertNotIn("raw backend status", str(body))
 
+    def test_unread_version_only_blocks_once_startup_is_blocked(self):
+        """While Sage is still opening its version is unknown, not too old."""
+        gate = {
+            "supported": False,
+            "installed_version": "unknown",
+            "minimum_required_version": "0.14.0",
+        }
+        for phase, blocked in (("launching", None), ("version_blocked", False)):
+            with (
+                self.subTest(phase),
+                patch(
+                    "chia_node.get_startup_status",
+                    return_value={"phase": phase, "wallet_type": "sage"},
+                ),
+                patch("sage_node.get_sage_version_requirement", return_value=gate),
+            ):
+                body = self._get(
+                    "/api/sage/startup-status", environ_base=self._LOOPBACK
+                ).get_json()
+                self.assertEqual(body["phase"], phase)
+                self.assertIs(body["sage_version_supported"], blocked)
+
 
 # ---------------------------------------------------------------------------
 # 4. GET /api/sage/fingerprints
