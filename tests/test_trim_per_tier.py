@@ -10,7 +10,6 @@ from decimal import Decimal
 import pytest
 
 import offer_manager
-from offer_manager import OfferManager
 
 TIERS = ("INNER", "MID", "OUTER", "EXTREME")
 
@@ -35,7 +34,7 @@ def manager(monkeypatch):
             monkeypatch.setattr(
                 offer_manager.cfg, f"{side}_{tier}_TIER_COUNT", count, raising=False
             )
-    m = OfferManager.__new__(OfferManager)
+    m = offer_manager.OfferManager.__new__(offer_manager.OfferManager)
     m._bot_cancelled_ids = set()
     m._advance_pending_refresh_lineage = lambda *_a, **_k: None
     m.cancelled = []
