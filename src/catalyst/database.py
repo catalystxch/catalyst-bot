@@ -29224,9 +29224,21 @@ def commit_offer_reconciliation(
                 "merged": "merged" in raw,
             }
         )
+    # A merged return coin may stand for several inputs; every row naming it
+    # must then be merged and agree on its asset and amount.
+    rows_by_return: dict[str, list[dict[str, Any]]] = {}
+    for row in safe_rebindings:
+        rows_by_return.setdefault(row["return_bare"], []).append(row)
     if len({row["input_bare"] for row in safe_rebindings}) != len(
         safe_rebindings
-    ) or len({row["return_bare"] for row in safe_rebindings}) != len(safe_rebindings):
+    ) or any(
+        len(rows) > 1
+        and (
+            not all(row["merged"] for row in rows)
+            or len({(row["asset_id"], row["amount"]) for row in rows}) != 1
+        )
+        for rows in rows_by_return.values()
+    ):
         raise ValueError("coin_rebindings contain duplicate identities")
     if safe_classification == "CANCELLED_PROVEN" and not safe_rebindings:
         raise ValueError("proven cancellation requires exact returned coins")
