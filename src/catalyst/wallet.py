@@ -968,9 +968,9 @@ def wallet_mutation_count(result) -> int:
     return result if type(result) is int and result >= 0 else 0
 
 
-def _expected_identity_authority() -> (
-    tuple[mutation_gate.WalletIdentityBinding, object]
-):
+def _expected_identity_authority() -> tuple[
+    mutation_gate.WalletIdentityBinding, object
+]:
     """Return the frozen binding and adapter selected at authority acquisition."""
 
     candidate_adapter = _wallet_adapter
