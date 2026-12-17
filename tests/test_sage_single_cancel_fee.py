@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 import offer_manager
+import super_log
 import wallet
 import wallet_sage
 from cancel_outcomes import CANCEL_SUBMITTED_UNCONFIRMED
@@ -79,13 +80,22 @@ def test_payload_is_unchanged_without_options(sage):
         {"summary": {}, "coin_spends": [{"coin": {}}]},
     ],
 )
-def test_a_refused_or_implausible_build_falls_back_to_a_plain_cancel(sage, first):
+def test_a_refused_or_implausible_build_falls_back_to_a_plain_cancel(
+    sage, first, monkeypatch
+):
     """Building has no wallet effect, so a plain rebuild is always safe."""
+    logged = []
+    monkeypatch.setattr(
+        super_log, "slog", lambda *args, **kwargs: logged.append((args, kwargs))
+    )
     sage.replies.extend([first, _built("1000")])
     result = wallet_sage.cancel_offer(TRADE, fee_mojos=1000, **OPTIONS)
     assert result["outcome"] == CANCEL_SUBMITTED_UNCONFIRMED
     assert sage.calls[1] == {"offer_id": TRADE, "fee": "1000", "auto_submit": False}
     assert sage.calls[2:] == [("submitted", "1000")]
+    assert [(args[0], kwargs["level"]) for args, kwargs in logged] == [
+        ("WALLET", "warn")
+    ]
 
 
 def _manager(monkeypatch, *, enabled=True, kind="sage", fee=1000, coin=FEE_COIN):

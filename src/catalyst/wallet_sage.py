@@ -5117,9 +5117,13 @@ def cancel_offer(
             if not _single_cancel_fee_is_plausible(
                 result, resolved_fee, int(fee_per_cost or 1)
             ):
-                _console(
-                    "  [Sage] cost-priced cancel not usable - using the plain fee",
-                    flush=True,
+                from super_log import slog
+
+                slog(
+                    "WALLET",
+                    "Cost-priced cancel not usable; using the plain fee",
+                    {"offer_id": payload["offer_id"], "fee_mojos": resolved_fee},
+                    level="warn",
                 )
                 result = None
         if result is None:
