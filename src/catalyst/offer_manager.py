@@ -9589,6 +9589,28 @@ class OfferManager:
                 return int(getattr(cfg, "MAX_ACTIVE_BUY_OFFERS", 25) or 25)
             return int(getattr(cfg, "MAX_ACTIVE_SELL_OFFERS", 25) or 25)
 
+        def _tier_caps(side: str) -> dict:
+            """Per-tier counts, or {} when tiers are off or unreadable.
+
+            An all-zero or unreadable ladder never trims per tier: that
+            would cancel every tiered offer on a config read failure.
+            """
+            if not getattr(cfg, "TIER_ENABLED", True):
+                return {}
+            prefix = "BUY" if side == "buy" else "SELL"
+            try:
+                caps = {
+                    tier: int(
+                        getattr(cfg, f"{prefix}_{tier.upper()}_TIER_COUNT", 0) or 0
+                    )
+                    for tier in ("inner", "mid", "outer", "extreme")
+                }
+            except (TypeError, ValueError):
+                return {}
+            if sum(caps.values()) <= 0 or min(caps.values()) < 0:
+                return {}
+            return caps
+
         max_buy = _ladder_cap("buy")
         max_sell = _ladder_cap("sell")
 
@@ -9668,9 +9690,12 @@ class OfferManager:
             _pending = self._bot_cancelled_ids
             open_offers = [o for o in open_offers if o.get("trade_id") not in _pending]
 
-            excess = len(open_offers) - cap
-            if excess <= 0:
-                continue
+            tier_of = {
+                o.get("trade_id"): (o.get("tier") or "").lower()
+                for o in _db_open
+                if o.get("trade_id")
+            }
+            tier_caps = _tier_caps(side)
 
             # Fee coin dedication (via FeeCoinPool) eliminates the
             # MEMPOOL_CONFLICT risk that previously required a per-cycle cap.
@@ -9686,10 +9711,29 @@ class OfferManager:
                 except Exception:
                     return Decimal("0")
 
-            # Sort furthest-from-mid first; those carry the least
-            # market-making value, so they're the safest to drop.
-            sorted_offers = sorted(open_offers, key=_distance_from_mid, reverse=True)
-            to_cancel = sorted_offers[:excess]
+            # Each tier keeps its own count first (live 2026-12-17: a smaller
+            # ladder left 30 inner buys and no outer or extreme), then the
+            # side total caps whatever is left.  Within a group, drop the
+            # offers furthest from mid: they carry the least market-making
+            # value.
+            to_cancel = []
+            for tier, tier_cap in tier_caps.items():
+                group = [
+                    o
+                    for o in open_offers
+                    if ((o.get("tier") or "").lower() or tier_of.get(o.get("trade_id")))
+                    == tier
+                ]
+                over = len(group) - tier_cap
+                if over > 0:
+                    group.sort(key=_distance_from_mid, reverse=True)
+                    to_cancel.extend(group[:over])
+            chosen = {id(o) for o in to_cancel}
+            remaining = [o for o in open_offers if id(o) not in chosen]
+            excess = len(remaining) - cap
+            if excess > 0:
+                remaining.sort(key=_distance_from_mid, reverse=True)
+                to_cancel.extend(remaining[:excess])
             cancel_ids = [o.get("trade_id") for o in to_cancel if o.get("trade_id")]
 
             if not cancel_ids:
@@ -9698,8 +9742,9 @@ class OfferManager:
             log_event(
                 "info",
                 "trim_excess_offers",
-                f"Trim pass: {side} open={len(open_offers)} > cap={cap}, "
-                f"cancelling {len(cancel_ids)} furthest-from-mid offer(s)",
+                f"Trim pass: {side} open={len(open_offers)} (cap={cap}, tiers="
+                f"{tier_caps or 'off'}), cancelling {len(cancel_ids)} "
+                "furthest-from-mid offer(s) over their tier or side cap",
             )
 
             try:
