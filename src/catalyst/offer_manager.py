@@ -9711,22 +9711,60 @@ class OfferManager:
                 except Exception:
                     return Decimal("0")
 
+            # An offer's ladder slot decides its tier, so offers placed under
+            # an older layout can sit in slots that now belong to another
+            # tier, or past the end of a smaller ladder.
+            total_slots = int(getattr(cfg, f"MAX_ACTIVE_{side.upper()}_OFFERS", 0) or 0)
+            try:
+                slot_of = (
+                    database.get_open_offer_slots(asset_id=cfg.CAT_ASSET_ID, side=side)
+                    if total_slots > 0
+                    else {}
+                )
+            except Exception as e:
+                log_event(
+                    "warning",
+                    "trim_slots_unavailable",
+                    f"Trim {side}: ladder slots unreadable, using tier counts "
+                    f"only: {e}",
+                )
+                slot_of = {}
+
+            def _tier_label(o):
+                own = (o.get("tier") or "").lower()
+                return own or tier_of.get(o.get("trade_id")) or ""
+
+            def _slot_tier(o):
+                """Tier that owns this offer's slot; "" past the end, None unknown."""
+                slot = slot_of.get(o.get("trade_id"))
+                if slot is None:
+                    return None
+                if slot >= total_slots:
+                    return ""
+                return self._classify_tier(slot, total_slots, side=side)
+
+            def _misplaced(o):
+                owner = _slot_tier(o)
+                return owner is not None and owner != _tier_label(o)
+
+            # A slot past the end makes the planner refuse the whole side.
+            to_cancel = [o for o in open_offers if _slot_tier(o) == ""]
+            chosen = {id(o) for o in to_cancel}
+            open_offers = [o for o in open_offers if id(o) not in chosen]
+
             # Each tier keeps its own count first (live 2026-12-17: a smaller
             # ladder left 30 inner buys and no outer or extreme), then the
-            # side total caps whatever is left.  Within a group, drop the
-            # offers furthest from mid: they carry the least market-making
-            # value.
-            to_cancel = []
+            # side total caps whatever is left.  Within a group, drop offers
+            # in another tier's slot first, then those furthest from mid:
+            # they carry the least market-making value.
             for tier, tier_cap in tier_caps.items():
-                group = [
-                    o
-                    for o in open_offers
-                    if ((o.get("tier") or "").lower() or tier_of.get(o.get("trade_id")))
-                    == tier
-                ]
+                group = [o for o in open_offers if _tier_label(o) == tier]
                 over = len(group) - tier_cap
                 if over > 0:
-                    group.sort(key=_distance_from_mid, reverse=True)
+                    group.sort(
+                        key=lambda o: (_misplaced(o), _distance_from_mid(o)),
+                        reverse=True,
+                    )
                     to_cancel.extend(group[:over])
             chosen = {id(o) for o in to_cancel}
             remaining = [o for o in open_offers if id(o) not in chosen]
@@ -9734,6 +9772,18 @@ class OfferManager:
             if excess > 0:
                 remaining.sort(key=_distance_from_mid, reverse=True)
                 to_cancel.extend(remaining[:excess])
+                remaining = remaining[excess:]
+            if tier_caps:
+                to_cancel.extend(
+                    self._offers_blocking_short_tiers(
+                        remaining,
+                        side=side,
+                        total_slots=total_slots,
+                        slot_of=slot_of,
+                        tier_label=_tier_label,
+                        slot_tier=_slot_tier,
+                    )
+                )
             cancel_ids = [o.get("trade_id") for o in to_cancel if o.get("trade_id")]
 
             if not cancel_ids:
@@ -9744,7 +9794,8 @@ class OfferManager:
                 "trim_excess_offers",
                 f"Trim pass: {side} open={len(open_offers)} (cap={cap}, tiers="
                 f"{tier_caps or 'off'}), cancelling {len(cancel_ids)} "
-                "furthest-from-mid offer(s) over their tier or side cap",
+                "offer(s) over their tier or side cap or holding another "
+                "tier's slot",
             )
 
             try:
@@ -9752,6 +9803,14 @@ class OfferManager:
                     cancel_ids, reason="trim_excess", skip_confirmation=True
                 )
                 total_trimmed += len(cancel_ids)
+            except mutation_gate.MutationBlocked as e:
+                # Usually the other side's cancel, just submitted, awaiting
+                # its on-chain proof. This side is trimmed on a later cycle.
+                log_event(
+                    "info",
+                    "trim_deferred",
+                    f"Trim {side} deferred: wallet changes are paused ({e})",
+                )
             except Exception as e:
                 log_event(
                     "error",
@@ -9760,6 +9819,43 @@ class OfferManager:
                 )
 
         return total_trimmed
+
+    def _offers_blocking_short_tiers(
+        self, offers, *, side, total_slots, slot_of, tier_label, slot_tier
+    ) -> list:
+        """Pick offers that hold a slot a short tier needs.
+
+        After the ladder shape changes, an offer keeps the slot it was placed
+        in. Live 2026-12-17: mid buys in slots 30-44 kept outer and extreme
+        empty, because every slot those tiers own was taken.
+
+        Only an offer whose own tier differs from its slot's tier is picked,
+        and only while that slot's tier is short with no free slot left. New
+        offers always match their slot, so this cannot repeat on a ladder it
+        has already corrected.
+        """
+        owned: Dict[str, int] = {}
+        for slot in range(total_slots):
+            tier = self._classify_tier(slot, total_slots, side=side)
+            owned[tier] = owned.get(tier, 0) + 1
+
+        kept = list(offers)
+        picked = []
+        while True:
+            blocker = None
+            for tier, slots in owned.items():
+                live = sum(1 for o in kept if tier_label(o) == tier)
+                held = [o for o in kept if slot_tier(o) == tier]
+                taken = len({slot_of[o.get("trade_id")] for o in held})
+                if slots - live <= slots - taken:
+                    continue  # Enough free slots for what the tier is missing.
+                blocker = next((o for o in held if tier_label(o) != tier), None)
+                if blocker is not None:
+                    break
+            if blocker is None:
+                return picked
+            kept = [o for o in kept if o is not blocker]
+            picked.append(blocker)
 
     # -------------------------------------------------------------------
     # Retry failed cancels (V1 parity: retry_failed_cancels)

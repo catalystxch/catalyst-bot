@@ -31369,6 +31369,39 @@ def get_open_offer_slot_prices(*, asset_id: str, side: str) -> Dict[int, Decimal
     return prices
 
 
+def get_open_offer_slots(*, asset_id: str, side: str) -> Dict[str, int]:
+    """Return ``{trade_id: ladder slot}`` for this side's open offers."""
+
+    safe_asset_id = _required_stability_text(asset_id, "asset_id")
+    safe_side = _required_stability_text(side, "side").lower()
+    if safe_side not in {"buy", "sell"}:
+        raise ValueError("side must be buy or sell")
+    prefix = f"ladder:{safe_asset_id}:{safe_side}:"
+    conn = _stability_read_only_connection()
+    try:
+        rows = conn.execute(
+            """
+            SELECT offer.trade_id AS trade_id, intent.slot_key AS slot_key
+            FROM offer_intents AS intent
+            JOIN offers AS offer ON offer.trade_id = intent.sage_trade_id
+            WHERE intent.asset_id=? AND intent.side=?
+              AND intent.slot_key IS NOT NULL
+              AND intent.lifecycle_state IN ('created', 'visible')
+              AND offer.status='open'
+            """,
+            (safe_asset_id, safe_side),
+        ).fetchall()
+    finally:
+        conn.close()
+    slots: Dict[str, int] = {}
+    for row in rows:
+        slot_key = str(row["slot_key"] or "")
+        suffix = slot_key[len(prefix) :]
+        if slot_key.startswith(prefix) and suffix.isdigit():
+            slots[str(row["trade_id"])] = int(suffix)
+    return slots
+
+
 def select_offer_creation_generation(*, slot_key: str) -> Dict[str, Any]:
     """Select the durable generation owned by the current runtime lease.
 

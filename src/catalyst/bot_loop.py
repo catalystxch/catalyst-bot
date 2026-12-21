@@ -700,6 +700,7 @@ class BotLoop:
         self._state_lock = threading.Lock()
         self._probe_lock = threading.Lock()  # Protects _probe_state multi-key updates
         self._ladder_threads: list = []  # Track active ladder-creation threads
+        self._no_free_slot_logged: set = set()  # Sides already reported as full
         self._sniper_threads: list = []
         self._graceful_cancel_thread = None
 
@@ -15764,6 +15765,7 @@ class BotLoop:
         _parallel_results = {"buy": [], "sell": []}
         _parallel_mid = {"buy": mid_price, "sell": mid_price}
         _recovery_anchor_drift_refill_sides = set()
+        _no_free_slot_sides = set()
 
         def _create_side(side, needed, spread):
             """Create a ladder for one side (runs in a thread)."""
@@ -15894,17 +15896,33 @@ class BotLoop:
                 cat_asset_id=cfg.CAT_ASSET_ID,
                 live_offer_ids=_live_ids,
             )[:needed]
+            if not slot_sequence:
+                # No slot is free, so there is nothing to create yet. Passing
+                # an empty plan on made create_ladder use slots 0..n, which
+                # were all taken (live 2026-12-17: 7,060 failed creates).
+                _no_free_slot_sides.add(side)
+                if side not in self._no_free_slot_logged:
+                    self._no_free_slot_logged.add(side)
+                    log_event(
+                        "info",
+                        "create_no_free_slot",
+                        f"{side} is short {needed} offer(s) but has no free "
+                        "ladder slot; waiting for one to open",
+                        data={"side": side, "needed": int(needed)},
+                    )
+                return
+            self._no_free_slot_logged.discard(side)
             if not self._enter_runtime_effect_phase("create"):
                 return
             offers = self.offer_manager.create_ladder(
                 ladder_mid_price,
                 side,
-                num_offers=len(slot_sequence) or needed,
+                num_offers=len(slot_sequence),
                 spread_fraction=spread,
                 risk_manager=self.risk_manager,
                 total_slots=total_slots,
                 coin_ids_enabled=cfg.COIN_IDS_ENABLED,
-                slot_sequence=slot_sequence or None,
+                slot_sequence=slot_sequence,
                 price_cap=price_cap,
                 price_floor=price_floor,
                 interpolate_refill_prices=side
@@ -16158,7 +16176,7 @@ class BotLoop:
                     "offers remain live to rebalance before rebuilding this side",
                     data={"sides": sorted(attempted_sides)},
                 )
-            else:
+            elif not attempted_sides.issubset(_no_free_slot_sides):
                 self._mark_recovery_create_stall()
 
         if created_any:
