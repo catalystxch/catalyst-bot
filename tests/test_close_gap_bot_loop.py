@@ -590,6 +590,55 @@ def test_off_side_already_at_the_edge_is_forgotten_without_a_requote(monkeypatch
     assert close_gap.load_state(ASSET).last_priced == {"buy": None, "sell": None}
 
 
+def _live_inner(monkeypatch, buy, sell):
+    rows = [
+        {"side": side, "tier": "inner", "price_xch": str(price)}
+        for side, prices in (("buy", buy), ("sell", sell))
+        for price in prices
+    ]
+    monkeypatch.setattr(bot_loop, "get_open_offers", lambda cat_asset_id=None: rows)
+
+
+def test_return_is_forgotten_when_the_live_inner_tier_is_already_at_the_edge(
+    monkeypatch,
+):
+    """Live 2026-12-22: the tightened offers had expired and the restart built
+    a new ladder at the edge, but a return requote stayed due for all of it."""
+    _tightened_then(monkeypatch, "stop")
+    buy_edge, sell_edge = _edges()
+    _live_inner(monkeypatch, [buy_edge], [sell_edge])
+    loop = _loop(monkeypatch)
+
+    assert loop._close_gap_cycle(_confidence(), now=NOW)["requote_sides"] == []
+    loop._handle_close_gap_requotes(D("0.0001"), {"b1"}, {"s1"})
+
+    assert loop.offer_manager.requotes == []
+    assert not close_gap.return_pending(close_gap.load_state(ASSET))
+
+
+def test_return_stays_owed_while_any_live_inner_offer_is_still_tightened(monkeypatch):
+    buy, _sell = _tightened_then(monkeypatch, "stop")
+    buy_edge, sell_edge = _edges()
+    _live_inner(monkeypatch, [buy_edge, buy], [sell_edge])
+    loop = _loop(monkeypatch)
+
+    assert loop._close_gap_cycle(_confidence(), now=NOW)["requote_sides"] == ["buy"]
+    saved = close_gap.load_state(ASSET)
+    assert saved.last_priced["buy"] is not None
+    assert saved.last_priced["sell"] is None
+
+
+def test_return_stays_owed_while_no_live_inner_offer_is_known(monkeypatch):
+    _tightened_then(monkeypatch, "stop")
+    _live_inner(monkeypatch, [], [])
+    loop = _loop(monkeypatch)
+
+    assert loop._close_gap_cycle(_confidence(), now=NOW)["requote_sides"] == [
+        "buy",
+        "sell",
+    ]
+
+
 def test_restart_at_zero_requotes_tightened_inner_back_to_the_edge(monkeypatch):
     _tightened_then(monkeypatch, "start")
     loop = _loop(monkeypatch)

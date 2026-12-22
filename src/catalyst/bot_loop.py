@@ -4340,7 +4340,9 @@ class BotLoop:
 
         A side whose last price differs from the current normal edge by at
         least the requote step gets one inner-only requote back to the edge;
-        a side already within the step is simply forgotten.
+        a side already within the step is simply forgotten. So is a side
+        whose live inner offers all sit at the edge: the tightened ones
+        expired or filled, and requoting their replacements only costs fees.
         """
         none = {"buy": None, "sell": None}
         self._close_gap_targets = dict(none)
@@ -4360,10 +4362,13 @@ class BotLoop:
             return result
         new = state
         sides = []
+        live = self._close_gap_live_inner_prices()
         for side, edge in (("buy", edges[0]), ("sell", edges[1])):
             if state.last_priced.get(side) is None:
                 continue
-            if not self._close_gap_moved_enough(state, side, edge, edge):
+            if not self._close_gap_moved_enough(
+                state, side, edge, edge
+            ) or self._close_gap_live_at_target(live[side], edge, side):
                 priced = dict(new.last_priced)
                 priced[side] = None
                 new = _dataclass_replace(new, last_priced=priced)
