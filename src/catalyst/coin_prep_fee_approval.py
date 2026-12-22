@@ -624,7 +624,11 @@ def preview_coin_prep_fees(request_options: dict) -> dict:
         request_options=context["request_options"],
         execution_context=freeze_execution_context(context),
     )
-    return {**result, "dispatch_authorized": False}
+    return {
+        **result,
+        "sizing_price": context.get("sizing_price"),
+        "dispatch_authorized": False,
+    }
 
 
 def approve_coin_prep_fees(
