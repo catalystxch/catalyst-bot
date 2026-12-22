@@ -11948,6 +11948,7 @@
                         <span class="label">Estimate source</span><span class="value" id="cpFeeSource">--</span>
                         <span class="label">Evidence</span><span class="value" id="cpFeeEvidence">--</span>
                     </div>
+                    <div class="coin-prep-fee-note" id="cpFeeSizingPrice"></div>
                     <div class="coin-prep-fee-note" id="cpFeeStages"></div>
                     <div class="coin-prep-fee-note" id="cpFeeNetwork"></div>
                     <div class="coin-prep-fee-cap" id="cpFeeCapRow" style="display:none;">
@@ -36687,6 +36688,15 @@ function closeCtgErrorModal() {
             }
         }
 
+        function coinPrepSizingPriceNotice(sizing) {
+            if (sizing?.source !== 'saved') return '';
+            const minutes = Math.max(0, Math.floor((Date.now() - Date.parse(sizing.saved_at)) / 60000));
+            const age = !Number.isFinite(minutes) ? 'recently'
+                : minutes === 0 ? 'less than a minute ago'
+                : `${minutes} minute${minutes === 1 ? '' : 's'} ago`;
+            return `No live two-sided price is available, so sell coins are sized with the saved price of ${sizing.price_xch} XCH, saved ${age}. The price itself may be older. If the market has moved, sell coins could be the wrong size and need preparing again.`;
+        }
+
         function renderCoinPrepFeePreview(preview) {
             _coinPrepFeePreview = preview;
             if (_coinPrepFeeAgeTimer !== null) clearInterval(_coinPrepFeeAgeTimer);
@@ -36756,6 +36766,7 @@ function closeCtgErrorModal() {
                 networkLines.push(`${String(stage?.stage_id || 'stage').replace(/_/g, ' ')}: ${sync}; ${absent ? 'congestion data unavailable' : metrics.join(', ')}`);
             }
             setCoinPrepFeeText('cpFeeNetwork', networkLines.join(' · '));
+            setCoinPrepFeeText('cpFeeSizingPrice', coinPrepSizingPriceNotice(preview.sizing_price));
             setCoinPrepFeeText('cpFeeStatus', preview.funded
                 ? 'Review the current estimate and choose the cumulative maximum network fee you approve, including prior spent/held fees and protected cancellation.'
                 : 'The wallet does not have enough selectable XCH fee funding for this estimate.');
@@ -36768,6 +36779,7 @@ function closeCtgErrorModal() {
 
         function showCoinPrepFeeUnavailable(reason, providerFailures = [], reasonDetail = '') {
             _coinPrepFeePreview = null;
+            setCoinPrepFeeText('cpFeeSizingPrice', '');
             if (_coinPrepFeeAgeTimer !== null) clearInterval(_coinPrepFeeAgeTimer);
             _coinPrepFeeAgeTimer = null;
             const panel = document.getElementById('cpFeePanel');
@@ -36794,9 +36806,10 @@ function closeCtgErrorModal() {
                 .filter(item => Object.prototype.hasOwnProperty.call(labels, item?.source))
                 .map(item => `${labels[item.source]}: ${Object.prototype.hasOwnProperty.call(reasons, item.reason) ? reasons[item.reason] : 'unavailable'}`);
             const detail = diagnostics.length ? ` ${diagnostics.join('; ')}.` : '';
-            // Funding refusals are about the wallet, not the fee provider:
-            // say what is short instead of "refresh when ready".
+            // These refusals are not about the fee provider: say what is
+            // missing instead of "refresh when ready".
             const fundingHelp = {
+                FEE_PREP_PRICE_UNAVAILABLE: 'Coin Prep needs a price to size your sell coins, but no live two-sided price is available for this token and no trusted price was saved in the last 15 minutes. Run Smart Settings again and save, then refresh this estimate. If Smart Settings cannot find a price either, wait until the token has both buy and sell offers.',
                 FEE_PREP_PRINCIPAL_UNFUNDED: 'Not enough unlocked coins to build this plan. Coin Prep can only split coins that are not locked in open offers. If your open offers already use prepared coins, skip Coin Prep and resume them; otherwise cancel the open offers first.',
                 FEE_PREP_FUNDING_INSUFFICIENT: 'Not enough unlocked XCH left over to pay the network fee for this plan. Free some XCH (for example by cancelling open offers) or reduce the plan, then refresh.',
             };
@@ -36824,6 +36837,7 @@ function closeCtgErrorModal() {
             if (details) details.style.display = 'none';
             if (capRow) capRow.style.display = 'none';
             if (refresh) refresh.disabled = true;
+            setCoinPrepFeeText('cpFeeSizingPrice', '');
             setCoinPrepFeeText('cpFeeStatus', 'Requesting a current network estimate…');
             setCoinPrepFeeLaunchEnabled(false);
             try {

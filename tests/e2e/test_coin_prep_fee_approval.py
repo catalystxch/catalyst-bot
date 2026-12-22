@@ -362,6 +362,48 @@ def test_unavailable_fee_quote_blocks_approval_and_launch(page):
     expect(page.locator("#cpConfirmBtn")).to_be_disabled()
 
 
+def test_missing_price_explains_how_to_unblock_the_review(page):
+    _open_gui(page)
+    page.evaluate("showCoinPrepFeeUnavailable('FEE_PREP_PRICE_UNAVAILABLE')")
+    status = page.locator("#cpFeeStatus")
+    expect(status).to_contain_text("FEE_PREP_PRICE_UNAVAILABLE")
+    expect(status).to_contain_text("no live two-sided price")
+    expect(status).to_contain_text("Run Smart Settings again")
+    expect(page.locator("#cpConfirmBtn")).to_be_disabled()
+
+
+def test_saved_sizing_price_is_disclosed_with_its_save_time(page):
+    _open_gui(page)
+    text = page.evaluate(
+        """preview => {
+            const saved = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+            renderCoinPrepFeePreview({...preview, sizing_price: {
+                source: 'saved', price_xch: '0.00006093', saved_at: saved}});
+            return document.getElementById('cpFeeSizingPrice').textContent;
+        }""",
+        _preview(),
+    )
+    assert "saved price of 0.00006093 XCH" in text
+    assert "saved 5 minutes ago" in text
+    assert "price itself may be older" in text
+
+    page.evaluate("showCoinPrepFeeUnavailable('FEE_ESTIMATE_UNAVAILABLE')")
+    expect(page.locator("#cpFeeSizingPrice")).to_have_text("")
+
+
+def test_live_sizing_price_shows_no_saved_price_notice(page):
+    _open_gui(page)
+    text = page.evaluate(
+        """preview => {
+            renderCoinPrepFeePreview({...preview, sizing_price: {
+                source: 'live', price_xch: '0.01', saved_at: null}});
+            return document.getElementById('cpFeeSizingPrice').textContent;
+        }""",
+        _preview(),
+    )
+    assert text == ""
+
+
 def test_provider_outage_discloses_sources_and_reasons_without_enabling_approval(page):
     _open_gui(page)
     unavailable = {

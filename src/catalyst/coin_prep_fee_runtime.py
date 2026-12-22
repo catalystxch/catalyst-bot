@@ -9,8 +9,8 @@ and HTTP/native integration follow this boundary.
 import os
 import re
 import json
-from datetime import datetime, timezone
-from decimal import Decimal
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 
 from coin_prep_batch_plan import CoinSnapshot, SelectableCoin
 from config import cfg
@@ -21,6 +21,7 @@ import wallet
 
 _PAGE_SIZE = 500
 _MAX_COIN_PAGES = 20
+_SAVED_PRICE_MAX_AGE = timedelta(minutes=15)
 _CONTEXT_KEYS = (
     "WALLET_TYPE",
     "CAT_WALLET_ID",
@@ -330,6 +331,43 @@ def read_fee_wallet_snapshot() -> dict:
     }
 
 
+def _saved_sizing_price(asset_id: str) -> dict | None:
+    """Return the token's latest trusted price if it was saved recently.
+
+    Smart Settings and the bot save this with their market confidence. Reading
+    it never fetches a price or advances trading state. Only the newest record
+    counts: a RED result is never bypassed by an older good one. ``saved_at`` is
+    when the price was saved; a held price can itself be older than that.
+    """
+    saved = database.get_latest_market_confidence_snapshot(asset_id)
+    if saved is None or saved["state"] not in ("GREEN", "AMBER"):
+        return None
+    try:
+        age = datetime.now(timezone.utc) - datetime.fromisoformat(saved["derived_at"])
+        price = Decimal(saved["trusted_midpoint"])
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+    if not timedelta(0) <= age <= _SAVED_PRICE_MAX_AGE:
+        return None
+    if not price.is_finite() or price <= 0:
+        return None
+    return {
+        "source": "saved",
+        "price_xch": format(price, "f"),
+        "saved_at": saved["derived_at"],
+    }
+
+
+def _sizing_price(asset_id: str) -> dict | None:
+    """Prefer the live two-sided quote, then a recently saved trusted price."""
+    import api_server
+
+    live = api_server._get_readonly_mid_price_str()
+    if live is not None:
+        return {"source": "live", "price_xch": live, "saved_at": None}
+    return _saved_sizing_price(asset_id)
+
+
 def _campaign_is_stopped_for_fee_recovery(campaign: object) -> bool:
     """Recognize explicit and policy-materialized Bootstrap stop states."""
 
@@ -358,7 +396,6 @@ def read_fee_economic_snapshot(request_options: dict) -> dict:
     config, identity = context["configuration"], context["identity"]
     from blueprints.coin_prep import _active_bootstrap_coin_prep_context
     from tx_fees import get_fee_pool_plan
-    import api_server
 
     validate_fee_pool_configuration(config)
     fee_pool = get_fee_pool_plan()
@@ -466,6 +503,7 @@ def read_fee_economic_snapshot(request_options: dict) -> dict:
             "recovery_only": True,
         }
     campaign = None
+    sizing_price = None
     if bootstrap is not None:
         campaign = bootstrap["campaign"]
         if (
@@ -492,13 +530,16 @@ def read_fee_economic_snapshot(request_options: dict) -> dict:
     else:
         if "bootstrap_campaign_id" in options:
             raise ValueError("FEE_PREP_CAMPAIGN_UNAVAILABLE")
+        sizing_price = _sizing_price(identity["asset_id"])
         recipe = build_standard_prep_economics(
             configuration=config,
             fee_pool=fee_pool,
-            live_price=api_server._get_readonly_mid_price_str(),
+            live_price=sizing_price["price_xch"] if sizing_price else None,
             coin_multiplier=options["coin_multiplier"],
             target_seconds=options["target_seconds"],
         )
+        if recipe["worker_args"]["cat_target"] == 0:
+            sizing_price = None  # Only sell coins are sized from the price.
     if config != _configuration() or fee_pool != get_fee_pool_plan():
         raise ValueError("FEE_WALLET_CONTEXT_CHANGED")
     try:
@@ -515,6 +556,7 @@ def read_fee_economic_snapshot(request_options: dict) -> dict:
     return {
         **context,
         "recipe": recipe,
+        "sizing_price": sizing_price,
         "campaign": campaign,
         "recovery_only": bool(
             type(bootstrap) is dict and bootstrap.get("recovery_only") is True
