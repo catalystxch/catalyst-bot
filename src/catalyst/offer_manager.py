@@ -32,6 +32,7 @@ from liquidity_side import bootstrap_side_enabled
 from ladder_sizing import (
     classify_slot_tier,
     ladder_price_for_slot,
+    normalize_tier_counts,
     thin_market_slot_price,
 )
 from database import (
@@ -9561,9 +9562,9 @@ class OfferManager:
         Returns: total number of offers asked to cancel (across both sides).
         """
 
-        # SINGLE SOURCE OF TRUTH: cap comes from the sum of tier counts in
-        # the live ladder settings, not a separate MAX_ACTIVE_* key. This
-        # ensures trim never fights the ladder the user asked for.
+        # The cap starts as the sum of tier counts in the live ladder
+        # settings, and rises to the side's offer limit when that is higher
+        # (below), so trim never fights the ladder the planner builds.
         def _ladder_cap(side: str) -> int:
             try:
                 if side == "buy":
@@ -9696,6 +9697,15 @@ class OfferManager:
                 if o.get("trade_id")
             }
             tier_caps = _tier_caps(side)
+            total_slots = int(getattr(cfg, f"MAX_ACTIVE_{side.upper()}_OFFERS", 0) or 0)
+            if total_slots > cap:
+                # The planner fills every slot up to the offer limit, putting
+                # slots beyond the tier counts into extreme.  Capping at the
+                # tier counts cancelled those offers and the planner placed
+                # them again, every cycle.
+                cap = total_slots
+                if tier_caps:
+                    tier_caps = normalize_tier_counts(total_slots, tier_caps)
 
             # Fee coin dedication (via FeeCoinPool) eliminates the
             # MEMPOOL_CONFLICT risk that previously required a per-cycle cap.
@@ -9714,7 +9724,6 @@ class OfferManager:
             # An offer's ladder slot decides its tier, so offers placed under
             # an older layout can sit in slots that now belong to another
             # tier, or past the end of a smaller ladder.
-            total_slots = int(getattr(cfg, f"MAX_ACTIVE_{side.upper()}_OFFERS", 0) or 0)
             try:
                 slot_of = (
                     database.get_open_offer_slots(asset_id=cfg.CAT_ASSET_ID, side=side)
