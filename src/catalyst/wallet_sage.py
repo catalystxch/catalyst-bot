@@ -1154,6 +1154,7 @@ session = None
 _TLS_VERIFY = False
 
 # --- Direct HTTPS connection (bypasses requests/urllib3 SSL quirks) ---
+import selectors
 import ssl
 import http.client
 import json as _json
@@ -1435,6 +1436,23 @@ def reload_connection_settings() -> None:
     _init_last_attempt = 0.0
 
 
+def _sage_socket_dropped(sock) -> bool:
+    """Has Sage closed this idle connection?
+
+    Nothing is owed to us between requests, so a readable idle socket means
+    the other end closed it. Wallet actions are never replayed, so sending one
+    on a dead connection would fail it even though Sage is running.
+    """
+    if not callable(getattr(sock, "fileno", None)):
+        return False
+    try:
+        with selectors.DefaultSelector() as selector:
+            selector.register(sock, selectors.EVENT_READ)
+            return bool(selector.select(timeout=0))
+    except (OSError, ValueError):
+        return True
+
+
 def _get_sage_connection(timeout: int = 10):
     """Get or create a thread-local HTTPS connection to Sage.
 
@@ -1446,8 +1464,10 @@ def _get_sage_connection(timeout: int = 10):
         try:
             sock = getattr(conn, "sock", None)
             if sock is not None:
-                conn.timeout = timeout
-                return conn
+                if not _sage_socket_dropped(sock):
+                    conn.timeout = timeout
+                    return conn
+                conn.close()
         except Exception:
             pass
 
