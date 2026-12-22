@@ -121,3 +121,152 @@ def test_sells_are_trimmed_per_tier_too(monkeypatch, manager):
     # Sells above mid: the highest prices are furthest.
     assert "sell-inner-29" in manager.cancelled
     assert "sell-inner-0" not in manager.cancelled
+
+
+# --- Slots left over from an older, larger ladder ---------------------------
+#
+# Live 2026-12-17: every slot from 0 to 49 was held by an offer placed under
+# the 100-offer layout.  Cancelling only the surplus kept 15 mid buys in slots
+# 30-44, which now belong to outer and extreme, so those tiers stayed empty.
+
+
+class _Book:
+    """Open offers with ladder slots, driven by the real trim and planner."""
+
+    def __init__(self, monkeypatch, manager, total=50):
+        self.rows, self.total, self.manager = [], total, manager
+        self.serial = 0
+        monkeypatch.setattr(offer_manager.cfg, "MAX_ACTIVE_BUY_OFFERS", total)
+        monkeypatch.setattr(offer_manager.cfg, "MAX_ACTIVE_SELL_OFFERS", total)
+        monkeypatch.setattr(offer_manager, "get_open_offers", self._open)
+        monkeypatch.setattr(
+            offer_manager.database,
+            "get_active_offer_slot_keys",
+            lambda asset_id, side: [
+                f"ladder:{asset_id}:{side}:{r['slot']}" for r in self._open(side)
+            ],
+            raising=False,
+        )
+        monkeypatch.setattr(
+            offer_manager.database,
+            "get_open_offer_slots",
+            lambda asset_id, side: {r["trade_id"]: r["slot"] for r in self._open(side)},
+            raising=False,
+        )
+        manager.is_slot_suspended = lambda *_a: False
+
+    def _open(self, side=None, **_k):
+        return [r for r in self.rows if r["side"] == side]
+
+    def add(self, side, tier, slots):
+        for slot in slots:
+            self.serial += 1
+            step = Decimal(slot + 1) / 1000
+            self.rows.append(
+                {
+                    "trade_id": f"{side}-{self.serial}",
+                    "side": side,
+                    "tier": tier,
+                    "slot": slot,
+                    "price_xch": str(1 - step if side == "buy" else 1 + step),
+                }
+            )
+
+    def trim(self):
+        self.manager.cancelled.clear()
+        wallet = {
+            side: [
+                {"trade_id": r["trade_id"], "price_xch": r["price_xch"]}
+                for r in self._open(side)
+            ]
+            for side in ("buy", "sell")
+        }
+        count = self.manager.trim_excess_offers(
+            Decimal("1"), wallet_buys=wallet["buy"], wallet_sells=wallet["sell"]
+        )
+        gone = set(self.manager.cancelled)
+        self.rows = [r for r in self.rows if r["trade_id"] not in gone]
+        return count
+
+    def refill(self, side, limit=5):
+        slots = self.manager.get_replenishment_slots(
+            side, self.total, cat_asset_id="asset"
+        )[:limit]
+        for slot in slots:
+            tier = self.manager._classify_tier(slot, self.total, side=side)
+            self.add(side, tier, [slot])
+        return len(slots)
+
+    def shape(self, side):
+        tiers = [r["tier"] for r in self._open(side)]
+        return tuple(tiers.count(t.lower()) for t in TIERS)
+
+
+def test_old_layout_reaches_the_configured_shape_then_stops_cancelling(
+    monkeypatch, manager
+):
+    book = _Book(monkeypatch, manager)
+    book.add("buy", "inner", range(0, 30))
+    book.add("buy", "mid", range(30, 50))
+    book.add("sell", "inner", range(0, 30))
+    book.add("sell", "mid", range(30, 34))
+    book.add("sell", "outer", range(34, 43))
+    book.add("sell", "extreme", range(43, 50))
+
+    first = book.trim()
+    later = 0
+    for _ in range(12):
+        book.refill("buy")
+        book.refill("sell")
+        later += book.trim()
+
+    assert book.shape("buy") == (15, 15, 13, 7)
+    assert book.shape("sell") == (15, 15, 13, 7)
+    assert first == 54  # 35 buys and 19 sells: only offers in the wrong slot
+    assert later == 0
+
+
+def test_slots_past_the_end_of_a_smaller_ladder_are_released(monkeypatch, manager):
+    """One such slot makes the planner refuse the whole side."""
+    book = _Book(monkeypatch, manager)
+    book.add("buy", "outer", [60, 61])
+
+    assert book.trim() == 2
+    assert book.refill("buy") == 5
+
+
+def test_a_misplaced_offer_that_blocks_nothing_is_kept(monkeypatch, manager):
+    book = _Book(monkeypatch, manager)
+    book.add("buy", "inner", range(0, 15))
+    book.add("buy", "mid", [30])  # A swapped pair: neither tier is short of slots.
+    book.add("buy", "outer", [16, *range(31, 43)])
+
+    assert book.trim() == 0
+
+
+def test_unreadable_slots_fall_back_to_tier_counts(monkeypatch, manager):
+    book = _Book(monkeypatch, manager)
+    book.add("buy", "inner", range(0, 16))
+
+    def unreadable(**_k):
+        raise RuntimeError("database busy")
+
+    monkeypatch.setattr(offer_manager.database, "get_open_offer_slots", unreadable)
+
+    assert book.trim() == 1
+
+
+def test_a_closed_gate_defers_the_trim_without_an_error(monkeypatch, manager):
+    """The first side's cancel closes the gate until it is proven."""
+    logged = []
+    monkeypatch.setattr(
+        offer_manager, "log_event", lambda level, name, *_a, **_k: logged.append(level)
+    )
+
+    def refuse(*_a, **_k):
+        raise offer_manager.mutation_gate.MutationBlocked("WAITING")
+
+    manager.cancel_offers = refuse
+
+    assert _trim(monkeypatch, manager, _offers("buy", "inner", 16, Decimal("0.9"))) == 0
+    assert "error" not in logged

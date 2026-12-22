@@ -1944,3 +1944,8 @@ def test_open_offer_slot_prices_reads_live_slots(isolated_database):
 
     assert prices == {0: Decimal("0.0000460"), 1: Decimal("0.0000458")}
     assert database.get_open_offer_slot_prices(asset_id=asset, side="sell") == {}
+    assert database.get_open_offer_slots(asset_id=asset, side="buy") == {
+        _sha("trade:slot-0"): 0,
+        _sha("trade:slot-1"): 1,
+    }
+    assert database.get_open_offer_slots(asset_id=asset, side="sell") == {}

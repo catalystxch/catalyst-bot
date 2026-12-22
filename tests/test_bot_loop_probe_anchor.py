@@ -1442,6 +1442,22 @@ class ProbeAnchorTests(unittest.TestCase):
             Decimal("1.18") / Decimal("1.03"),
         )
 
+    def test_no_free_ladder_slot_means_no_create_attempt(self):
+        # Live 2026-12-17: an empty plan fell back to slots 0..n, which were
+        # all taken, so 7,060 creates failed overnight and the bot reported a
+        # stalled wallet every few hours.
+        loop = bot_loop.BotLoop()
+        loop.offer_manager.get_replenishment_slots = lambda *_a, **_k: []
+
+        with patch.object(bot_loop, "log_event") as logged:
+            loop._create_offers_if_needed(Decimal("1.10"), 0, 0)
+            loop._create_offers_if_needed(Decimal("1.10"), 0, 0)
+
+        self.assertEqual(loop.offer_manager.create_calls, [])
+        self.assertFalse(loop._recovery_state.get("cycle_create_stalled"))
+        waits = [c for c in logged.call_args_list if c.args[1] == "create_no_free_slot"]
+        self.assertEqual(len(waits), 2)  # once per side, not once per cycle
+
     def test_create_offers_if_needed_passes_probe_boundaries(self):
         loop = bot_loop.BotLoop()
         loop._probe_state.update(
