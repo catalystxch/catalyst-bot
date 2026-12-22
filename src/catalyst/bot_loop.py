@@ -16342,7 +16342,7 @@ class BotLoop:
 
                 base_ratio = float(getattr(cfg, "COIN_MAX_SIZE_RATIO", 1.5) or 1.5)
                 fallback_ratio = float(
-                    getattr(cfg, "COIN_OVERSIZE_FALLBACK_RATIO", 2.0) or 2.0
+                    getattr(cfg, "COIN_OVERSIZE_FALLBACK_RATIO", 2.5) or 2.5
                 )
                 if get_oversized_locked_offers(
                     max_ratio=max(base_ratio, fallback_ratio),
@@ -16366,7 +16366,7 @@ class BotLoop:
 
             base_ratio = float(getattr(cfg, "COIN_MAX_SIZE_RATIO", 1.5) or 1.5)
             fallback_ratio = float(
-                getattr(cfg, "COIN_OVERSIZE_FALLBACK_RATIO", 2.0) or 2.0
+                getattr(cfg, "COIN_OVERSIZE_FALLBACK_RATIO", 2.5) or 2.5
             )
             flagged = get_oversized_locked_offers(
                 max_ratio=max(base_ratio, fallback_ratio),
