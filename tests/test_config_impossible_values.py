@@ -114,6 +114,18 @@ def test_usable_values_pass(key, value):
     assert config.setting_value_problem(key, value) is None
 
 
+def test_a_refused_update_is_logged(env_file, monkeypatch):
+    import super_log
+
+    logged = []
+    monkeypatch.setattr(super_log, "slog", lambda *a, **k: logged.append((a, k)))
+
+    config.cfg.update("XCH_RESERVE", "-1")
+
+    assert logged and "XCH_RESERVE" in logged[0][0][1]
+    assert logged[0][1]["level"] == "warning"
+
+
 def test_config_update_refuses_and_leaves_env_alone(env_file):
     assert config.cfg.update("HARD_MIN_PRICE_XCH", "NaN") is False
     assert config.cfg.update_persisted("BUY_INNER_TIER_COUNT", "2.5") is False

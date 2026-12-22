@@ -1622,7 +1622,7 @@ class Config:
 
         problem = setting_value_problem(key, value)
         if problem:
-            print(f"[CONFIG] Blocked update: {problem}")
+            _log_blocked_update(problem)
             return False
 
         try:
@@ -1727,7 +1727,7 @@ class Config:
 
         problem = setting_value_problem(key, value)
         if problem:
-            print(f"[CONFIG] Blocked update: {problem}")
+            _log_blocked_update(problem)
             return False
 
         try:
@@ -1996,6 +1996,13 @@ _SETTING_ATTRIBUTES = {
 _BOOL_WORDS = frozenset({"true", "false", "1", "0", "yes", "no", "on", "off"})
 _MAX_SETTING_NUMBER = Decimal("1e12")
 _MAX_OFFER_COUNT = 1000
+
+
+def _log_blocked_update(problem: str) -> None:
+    # Imported late, like the other log calls in this module.
+    from super_log import slog
+
+    slog("CONFIG", f"Blocked update: {problem}", level="warning")
 
 
 def setting_value_problem(key: str, value) -> str | None:
