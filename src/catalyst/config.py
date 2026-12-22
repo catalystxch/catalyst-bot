@@ -925,8 +925,10 @@ class Config:
         # the selector may use a moderately oversized coin up to this ratio.
         # The reclaim pass uses the same ceiling so it does not immediately
         # cancel offers the selector intentionally allowed.
+        # 2.5 because sell coins are sized at the mid price, and a thin market
+        # sells far above it: its coins already hold up to twice the need.
         self.COIN_OVERSIZE_FALLBACK_RATIO = float(
-            os.getenv("COIN_OVERSIZE_FALLBACK_RATIO", "2.0")
+            os.getenv("COIN_OVERSIZE_FALLBACK_RATIO", "2.5")
         )
         default_fee_mode = "manual" if self.WALLET_TYPE == "sage" else "auto"
         self.TRANSACTION_FEE_MODE = _str("TRANSACTION_FEE_MODE", default_fee_mode)

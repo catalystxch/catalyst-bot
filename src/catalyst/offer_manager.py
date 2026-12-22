@@ -1747,11 +1747,11 @@ class OfferManager:
                 try:
                     oversize_fallback_ratio = Decimal(
                         str(
-                            getattr(cfg, "COIN_OVERSIZE_FALLBACK_RATIO", "2.0") or "2.0"
+                            getattr(cfg, "COIN_OVERSIZE_FALLBACK_RATIO", "2.5") or "2.5"
                         )
                     )
                 except Exception:
-                    oversize_fallback_ratio = Decimal("2.0")
+                    oversize_fallback_ratio = Decimal("2.5")
                 for coin in db_free_coins:
                     coin_id = str(coin.get("coin_id", "")).strip().lower()
                     if not coin_id or coin_id in used_coins:
