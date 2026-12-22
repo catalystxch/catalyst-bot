@@ -270,3 +270,43 @@ def test_a_closed_gate_defers_the_trim_without_an_error(monkeypatch, manager):
 
     assert _trim(monkeypatch, manager, _offers("buy", "inner", 16, Decimal("0.9"))) == 0
     assert "error" not in logged
+
+
+# --- More offers allowed than the tier counts add up to ----------------------
+#
+# Settings says "Any extra slots will fall into Extreme", and the planner does
+# that.  Trim capped each side at the tier counts instead, so the bot placed
+# the extra offers and cancelled them again, every cycle, paying fees.
+
+
+def _cycles_after_settling(book, settle=30, watch=10):
+    for _ in range(settle):
+        book.trim()
+        book.refill("buy")
+        book.refill("sell")
+    return sum(
+        book.trim() + book.refill("buy") + book.refill("sell") for _ in range(watch)
+    )
+
+
+def test_offers_beyond_the_tier_counts_stay_in_extreme(monkeypatch, manager):
+    book = _Book(monkeypatch, manager, total=60)  # Tier counts add up to 50.
+
+    assert _cycles_after_settling(book) == 0
+    assert book.shape("buy") == (15, 15, 13, 17)
+    assert book.shape("sell") == (15, 15, 13, 17)
+
+
+def test_tiers_off_uses_the_offer_limit_not_old_tier_counts(monkeypatch, manager):
+    monkeypatch.setattr(offer_manager.cfg, "TIER_ENABLED", False, raising=False)
+    book = _Book(monkeypatch, manager, total=60)
+
+    assert _cycles_after_settling(book) == 0
+    assert len(book._open("buy")) == len(book._open("sell")) == 60
+
+
+def test_an_offer_limit_below_the_tier_counts_still_settles(monkeypatch, manager):
+    book = _Book(monkeypatch, manager, total=40)
+
+    assert _cycles_after_settling(book) == 0
+    assert book.shape("buy") == (15, 15, 10, 0)
