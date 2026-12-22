@@ -21,7 +21,7 @@ from decimal import Decimal
 from flask import Blueprint, current_app, jsonify, request
 
 import api_server
-from config import cfg, normalize_reserve_pct
+from config import cfg, normalize_reserve_pct, setting_value_problem
 from database import log_event
 from tx_fees import get_fee_settings_snapshot
 
@@ -304,6 +304,29 @@ _TRADE_BOUND_SIZE_KEYS = (
 )
 
 
+def _check_form_values(data: dict) -> tuple[list[str], list[str]]:
+    """Return (problems, blank keys) for a settings form keyed by GUI name.
+
+    The form sends null for a number box that was cleared.  Saving that wrote
+    the text "None", which loaded as the default instead of what was there.
+    """
+    problems = []
+    blanks = []
+    for gui_key, value in data.items():
+        env_key = _KEY_MAP.get(gui_key, str(gui_key).upper())
+        if value is None:
+            blanks.append(env_key)
+            continue
+        problem = setting_value_problem(env_key, value)
+        if problem:
+            problems.append(problem)
+    return problems, blanks
+
+
+def _blank_notice(env_key: str) -> str:
+    return f"{env_key} is blank, so its current value will be kept"
+
+
 def _positive_decimal_or_none(value) -> Decimal | None:
     if value is None or value == "":
         return None
@@ -516,6 +539,10 @@ def api_config_update():
                     }
                 ), 400
 
+        problem = setting_value_problem(key_text, value)
+        if problem:
+            return jsonify({"success": False, "error": problem}), 400
+
         ok = _write_setting(key, value)
         if ok:
             extra = None
@@ -568,10 +595,21 @@ def api_config_update():
             env_key = _KEY_MAP.get(gui_key, gui_key.upper())
             if env_key in _DEXIE_ONLY_BETA_KEYS:
                 return _dexie_only_beta_response(env_key)
+    problems, blanks = _check_form_values(data)
+    if problems:
+        return jsonify(
+            {
+                "success": False,
+                "error": problems[0],
+                "updated": [],
+                "errors": problems,
+            }
+        ), 400
+    data = {gui_key: value for gui_key, value in data.items() if value is not None}
     data = _with_coherent_trade_bounds(data, cfg)
     updated = []
     errors = []
-    validation_warnings = []
+    validation_warnings = [_blank_notice(env_key) for env_key in blanks]
     for gui_key, value in data.items():
         env_key = _KEY_MAP.get(gui_key, gui_key.upper())
         if env_key in _BLOCKED_KEYS:
@@ -793,6 +831,10 @@ def api_config_live():
                 }
             ), 409
 
+    problem = setting_value_problem(key, value)
+    if problem:
+        return jsonify({"success": False, "error": problem}), 400
+
     ok = cfg.update(key, value, source="gui_live_control")
     if not ok:
         return jsonify({"success": False, "error": f"Failed to update {key}"}), 500
@@ -864,8 +906,9 @@ def api_settings_validate():
 
     if not isinstance(data, dict):
         return jsonify({"success": False, "error": "Invalid request body"}), 400
+    problems, blanks = _check_form_values(data)
     errors = []
-    warnings = []
+    warnings = [_blank_notice(env_key) for env_key in blanks]
 
     def _get_first(*keys):
         for key in keys:
@@ -878,9 +921,10 @@ def api_settings_validate():
         if raw in (None, ""):
             return None
         try:
-            return Decimal(str(raw))
+            parsed = Decimal(str(raw))
         except Exception:
             return None
+        return parsed if parsed.is_finite() else None
 
     def _bool_value(*keys):
         raw = _get_first(*keys)
@@ -903,7 +947,7 @@ def api_settings_validate():
                 )
             if spread > 2000 and not thin_market:
                 warnings.append("Spread above 20% — offers unlikely to fill")
-        except ValueError:
+        except (TypeError, ValueError):
             errors.append("SPREAD_BPS must be a number")
 
     if "NUM_OFFERS" in data:
@@ -913,7 +957,7 @@ def api_settings_validate():
                 errors.append("NUM_OFFERS must be at least 1")
             if n > 50:
                 warnings.append("More than 50 offers per side requires many coins")
-        except ValueError:
+        except (TypeError, ValueError):
             errors.append("NUM_OFFERS must be an integer")
 
     fee_mode = str(data.get("transaction_fee_mode", "auto") or "auto").strip().lower()
@@ -1157,6 +1201,9 @@ def api_settings_validate():
             "inventory skew and competitor nudges still apply if those features "
             "stay enabled, and offer-book confidence safeguards remain active"
         )
+
+    # Last, so the plainer messages above are the ones shown first.
+    errors.extend(problems)
 
     return jsonify(
         {

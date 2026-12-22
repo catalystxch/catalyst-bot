@@ -157,9 +157,9 @@ def _str(key: str, default: str = "") -> str:
 def _int(key: str, default: int = 0) -> int:
     val = _strip_quotes(os.getenv(key, ""))
     try:
-        return int(val) if val else default
+        return int(val) if val else int(default)
     except (ValueError, TypeError):
-        return default
+        return int(default)
 
 
 def _identity_max_age(key: str, default: int = 10):
@@ -179,9 +179,12 @@ def _identity_max_age(key: str, default: int = 10):
 def _decimal(key: str, default: str = "0") -> Decimal:
     val = _strip_quotes(os.getenv(key, ""))
     try:
-        return Decimal(val) if val else Decimal(default)
+        parsed = Decimal(val) if val else Decimal(default)
     except InvalidOperation:
         return Decimal(default)
+    # "NaN" and "Infinity" parse, but comparing NaN raises, which stopped the
+    # app from starting when one reached .env.
+    return parsed if parsed.is_finite() else Decimal(default)
 
 
 RESERVE_PCT_MAX = Decimal("75")
@@ -1617,6 +1620,11 @@ class Config:
             )
             return False
 
+        problem = setting_value_problem(key, value)
+        if problem:
+            _log_blocked_update(problem)
+            return False
+
         try:
             # Hold the lock across the set_key → reload pair so two
             # concurrent update() calls can't race each other through
@@ -1715,6 +1723,11 @@ class Config:
             print(
                 f"[CONFIG] Blocked update of {key}: value contains control characters"
             )
+            return False
+
+        problem = setting_value_problem(key, value)
+        if problem:
+            _log_blocked_update(problem)
             return False
 
         try:
@@ -1971,6 +1984,64 @@ class Config:
 # Global config instance — import this everywhere
 # ---------------------------------------------------------------------------
 cfg = Config()
+
+
+# Zero here would stop the loop pausing, or place offers with no spread.
+_MUST_BE_POSITIVE = frozenset({"LOOP_SECONDS", "SPREAD_BPS", "BASE_SPREAD_BPS"})
+# .env names whose loaded attribute has a different name.
+_SETTING_ATTRIBUTES = {
+    "MAX_ACTIVE_BUY": "MAX_ACTIVE_BUY_OFFERS",
+    "MAX_ACTIVE_SELL": "MAX_ACTIVE_SELL_OFFERS",
+}
+_BOOL_WORDS = frozenset({"true", "false", "1", "0", "yes", "no", "on", "off"})
+_MAX_SETTING_NUMBER = Decimal("1e12")
+_MAX_OFFER_COUNT = 1000
+
+
+def _log_blocked_update(problem: str) -> None:
+    # Imported late, like the other log calls in this module.
+    from super_log import slog
+
+    slog("CONFIG", f"Blocked update: {problem}", level="warning")
+
+
+def setting_value_problem(key: str, value) -> str | None:
+    """Say why ``value`` cannot be used for ``key``, or None when it can.
+
+    The loader turns text it cannot read into the default, so without this a
+    typo was reported as saved and then quietly did something else. An empty
+    value is allowed: it means "use the default". Settings that are not
+    numbers or switches are checked by their own rules.
+    """
+    text = str(value).strip()
+    if not text:
+        return None
+    current = getattr(cfg, _SETTING_ATTRIBUTES.get(key, key), None)
+    if isinstance(current, bool):
+        if text.lower() in _BOOL_WORDS:
+            return None
+        return f"{key} must be on or off (got {text[:40]})"
+    if not isinstance(current, (int, Decimal)):
+        return None
+    try:
+        number = Decimal(text)
+    except InvalidOperation:
+        return f"{key} must be a number (got {text[:40]})"
+    if not number.is_finite() or number > _MAX_SETTING_NUMBER:
+        return f"{key} is not a usable number (got {text[:40]})"
+    if number < 0:
+        return f"{key} cannot be negative (got {text[:40]})"
+    if number == 0 and key in _MUST_BE_POSITIVE:
+        return f"{key} must be more than zero"
+    if isinstance(current, int):
+        try:
+            int(text)
+        except ValueError:
+            return f"{key} must be a whole number (got {text[:40]})"
+        is_count = key.endswith("_COUNT") or key.startswith("MAX_ACTIVE_")
+        if is_count and number > _MAX_OFFER_COUNT:
+            return f"{key} cannot be more than {_MAX_OFFER_COUNT} (got {text[:40]})"
+    return None
 
 
 # ---------------------------------------------------------------------------
