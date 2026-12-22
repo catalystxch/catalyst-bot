@@ -18221,7 +18221,7 @@
             display.style.opacity = locked ? '0.6' : '1';
             if (locked) {
                 display.title = reason;
-            } else if (valueEl && valueEl.textContent && valueEl.textContent !== 'Connect â–¸') {
+            } else if (valueEl && valueEl.textContent && valueEl.textContent !== 'Connect ▸') {
                 display.title = 'Wallet Fingerprint: ' + valueEl.textContent + ' \u2014 click to change';
             } else {
                 display.title = 'No wallet connected \u2014 click to select one';
@@ -32785,7 +32785,7 @@
             resetTierTemplateInputsForFreshStart();
             document.getElementById('resumeSessionModal').classList.remove('active');
             const startBtn = document.getElementById('startBtn');
-            if (startBtn) { startBtn.disabled = true; startBtn.innerHTML = 'â–¶ Start Bot'; }
+            if (startBtn) { startBtn.disabled = true; startBtn.innerHTML = '▶ Start Bot'; }
             updateStartupChecklist(bot_state);
             updateDashboardStartupLayout(bot_state);
             fetchDashboard();
@@ -33812,6 +33812,15 @@
             return Number.isFinite(n) ? n.toFixed(1) + '%' : '';
         }
 
+        // Six significant digits: calculated prices arrive with about 28.
+        function cgFmtPrice(value) {
+            const n = Number(value);
+            if (!value || !Number.isFinite(n) || n === 0) return String(value || '');
+            const places = Math.max(0, Math.min(20, 5 - Math.floor(Math.log10(Math.abs(n)))));
+            const text = n.toFixed(places);
+            return text.includes('.') ? text.replace(/\.?0+$/, '') : text;
+        }
+
         function cgRender(data) {
             const st = (data && data.state) || {};
             const state = CG_STATE_LABELS[st.state] ? st.state : 'off';
@@ -33859,13 +33868,15 @@
                 // Live best inner offers; the target is where Close the Gap is steering them.
                 const withTarget = (label, live, target) => {
                     if (!live && !target) return;
-                    let text = label + ' ' + (live ? String(live) : '–');
-                    if (target && String(target) !== String(live)) text += ' (target ' + String(target) + ')';
+                    const liveText = cgFmtPrice(live);
+                    const targetText = cgFmtPrice(target);
+                    let text = label + ' ' + (liveText || '–');
+                    if (targetText && targetText !== liveText) text += ' (target ' + targetText + ')';
                     parts.push(text);
                 };
                 withTarget('Best buy', data && data.inner_buy, data && data.target_buy);
                 withTarget('Best sell', data && data.inner_sell, data && data.target_sell);
-                if (data && data.meet_point) parts.push('Meet point ' + data.meet_point);
+                if (data && data.meet_point) parts.push('Meet point ' + cgFmtPrice(data.meet_point));
                 prices.textContent = parts.join('   ');
             }
 
@@ -33877,7 +33888,7 @@
             if (rails.buy) notes.push('Buy side held at your maximum price' + (railPrices.buy ? ' ' + railPrices.buy : '') + '.');
             const fill = data && data.last_fill;
             if (state === 'paused' && fill) {
-                notes.push('Paused by a ' + String(fill.side || '') + ' fill at ' + String(fill.price || '') + '. Resume or stop.');
+                notes.push('Paused by a ' + String(fill.side || '') + ' fill at ' + cgFmtPrice(fill.price) + '. Resume or stop.');
             }
             cgSetNote(notes.join(' '));
         }
@@ -33949,11 +33960,20 @@
             wire('cgStartBtn', cgStart);
             wire('cgStopBtn', cgStop);
             wire('cgResumeBtn', cgResume);
+            const panel = document.getElementById('cgPanel');
+            const isShown = () => !!panel && panel.offsetParent !== null;
             cgRefresh();
-            setInterval(() => {
-                const panel = document.getElementById('cgPanel');
-                if (panel && panel.offsetParent !== null) cgRefresh();
-            }, 10000);
+            setInterval(() => { if (isShown()) cgRefresh(); }, 10000);
+            // Refresh as soon as the panel is opened, rather than showing old text
+            // until the next tick. Resizes while it stays open are ignored.
+            if (panel && window.ResizeObserver) {
+                let wasShown = isShown();
+                new ResizeObserver(() => {
+                    const shown = isShown();
+                    if (shown && !wasShown) cgRefresh();
+                    wasShown = shown;
+                }).observe(panel);
+            }
         }
         if (document.readyState === 'loading') {
             document.addEventListener('DOMContentLoaded', cgInit);

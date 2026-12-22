@@ -114,3 +114,12 @@ def test_failed_action_keeps_its_error_after_the_refresh():
     body = _function_body("cgPost")
     refresh = body.index("await cgRefresh()")
     assert "cgSetNote(failure)" in body[refresh:]
+
+
+def test_page_has_no_garbled_characters():
+    """Start Fresh relabelled the Start button "\u00e2\u2013\u00b6 Start Bot" (live 2026-12-22)."""
+    garbled = re.compile(
+        "\u00e2[\u2013\u2014\u20ac\u0153\u2020]|\u00f0\u0178|\u00c3[\u0080-\u00bf]"
+    )
+    lines = [n for n, line in enumerate(HTML.split("\n"), 1) if garbled.search(line)]
+    assert lines == []

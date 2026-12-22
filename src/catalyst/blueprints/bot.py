@@ -1738,7 +1738,26 @@ def api_status():
                         flush=True,
                     )
             except StopIteration:
-                pass
+                # The wallet is never polled from here before the first start.
+                # List the saved open offers instead, as the stopped branch
+                # below does: reporting none disabled Cancel All and sent a
+                # live ladder into an impossible Coin Prep.
+                if active_asset_id:
+                    try:
+                        offers_buy_pre = get_open_offers(
+                            side="buy", cat_asset_id=active_asset_id
+                        )
+                        offers_sell_pre = get_open_offers(
+                            side="sell", cat_asset_id=active_asset_id
+                        )
+                    except Exception as e:
+                        offers_buy_pre = []
+                        offers_sell_pre = []
+                        slog(
+                            "API_STATUS",
+                            f"Durable offer snapshot (before first start): {e}",
+                            level="warning",
+                        )
             except Exception as e:
                 slog("API_STATUS", f"Pre-bot offer fetch error: {e}", level="warning")
 
