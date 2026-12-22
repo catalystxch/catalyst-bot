@@ -5718,6 +5718,10 @@
             opacity: 0.4;
             pointer-events: none;
         }
+        /* A saved Close the Gap run can be stopped before starting the bot. */
+        .live-controls.disabled #cgStopBtn:not(:disabled) {
+            pointer-events: auto;
+        }
         .lc-header {
             display: flex;
             justify-content: space-between;
@@ -33821,7 +33825,10 @@
             const resume = document.getElementById('cgResumeBtn');
             if (start) { start.hidden = false; start.disabled = !available; start.textContent = state === 'off' ? 'Start' : 'Restart'; }
             if (stop) stop.disabled = state === 'off';
-            if (resume) resume.hidden = state !== 'paused';
+            if (resume) {
+                resume.hidden = state !== 'paused';
+                resume.disabled = !available && (!data || !data.reason || data.reason === 'BOT_NOT_RUNNING');
+            }
 
             const pct = Math.max(0, Math.min(100, Math.round((parseFloat(data && data.progress) || 0) * 100)));
             const bar = document.getElementById('cgProgressBar');
