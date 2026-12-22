@@ -1214,6 +1214,29 @@ def api_settings_validate():
     )
 
 
+def _apply_pending_resume_settings(cfg, saved: dict) -> None:
+    """Show Setup saves that the next start will use, not the last run's values.
+
+    A value the bot could not read is left as it was.
+    """
+    pending_reader = getattr(cfg, "pending_restart_values", None)
+    pending = pending_reader() if callable(pending_reader) else {}
+    if not isinstance(pending, dict):
+        return
+    for env_key, field, convert in (
+        ("DEFAULT_TRADE_XCH", "trade_xch", lambda raw: str(Decimal(raw))),
+        ("MAX_ACTIVE_BUY", "max_buy", int),
+        ("MAX_ACTIVE_SELL", "max_sell", int),
+        ("SPREAD_BPS", "spread_bps", float),
+    ):
+        if env_key not in pending:
+            continue
+        try:
+            saved[field] = convert(str(pending[env_key]).strip().strip("'\""))
+        except (ValueError, ArithmeticError):
+            continue
+
+
 @bp.route("/api/check-resume")
 def api_check_resume():
     """Check if there are existing offers from a previous session.
@@ -1326,6 +1349,7 @@ def api_check_resume():
             saved["max_sell"] = int(max_sell)
         if hasattr(cfg, "SPREAD_BPS"):
             saved["spread_bps"] = float(cfg.SPREAD_BPS)
+        _apply_pending_resume_settings(cfg, saved)
         saved["cat_name"] = active_cat.get("name") or getattr(cfg, "CAT_NAME", "CAT")
         saved["cat_asset_id"] = active_cat.get("asset_id") or getattr(
             cfg, "CAT_ASSET_ID", ""
