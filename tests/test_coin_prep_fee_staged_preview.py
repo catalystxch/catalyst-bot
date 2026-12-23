@@ -249,8 +249,8 @@ def test_workflow_exceeding_worker_batch_limit_is_refused_before_initial_effect(
     native, _cat = standard_puzzles()
     staged["config"].LIQUIDITY_MODE = mode
     staged["xch"] = []
-    for index in range(453):
-        coin = Coin(index.to_bytes(32, "big"), native.get_tree_hash(), 300_000_000)
+    for index in range(1670):
+        coin = Coin(index.to_bytes(32, "big"), native.get_tree_hash(), 80_000_000)
         row = utils._coin(index, str(coin.amount))
         row["coin_id"] = coin.name().hex()
         staged["xch"].append(row)
@@ -302,10 +302,10 @@ def test_fragmented_cat_preview_prices_every_later_cat_batch(staged):
 
 
 def test_fragmented_cat_rounds_that_cannot_converge_are_refused(staged):
-    # 451 x 60 roots: even the first target needs ~8 bounded CAT merges, so
+    # 1700 x 16 roots: even the first target needs many bounded CAT merges, so
     # the greedy rounds exceed the worker batch limit. Refuse before any effect
     # instead of approving a cap that would pause prep mid-way.
-    _fragmented_cat_ladder(staged, 451, 60)
+    _fragmented_cat_ladder(staged, 1700, 16)
     result = preview()
     assert result["available"] is False
     assert result["reason"] == "FEE_PREP_BATCH_LIMIT_EXCEEDED"
