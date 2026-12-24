@@ -189,6 +189,20 @@ def test_small_moves_that_add_up_reach_the_outer_tiers(loop):
         assert abs(price - row["mid"]) / row["mid"] < D(limit), row
 
 
+def test_a_tier_caught_up_on_its_own_remembers_the_price_it_was_given(loop):
+    """After a reversal its drift must be measured from its real quote."""
+    book = loop.offer_manager
+    for price in ("1.0035", "1.007", "1.009"):
+        for _ in range(12):
+            _cycle(loop, price)
+    assert {r["mid"] for r in book.rows if r["tier"] == "mid"} == {D("1.009")}
+
+    for _ in range(12):
+        _cycle(loop, "1.0005")  # 0.84% below the mid tier's own quote
+
+    assert {r["mid"] for r in book.rows if r["tier"] == "mid"} == {D("1.0005")}
+
+
 def test_leftovers_follow_the_newest_price_when_it_moves_again(loop):
     book = loop.offer_manager
     _cycle(loop, "1.03")

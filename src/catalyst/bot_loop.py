@@ -2169,17 +2169,25 @@ class BotLoop:
         return lagging
 
     def _note_requoted_tiers(
-        self, side: str, tiers: Optional[set], old_baseline: Optional[Decimal]
+        self,
+        side: str,
+        tiers: Optional[set],
+        old_baseline: Optional[Decimal],
+        quoted: Optional[Decimal] = None,
     ) -> None:
         """Record which tiers a requote covered (None = the whole side).
 
         ``old_baseline`` is the price the skipped tiers are still quoted at,
-        or None when the pass does not move the side's baseline.
+        or None when the pass does not move the side's baseline. ``quoted`` is
+        the covered tiers' new price when it differs from that baseline.
         """
         lag = self.__dict__.setdefault("_requote_tier_lag", {}).setdefault(side, {})
         for tier in ("inner", "mid", "outer", "extreme"):
             if tiers is None or tier in tiers:
-                lag.pop(tier, None)
+                if quoted is not None and quoted > 0:
+                    lag[tier] = quoted
+                else:
+                    lag.pop(tier, None)
             elif old_baseline is not None and old_baseline > 0:
                 lag.setdefault(tier, old_baseline)
 
@@ -14868,6 +14876,9 @@ class BotLoop:
                             in (RequoteSeverity.FULL, RequoteSeverity.EMERGENCY)
                             else _allowed_tiers,
                             last_price if severity != RequoteSeverity.NONE else None,
+                            quoted=requote_mid
+                            if severity == RequoteSeverity.NONE
+                            else None,
                         )
 
                     if severity == RequoteSeverity.NONE:
