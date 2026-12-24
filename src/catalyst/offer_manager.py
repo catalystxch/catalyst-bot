@@ -2270,6 +2270,41 @@ class OfferManager:
 
         return sorted(list(offers or []), key=_key)
 
+    @staticmethod
+    def _capped_requote_batch(
+        ordered: List[Dict],
+        count: int,
+        side: str,
+        market_mid: Optional[Decimal] = None,
+    ) -> List[Dict]:
+        """Pick ``count`` offers from an at-risk-first list.
+
+        Half the places go to the front of the list and half to the oldest
+        remaining offers. In a bidding war the price moves again before the
+        ladder is finished; taking only the front re-replaced the same best
+        offers every pass and never reached the rest (live 2026-12-23: 6 of
+        50 moved per pass). Offers on the wrong side of the market keep every
+        place they need.
+        """
+
+        def through_market(offer: Dict) -> bool:
+            if market_mid is None:
+                return False
+            try:
+                price = Decimal(str(offer.get("price_xch") or "0"))
+            except (ArithmeticError, TypeError, ValueError):
+                return False
+            if price <= 0:
+                return False
+            return price > market_mid if side == "buy" else price < market_mid
+
+        urgent = sum(1 for offer in ordered if through_market(offer))
+        front = min(count, max(urgent, count - count // 2))
+        rest = sorted(
+            ordered[front:], key=lambda offer: str(offer.get("created_at") or "")
+        )
+        return ordered[:front] + rest[: count - front]
+
     def _select_requote_cancel_targets(
         self, offers: List[Dict], count: int, mid_price: Decimal = None
     ) -> List[Dict]:
@@ -6116,6 +6151,8 @@ class OfferManager:
         allowed_tiers: set = None,
         force_cancel_storm: bool = False,
         market_confidence: Any = None,
+        leftover_trade_ids: set = None,
+        leftovers_only: bool = False,
     ) -> List[Dict]:
         """Single-pass requote: cancel old offers, then create replacements.
 
@@ -6132,8 +6169,13 @@ class OfferManager:
                         0 means no limit.
             allowed_tiers: If provided, only target offers in these tiers
                            for replacement (graduated response).
+            leftover_trade_ids: Offers an earlier capped pass still owes a new
+                           price. They are in scope whatever their tier.
+            leftovers_only: Target nothing except ``leftover_trade_ids``.
 
         Returns dict with offers, fully_replaced, replaced_count, target_count.
+        ``leftover_trade_ids``, when present, lists every offer this pass had
+        in scope: the ones still open later are the ones still to be moved.
         """
         previous_close_gap_requote = getattr(
             self, "_close_gap_requote_in_progress", False
@@ -6196,12 +6238,30 @@ class OfferManager:
             # nothing — the ladder-fill path will refill the cancelled tier on
             # the next cycle with proper tier-matched coins).
             pre_filter_offer_count = len(open_offers)
-            if allowed_tiers:
+            leftovers = {str(tid) for tid in (leftover_trade_ids or ())}
+            if leftovers_only:
+                open_offers = [
+                    o for o in open_offers if str(o.get("trade_id")) in leftovers
+                ]
+                if not open_offers:
+                    # Every leftover has since filled, expired or been
+                    # replaced. Never fall through to the cold-start rebuild.
+                    return {
+                        "offers": [],
+                        "fully_replaced": False,
+                        "replaced_count": 0,
+                        "target_count": 0,
+                        "original_target_count": 0,
+                        "tier_filter_drained": True,
+                        "leftover_trade_ids": [],
+                    }
+            elif allowed_tiers:
                 _before = len(open_offers)
                 open_offers = [
                     o
                     for o in open_offers
                     if str(o.get("tier") or "mid").lower() in allowed_tiers
+                    or str(o.get("trade_id")) in leftovers
                 ]
                 if len(open_offers) < _before:
                     log_event(
@@ -6219,9 +6279,15 @@ class OfferManager:
             # capped FULL requote could report fully_replaced=True while 20+
             # stale offers sat exposed at the old mid until the next cycle.
             original_target_count = len(open_offers)
+            scope_trade_ids = [str(o.get("trade_id")) for o in open_offers]
             if max_offers > 0 and len(open_offers) > max_offers:
                 _full = len(open_offers)
-                open_offers = open_offers[:max_offers]
+                open_offers = self._capped_requote_batch(
+                    open_offers,
+                    max_offers,
+                    side,
+                    self._market_mid_from(market_confidence),
+                )
                 log_event(
                     "info",
                     "requote_budget_cap",
@@ -6367,10 +6433,19 @@ class OfferManager:
             # slots a requote kept recreating the at-target slots 0-2 at
             # identical prices while off-target stragglers never got a coin
             # (live 2026-11-24: slot 0 refreshed 40+ times, a fee each).
+            _selected_parents = refresh_by_parent
             refresh_by_parent, at_target = self._drop_close_gap_slots_at_target(
                 refresh_by_parent, open_offers, side
             )
             if at_target:
+                _at_target_ids = {
+                    str((entry[0] or {}).get("trade_id"))
+                    for parent_id, entry in _selected_parents.items()
+                    if parent_id not in refresh_by_parent
+                }
+                scope_trade_ids = [
+                    tid for tid in scope_trade_ids if tid not in _at_target_ids
+                ]
                 target_count = len(refresh_by_parent)
                 original_target_count = max(
                     target_count, original_target_count - at_target
@@ -6397,6 +6472,7 @@ class OfferManager:
                         "pending_cancel_count": 0,
                         "failed_cancel_count": 0,
                         "tier_filter_drained": True,
+                        "leftover_trade_ids": scope_trade_ids,
                     }
 
             # ── Count spare coins ──
@@ -6540,6 +6616,7 @@ class OfferManager:
                 "failed_cancel_count": 0,
                 "lineage_pending_count": len(new_offers),
                 "tier_filter_drained": False,
+                "leftover_trade_ids": scope_trade_ids,
             }
         finally:
             self._close_gap_requote_in_progress = previous_close_gap_requote
