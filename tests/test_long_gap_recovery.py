@@ -800,15 +800,91 @@ def test_quick_cancel_lets_the_cycle_continue():
     assert loop._enter_runtime_effect_phase("create") is True
 
 
+def _stopwatch(clock):
+    import offer_manager
+
+    return offer_manager._CancelStopwatch(clock=lambda: clock["now"])
+
+
+def test_cancel_stopwatch_counts_a_slow_call_whose_heartbeat_keeps_running():
+    clock = {"now": 10.0}
+    watch = _stopwatch(clock)
+    for _ in range(142):
+        clock["now"] += 1.0
+        watch.tick()
+
+    assert watch.tick() == Decimal("142")
+
+
+def test_cancel_stopwatch_leaves_out_time_the_whole_process_was_suspended():
+    """PR 346 review: a PC asleep mid-cancel is a clock gap, not cancel work."""
+
+    clock = {"now": 10.0}
+    watch = _stopwatch(clock)
+    clock["now"] += 1.0
+    watch.tick()
+    clock["now"] += 600.0  # No thread ran, so no heartbeat was recorded.
+    watch.tick()
+    clock["now"] += 1.0
+
+    assert watch.tick() == Decimal("2")
+
+
+def test_pc_asleep_during_a_cancel_is_still_a_discontinuity():
+    clock = {"now": 10.0}
+    watch = _stopwatch(clock)
+    clock["now"] += 600.0
+    credited = watch.tick()
+
+    loop_clock = {"monotonic": Decimal("100"), "wall": NOW}
+    loop = _slow_cancel_loop(loop_clock, _cancel_timer(credited))
+    _advance(loop_clock, 610)
+
+    assert loop._runtime_recovery_cycle_boundary() is False
+
+
+def test_cancel_heartbeat_ticks_while_the_call_is_blocked_and_then_stops():
+    import threading
+
+    import offer_manager
+
+    clock = {"now": 0.0}
+    watch = offer_manager._CancelStopwatch(
+        clock=lambda: clock["now"], interval_seconds=0.001
+    )
+    beats = []
+    enough = threading.Event()
+    real_tick = watch.tick
+
+    def tick():
+        clock["now"] += 1.0
+        beats.append(real_tick())
+        if len(beats) >= 3:
+            enough.set()
+        return beats[-1]
+
+    watch.tick = tick
+    with watch:
+        assert enough.wait(10)
+    assert not watch._thread.is_alive()
+    assert watch.seconds >= Decimal("3")
+
+
 def test_offer_manager_reports_each_cancel_call_once_to_its_own_thread(monkeypatch):
     import threading
 
     import offer_manager
 
-    ticks = iter([10.0, 152.0])
-    monkeypatch.setattr(
-        offer_manager, "time", SimpleNamespace(monotonic=lambda: next(ticks))
-    )
+    class Watch:
+        seconds = Decimal("142")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+    monkeypatch.setattr(offer_manager, "_CancelStopwatch", Watch)
     manager = offer_manager.OfferManager.__new__(offer_manager.OfferManager)
 
     assert manager.take_cancel_call_seconds() == Decimal("0")
@@ -821,7 +897,7 @@ def test_offer_manager_reports_each_cancel_call_once_to_its_own_thread(monkeypat
     thread.start()
     thread.join()
     assert other == [Decimal("0")]
-    assert manager.take_cancel_call_seconds() == Decimal("142.0")
+    assert manager.take_cancel_call_seconds() == Decimal("142")
     assert manager.take_cancel_call_seconds() == Decimal("0")
 
 

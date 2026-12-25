@@ -536,6 +536,58 @@ def _full_node_block_time() -> Optional[int]:
     return CoinsetClient().get_latest_block_time()
 
 
+class _CancelStopwatch:
+    """Time a cancel call, leaving out any time the whole process was stopped.
+
+    A heartbeat thread ticks while the call waits on the wallet. A slow wallet
+    leaves the heartbeat running; a sleeping PC or suspended process stops it
+    too, so a long silence between ticks is a clock gap and is not counted.
+    """
+
+    _MAX_SILENCE_SECONDS = Decimal("15")
+
+    def __init__(self, *, clock=None, interval_seconds: float = 1.0):
+        self._clock = clock or time.monotonic
+        self._interval_seconds = interval_seconds
+        self._lock = threading.Lock()
+        self._stopped = threading.Event()
+        self._thread = None
+        self._last = Decimal(str(self._clock()))
+        self.seconds = Decimal("0")
+
+    def tick(self) -> Decimal:
+        with self._lock:
+            now = Decimal(str(self._clock()))
+            elapsed = now - self._last
+            self._last = now
+            if Decimal("0") < elapsed <= self._MAX_SILENCE_SECONDS:
+                self.seconds += elapsed
+            return self.seconds
+
+    def _beat(self) -> None:
+        while not self._stopped.wait(self._interval_seconds):
+            self.tick()
+
+    def __enter__(self):
+        thread = threading.Thread(
+            target=self._beat, name="cancel-stopwatch", daemon=True
+        )
+        try:
+            thread.start()
+        except RuntimeError:
+            # No heartbeat means no allowance for a long call; still cancel.
+            return self
+        self._thread = thread
+        return self
+
+    def __exit__(self, *_exc) -> bool:
+        self._stopped.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+        self.tick()
+        return False
+
+
 def _timed_cancel_call(method):
     """Record how long the calling thread spends in one outermost cancel call."""
 
@@ -545,13 +597,13 @@ def _timed_cancel_call(method):
         if getattr(timer, "active", False):
             return method(self, *args, **kwargs)
         timer.active = True
-        started = time.monotonic()
+        watch = _CancelStopwatch()
         try:
-            return method(self, *args, **kwargs)
+            with watch:
+                return method(self, *args, **kwargs)
         finally:
             timer.active = False
-            elapsed = Decimal(str(max(0.0, time.monotonic() - started)))
-            timer.seconds = getattr(timer, "seconds", Decimal("0")) + elapsed
+            timer.seconds = getattr(timer, "seconds", Decimal("0")) + watch.seconds
 
     return timed
 

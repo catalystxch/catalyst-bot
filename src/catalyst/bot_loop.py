@@ -11381,8 +11381,6 @@ class BotLoop:
         """
 
         try:
-            import database
-
             latch = database.get_runtime_safety_latch()
             if (
                 type(latch) is not dict
