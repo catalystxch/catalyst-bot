@@ -16,6 +16,7 @@ Thread-safe via `_lock`. All mutating operations should be called while holding
 the lock, and any coin reservation crosses through shared state guarded here.
 """
 
+import functools
 import hashlib
 import json
 import os
@@ -533,6 +534,78 @@ def _full_node_block_time() -> Optional[int]:
     from coinset_client import CoinsetClient
 
     return CoinsetClient().get_latest_block_time()
+
+
+class _CancelStopwatch:
+    """Time a cancel call, leaving out any time the whole process was stopped.
+
+    A heartbeat thread ticks while the call waits on the wallet. A slow wallet
+    leaves the heartbeat running; a sleeping PC or suspended process stops it
+    too, so a long silence between ticks is a clock gap and is not counted.
+    """
+
+    _MAX_SILENCE_SECONDS = Decimal("15")
+
+    def __init__(self, *, clock=None, interval_seconds: float = 1.0):
+        self._clock = clock or time.monotonic
+        self._interval_seconds = interval_seconds
+        self._lock = threading.Lock()
+        self._stopped = threading.Event()
+        self._thread = None
+        self._last = Decimal(str(self._clock()))
+        self.seconds = Decimal("0")
+
+    def tick(self) -> Decimal:
+        with self._lock:
+            now = Decimal(str(self._clock()))
+            elapsed = now - self._last
+            self._last = now
+            if Decimal("0") < elapsed <= self._MAX_SILENCE_SECONDS:
+                self.seconds += elapsed
+            return self.seconds
+
+    def _beat(self) -> None:
+        while not self._stopped.wait(self._interval_seconds):
+            self.tick()
+
+    def __enter__(self):
+        thread = threading.Thread(
+            target=self._beat, name="cancel-stopwatch", daemon=True
+        )
+        try:
+            thread.start()
+        except RuntimeError:
+            # No heartbeat means no allowance for a long call; still cancel.
+            return self
+        self._thread = thread
+        return self
+
+    def __exit__(self, *_exc) -> bool:
+        self._stopped.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+        self.tick()
+        return False
+
+
+def _timed_cancel_call(method):
+    """Record how long the calling thread spends in one outermost cancel call."""
+
+    @functools.wraps(method)
+    def timed(self, *args, **kwargs):
+        timer = self.__dict__.setdefault("_cancel_call_timer", threading.local())
+        if getattr(timer, "active", False):
+            return method(self, *args, **kwargs)
+        timer.active = True
+        watch = _CancelStopwatch()
+        try:
+            with watch:
+                return method(self, *args, **kwargs)
+        finally:
+            timer.active = False
+            timer.seconds = getattr(timer, "seconds", Decimal("0")) + watch.seconds
+
+    return timed
 
 
 class OfferManager:
@@ -8558,6 +8631,20 @@ class OfferManager:
             results[intent.trade_id] = result
         return results
 
+    def take_cancel_call_seconds(self) -> Decimal:
+        """Return and reset the time the calling thread spent cancelling.
+
+        The trading loop allows for this at its next clock check, so a slow
+        bulk cancel is not mistaken for the computer's clock jumping.
+        """
+
+        timer = self.__dict__.get("_cancel_call_timer")
+        seconds = getattr(timer, "seconds", Decimal("0"))
+        if timer is not None:
+            timer.seconds = Decimal("0")
+        return seconds
+
+    @_timed_cancel_call
     def cancel_offers(
         self,
         trade_ids: List[str],

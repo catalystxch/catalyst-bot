@@ -715,6 +715,241 @@ def test_cancel_retry_does_not_hide_wall_clock_jump_during_sage_proof_pass():
     assert loop._runtime_recovery_baseline == _sample(Decimal("100"), NOW)
 
 
+def _slow_cancel_loop(clock, offer_manager):
+    """A loop whose clock the test moves; the live 135 s / 45 s limits."""
+
+    import bot_loop
+
+    loop = bot_loop.BotLoop.__new__(bot_loop.BotLoop)
+    loop._runtime_recovery_baseline = _sample(clock["monotonic"], clock["wall"])
+    loop._runtime_recovery_monotonic = lambda: clock["monotonic"]
+    loop._runtime_recovery_wall_clock = lambda: clock["wall"]
+    loop._runtime_recovery_gap_seconds = Decimal("135")
+    loop._runtime_recovery_skew_seconds = Decimal("45")
+    loop._runtime_recovery_coordinator = lambda _decision, _sample: {
+        "allowed": False,
+        "reason_code": "DURABLE_STATE_UNAVAILABLE",
+    }
+    loop.offer_manager = offer_manager
+    return loop
+
+
+def _advance(clock, seconds, *, wall_seconds=None):
+    clock["monotonic"] += Decimal(seconds)
+    clock["wall"] += timedelta(
+        seconds=seconds if wall_seconds is None else wall_seconds
+    )
+
+
+def _cancel_timer(seconds):
+    """Report ``seconds`` of cancelling once, as OfferManager does."""
+
+    pending = [Decimal(seconds)]
+    return SimpleNamespace(
+        take_cancel_call_seconds=lambda: pending.pop() if pending else Decimal("0")
+    )
+
+
+def test_slow_bulk_cancel_is_not_mistaken_for_a_clock_jump():
+    """Live 2026-12-25 02:14: cancelling 33 offers took 142 s and froze the bot."""
+
+    clock = {"monotonic": Decimal("100"), "wall": NOW}
+    loop = _slow_cancel_loop(clock, _cancel_timer(142))
+    _advance(clock, 160)
+
+    assert loop._runtime_recovery_cycle_boundary() is True
+    # The allowance is spent once: the next long gap is still caught.
+    _advance(clock, 160)
+    assert loop._runtime_recovery_cycle_boundary() is False
+
+
+def test_slow_bulk_cancel_does_not_hide_a_real_clock_jump():
+    clock = {"monotonic": Decimal("100"), "wall": NOW}
+    loop = _slow_cancel_loop(clock, _cancel_timer(142))
+    _advance(clock, 160, wall_seconds=400)
+
+    assert loop._runtime_recovery_cycle_boundary() is False
+    assert loop._runtime_recovery_baseline == _sample(Decimal("100"), NOW)
+
+
+def test_gap_longer_than_the_cancel_itself_is_still_a_discontinuity():
+    clock = {"monotonic": Decimal("100"), "wall": NOW}
+    loop = _slow_cancel_loop(clock, _cancel_timer(142))
+    _advance(clock, 600)
+
+    assert loop._runtime_recovery_cycle_boundary() is False
+
+
+def test_new_wallet_work_waits_for_a_fresh_cycle_after_a_slow_cancel():
+    """Prices are minutes old by then; a protective cancel is still allowed."""
+
+    clock = {"monotonic": Decimal("100"), "wall": NOW}
+    loop = _slow_cancel_loop(clock, _cancel_timer(142))
+    _advance(clock, 160)
+
+    assert loop._enter_runtime_effect_phase("create") is False
+    assert loop._enter_runtime_effect_phase("requote") is False
+    assert loop._enter_runtime_effect_phase("cancel") is True
+
+
+def test_quick_cancel_lets_the_cycle_continue():
+    clock = {"monotonic": Decimal("100"), "wall": NOW}
+    loop = _slow_cancel_loop(clock, _cancel_timer(5))
+    _advance(clock, 20)
+
+    assert loop._enter_runtime_effect_phase("create") is True
+
+
+def _stopwatch(clock):
+    import offer_manager
+
+    return offer_manager._CancelStopwatch(clock=lambda: clock["now"])
+
+
+def test_cancel_stopwatch_counts_a_slow_call_whose_heartbeat_keeps_running():
+    clock = {"now": 10.0}
+    watch = _stopwatch(clock)
+    for _ in range(142):
+        clock["now"] += 1.0
+        watch.tick()
+
+    assert watch.tick() == Decimal("142")
+
+
+def test_cancel_stopwatch_leaves_out_time_the_whole_process_was_suspended():
+    """PR 346 review: a PC asleep mid-cancel is a clock gap, not cancel work."""
+
+    clock = {"now": 10.0}
+    watch = _stopwatch(clock)
+    clock["now"] += 1.0
+    watch.tick()
+    clock["now"] += 600.0  # No thread ran, so no heartbeat was recorded.
+    watch.tick()
+    clock["now"] += 1.0
+
+    assert watch.tick() == Decimal("2")
+
+
+def test_pc_asleep_during_a_cancel_is_still_a_discontinuity():
+    clock = {"now": 10.0}
+    watch = _stopwatch(clock)
+    clock["now"] += 600.0
+    credited = watch.tick()
+
+    loop_clock = {"monotonic": Decimal("100"), "wall": NOW}
+    loop = _slow_cancel_loop(loop_clock, _cancel_timer(credited))
+    _advance(loop_clock, 610)
+
+    assert loop._runtime_recovery_cycle_boundary() is False
+
+
+def test_cancel_heartbeat_ticks_while_the_call_is_blocked_and_then_stops():
+    import threading
+
+    import offer_manager
+
+    clock = {"now": 0.0}
+    watch = offer_manager._CancelStopwatch(
+        clock=lambda: clock["now"], interval_seconds=0.001
+    )
+    beats = []
+    enough = threading.Event()
+    real_tick = watch.tick
+
+    def tick():
+        clock["now"] += 1.0
+        beats.append(real_tick())
+        if len(beats) >= 3:
+            enough.set()
+        return beats[-1]
+
+    watch.tick = tick
+    with watch:
+        assert enough.wait(10)
+    assert not watch._thread.is_alive()
+    assert watch.seconds >= Decimal("3")
+
+
+def test_offer_manager_reports_each_cancel_call_once_to_its_own_thread(monkeypatch):
+    import threading
+
+    import offer_manager
+
+    class Watch:
+        seconds = Decimal("142")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+    monkeypatch.setattr(offer_manager, "_CancelStopwatch", Watch)
+    manager = offer_manager.OfferManager.__new__(offer_manager.OfferManager)
+
+    assert manager.take_cancel_call_seconds() == Decimal("0")
+    assert manager.cancel_offers([]) == {}
+
+    other = []
+    thread = threading.Thread(
+        target=lambda: other.append(manager.take_cancel_call_seconds())
+    )
+    thread.start()
+    thread.join()
+    assert other == [Decimal("0")]
+    assert manager.take_cancel_call_seconds() == Decimal("142")
+    assert manager.take_cancel_call_seconds() == Decimal("0")
+
+
+def test_cycle_start_fence_settles_submitted_cancels_so_recovery_can_begin(
+    monkeypatch,
+):
+    """Recovery needs the latch clear, and only settling the cancels clears it."""
+
+    clock = {"monotonic": Decimal("100"), "wall": NOW}
+    latch = {"state": "tripped", "reason_code": "UNRESOLVED_OPERATIONS"}
+    settles = []
+
+    def settle(*, wait):
+        settles.append(wait)
+        latch.update(state="resolved")
+        return 0
+
+    loop = _slow_cancel_loop(
+        clock, SimpleNamespace(reconcile_submitted_cancels_only=settle)
+    )
+    loop._runtime_recovery_coordinator = lambda _decision, _sample: {
+        "allowed": latch["state"] == "resolved",
+        "reason_code": "DURABLE_STATE_UNAVAILABLE",
+    }
+    monkeypatch.setattr(database, "get_runtime_safety_latch", lambda: dict(latch))
+    _advance(clock, 600)
+
+    assert loop._run_one_cycle() is False
+    assert settles == [False]
+    assert loop._runtime_recovery_cycle_boundary() is True
+
+
+def test_cycle_start_fence_touches_nothing_without_unresolved_cancels(monkeypatch):
+    clock = {"monotonic": Decimal("100"), "wall": NOW}
+    settles = []
+    loop = _slow_cancel_loop(
+        clock,
+        SimpleNamespace(
+            reconcile_submitted_cancels_only=lambda **_kw: settles.append(1)
+        ),
+    )
+    monkeypatch.setattr(
+        database,
+        "get_runtime_safety_latch",
+        lambda: {"state": "tripped", "reason_code": "RUNTIME_DISCONTINUITY"},
+    )
+    _advance(clock, 600)
+
+    assert loop._run_one_cycle() is False
+    assert settles == []
+
+
 def test_runtime_recovery_reuses_ordered_startup_coordinator_and_retries_same_epoch(
     monkeypatch,
 ):

@@ -1151,6 +1151,19 @@ class BotLoop:
         self._runtime_recovery_baseline = sample
         return True
 
+    def _take_cancel_call_seconds(self) -> Decimal:
+        """Consume the time this thread spent in cancel calls since last asked."""
+
+        reader = getattr(
+            getattr(self, "offer_manager", None), "take_cancel_call_seconds", None
+        )
+        if not callable(reader):
+            return Decimal("0")
+        seconds = reader()
+        if type(seconds) is not Decimal or not seconds.is_finite() or seconds < 0:
+            return Decimal("0")
+        return seconds
+
     def _runtime_recovery_cycle_boundary(
         self, *, maximum_monotonic_gap_seconds=None
     ) -> bool:
@@ -1162,14 +1175,23 @@ class BotLoop:
             monotonic_seconds=self._runtime_recovery_monotonic(),
             wall_utc=self._runtime_recovery_wall_clock(),
         )
+        gap_limit = (
+            self._runtime_recovery_gap_seconds
+            if maximum_monotonic_gap_seconds is None
+            else maximum_monotonic_gap_seconds
+        )
+        # A bulk cancel can hold this thread in Sage for minutes (live
+        # 2026-12-25 02:14: 142 s for 33 offers, over the 135 s window). That
+        # is the bot's own work, not a clock jump, whichever step ran it.
+        cancel_seconds = self._take_cancel_call_seconds()
+        if cancel_seconds > 0:
+            gap_limit = Decimal(str(gap_limit)) + cancel_seconds
+            if cancel_seconds >= Decimal(str(self._runtime_recovery_gap_seconds)):
+                self._cycle_prices_stale = True
         decision = detect_discontinuity(
             self._runtime_recovery_baseline,
             sample,
-            maximum_monotonic_gap_seconds=(
-                self._runtime_recovery_gap_seconds
-                if maximum_monotonic_gap_seconds is None
-                else maximum_monotonic_gap_seconds
-            ),
+            maximum_monotonic_gap_seconds=gap_limit,
             maximum_wall_skew_seconds=self._runtime_recovery_skew_seconds,
         )
         if not decision.discontinuity:
@@ -1222,6 +1244,10 @@ class BotLoop:
             # object that claims to be in a running cycle must fail closed.
             return not bool(getattr(self, "_cycle_started_running", False))
         if not self._runtime_recovery_cycle_boundary():
+            return False
+        if phase_name != "cancel" and getattr(self, "_cycle_prices_stale", False):
+            # A cancel outlasted the continuity window, so this cycle's prices
+            # are minutes old. New wallet work waits for the next cycle.
             return False
         if not bool(getattr(self, "_market_runtime_required", False)):
             return True
@@ -11345,6 +11371,32 @@ class BotLoop:
         )
         return True
 
+    def _settle_submitted_cancels_while_fenced(self) -> None:
+        """Prove already submitted cancels while a clock gap fences the cycle.
+
+        Clock recovery cannot begin until the safety latch is clear, and only
+        settling those cancels clears it. Without this a gap that lands on an
+        unconfirmed cancel (a slow cancel, or the PC sleeping) holds the bot
+        read-only forever. Proof-only: no wallet action is started here.
+        """
+
+        try:
+            latch = database.get_runtime_safety_latch()
+            if (
+                type(latch) is not dict
+                or latch.get("state") != "tripped"
+                or latch.get("reason_code") != "UNRESOLVED_OPERATIONS"
+            ):
+                return
+            self.offer_manager.reconcile_submitted_cancels_only(wait=False)
+        except Exception as exc:
+            log_event(
+                "warning",
+                "fenced_cancel_settlement_failed",
+                "Could not check submitted cancels while the bot is read-only: "
+                f"{type(exc).__name__}",
+            )
+
     def _run_cancel_retry_pass(self) -> bool:
         """Retry durable cancels without crossing an unresolved submit boundary."""
 
@@ -11647,7 +11699,9 @@ class BotLoop:
     def _run_one_cycle(self):
         """Execute one complete trading cycle."""
         if not self._runtime_recovery_cycle_boundary():
+            self._settle_submitted_cancels_while_fenced()
             return False
+        self._cycle_prices_stale = False
         self._cycle_started_running = bool(self._running)
         self._recovery_state["cycle_probe_churn"] = False
         self._recovery_state["cycle_create_stalled"] = False
