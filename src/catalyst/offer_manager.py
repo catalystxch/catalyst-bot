@@ -16,6 +16,7 @@ Thread-safe via `_lock`. All mutating operations should be called while holding
 the lock, and any coin reservation crosses through shared state guarded here.
 """
 
+import functools
 import hashlib
 import json
 import os
@@ -533,6 +534,26 @@ def _full_node_block_time() -> Optional[int]:
     from coinset_client import CoinsetClient
 
     return CoinsetClient().get_latest_block_time()
+
+
+def _timed_cancel_call(method):
+    """Record how long the calling thread spends in one outermost cancel call."""
+
+    @functools.wraps(method)
+    def timed(self, *args, **kwargs):
+        timer = self.__dict__.setdefault("_cancel_call_timer", threading.local())
+        if getattr(timer, "active", False):
+            return method(self, *args, **kwargs)
+        timer.active = True
+        started = time.monotonic()
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            timer.active = False
+            elapsed = Decimal(str(max(0.0, time.monotonic() - started)))
+            timer.seconds = getattr(timer, "seconds", Decimal("0")) + elapsed
+
+    return timed
 
 
 class OfferManager:
@@ -8558,6 +8579,20 @@ class OfferManager:
             results[intent.trade_id] = result
         return results
 
+    def take_cancel_call_seconds(self) -> Decimal:
+        """Return and reset the time the calling thread spent cancelling.
+
+        The trading loop allows for this at its next clock check, so a slow
+        bulk cancel is not mistaken for the computer's clock jumping.
+        """
+
+        timer = self.__dict__.get("_cancel_call_timer")
+        seconds = getattr(timer, "seconds", Decimal("0"))
+        if timer is not None:
+            timer.seconds = Decimal("0")
+        return seconds
+
+    @_timed_cancel_call
     def cancel_offers(
         self,
         trade_ids: List[str],
