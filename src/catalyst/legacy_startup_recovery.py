@@ -669,6 +669,18 @@ def recover_legacy_sage_reservations(
                 or str(intent.get("network") or "").strip().lower() != safe_network
             ):
                 raise ValueError("submitted cancel authority binding is invalid")
+            if intent.get("lifecycle_state") == "terminal":
+                # A previous pass may have committed exact terminal proof and
+                # stopped before closing its cancellation. Re-reading history
+                # would produce a different evidence digest, not a replay.
+                superseded = database_module.resolve_cancel_superseded_by_terminal(
+                    blocker["operation_id"]
+                )
+                if superseded.get("resolved") is True:
+                    result["recovered"] += 1
+                else:
+                    result["remaining"] += 1
+                continue
             evidence = reconciliation_module.load_authoritative_evidence(
                 intent, wallet_facade=wallet_facade
             )

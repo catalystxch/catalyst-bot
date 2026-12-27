@@ -10325,6 +10325,35 @@ def test_prepared_cancel_can_be_superseded_only_by_durable_expiry(
         assert events[-1]["outcome"] == CANCEL_FAILED
 
 
+def test_startup_finishes_prepared_cancel_after_terminal_commit_crash(
+    isolated_database,
+):
+    import legacy_startup_recovery
+
+    _persist_created_offer()
+    _persist_cancel_prepared()
+    evidence = _evidence(
+        offers=[_offer(status=5, transaction_id="")],
+        transactions=[],
+        coins={COIN: _coin(COIN, asset_id="xch", amount=1000, offer_id=TRADE)},
+    )
+    assert reconcile_offer("intent-task9", evidence=evidence, now=AFTER)["applied"]
+
+    # Model a crash after the terminal offer commit but before its PREPARED
+    # cancellation is reconciled. No new wallet read is needed for that step.
+    result = legacy_startup_recovery.recover_legacy_sage_reservations(
+        wallet_fingerprint_hash=WALLET,
+        network=NETWORK,
+        wallet_facade=SimpleNamespace(),
+        config=SimpleNamespace(CAT_DECIMALS=3),
+    )
+    assert result == {"examined": 1, "recovered": 1, "remaining": 0}
+    assert database.get_unresolved_offer_operation_blockers() == []
+    assert (
+        database.get_authoritative_terminal_record(TRADE)["outcome"] == EXPIRED_PROVEN
+    )
+
+
 def test_released_expiry_coin_reappears_from_authoritative_wallet_snapshot(
     isolated_database,
 ):
