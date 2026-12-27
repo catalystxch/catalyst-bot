@@ -11760,19 +11760,16 @@ def recover_unsent_claimed_cancels_at_startup(
     import wallet as _wallet
 
     result = {"examined": 0, "recovered": 0}
-    latch = database.get_runtime_safety_latch()
-    if type(latch) is not dict or latch.get("state") != "tripped":
-        return result
-    try:
-        latched = json.loads(latch.get("blocking_operation_ids_json") or "[]")
-    except (TypeError, ValueError):
-        return result
+    # A resolved global latch does not mean every cancel claim is settled.
+    # Issue #348 left PREPARED journal blockers after the latch was released;
+    # looking only at latch-named IDs made startup wait forever.
     candidates = [
-        op
-        for op in latched
-        if type(op) is str
-        and op.startswith("cancel:")
-        and re.fullmatch(r"cancel:[0-9a-f]{64}", op) is not None
+        row["operation_id"]
+        for row in database.get_unresolved_offer_operation_blockers()
+        if row["operation_type"] == "CANCEL"
+        and row["phase"] == "PREPARED"
+        and row["attempt"] == 1
+        and re.fullmatch(r"cancel:[0-9a-f]{64}", row["operation_id"]) is not None
     ]
     if not candidates:
         return result

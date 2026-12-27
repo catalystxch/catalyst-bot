@@ -25116,8 +25116,8 @@ def finalize_unsent_claimed_cancel_at_startup(
     The normal completion fence refuses a claimed cancel while the latch is
     tripped so a stale runtime cannot race recovery. This recovery-only
     boundary instead requires, in one transaction: no live mutation lease
-    (no runtime exists to race), the latch tripped and naming this exact
-    operation, exactly one PREPARED journal event, an effect claim, and a
+    (no runtime exists to race), a resolved latch or a tripped latch naming
+    this exact operation, exactly one PREPARED journal event, an effect claim, and a
     non-blocking CANCEL_FAILED result. Wallet proof (offer still active,
     nothing pending) is the caller's; see
     offer_manager.recover_unsent_claimed_cancels_at_startup.
@@ -25155,12 +25155,14 @@ def finalize_unsent_claimed_cancel_at_startup(
             "SELECT state, blocking_operation_ids_json FROM runtime_safety_latch "
             "WHERE singleton_id=1"
         ).fetchone()
-        if (
-            latch is None
-            or latch["state"] != "tripped"
-            or operation_id not in json.loads(latch["blocking_operation_ids_json"])
+        if latch is None or not (
+            latch["state"] == "resolved"
+            or (
+                latch["state"] == "tripped"
+                and operation_id in json.loads(latch["blocking_operation_ids_json"])
+            )
         ):
-            raise ValueError("unsent cancel recovery requires its tripped latch")
+            raise ValueError("unsent cancel recovery requires a compatible latch")
         events = conn.execute(
             "SELECT phase FROM offer_operation_journal WHERE operation_id=?",
             (operation_id,),
