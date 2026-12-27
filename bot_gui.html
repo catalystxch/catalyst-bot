@@ -5961,6 +5961,12 @@
             justify-content: flex-end;
             min-width: 180px;
         }
+        /* An opened list is drawn on the browser's own white, so options need
+           both colours set or they inherit pale text and vanish. */
+        select option {
+            background-color: var(--bg-surface);
+            color: var(--text-primary);
+        }
         /* Close the Gap uses the same visual language as the Live Controls
            sliders: uppercase title, centred value, pill actions. */
         .lc-manual-panel.cg-panel {
@@ -5994,10 +6000,10 @@
             color: rgba(255,255,255,0.5); font-weight: 700;
         }
         .cg-select, .cg-hours {
-            background: rgba(255,255,255,0.06);
-            border: 1px solid rgba(255,255,255,0.12);
+            background: var(--overlay-w-06);
+            border: 1px solid var(--border-default);
             border-radius: 999px;
-            color: rgba(255,255,255,0.9);
+            color: var(--text-primary);
             font-size: 0.78em;
             padding: 6px 12px;
         }
