@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
@@ -129,6 +130,86 @@ def test_evidence_compaction_keeps_daily_non_sensitive_summary(isolated_db):
     assert summaries[0]["observation_count"] == 1
     assert summaries[0]["provider_id"] == "dexie"
     assert "raw_evidence" not in summaries[0]
+
+
+def _store_old_observations(count: int) -> None:
+    for index in range(count):
+        persist_provider_observation(
+            _provider_observation(NOW - timedelta(days=31, minutes=index))
+        )
+
+
+def _compact(**kwargs) -> dict:
+    return database.compact_market_provider_evidence(
+        before=NOW - timedelta(days=30), summarized_at=NOW, **kwargs
+    )
+
+
+def test_compaction_with_nothing_old_never_takes_the_write_lock(isolated_db):
+    """Live 2026-12-27: a cleanup that deleted nothing locked the database for
+    31 s, the safety heartbeat could not write, and the bot stopped itself."""
+    persist_provider_observation(_provider_observation(NOW))
+    database.get_connection().execute("PRAGMA busy_timeout=0")
+    other = sqlite3.connect(database.DB_PATH, isolation_level=None)
+    try:
+        other.execute("BEGIN IMMEDIATE")
+        result = _compact()
+    finally:
+        other.close()
+
+    assert result == {"deleted": 0, "summaries_written": 0}
+
+
+def test_compaction_never_reads_the_whole_table(isolated_db):
+    _store_old_observations(3)
+    persist_provider_observation(_provider_observation(NOW))
+    conn = database.get_connection()
+    statements = []
+    conn.set_trace_callback(statements.append)
+    try:
+        assert _compact()["deleted"] == 3
+    finally:
+        conn.set_trace_callback(None)
+
+    touching = [
+        sql
+        for sql in statements
+        if "market_provider_observations" in sql
+        and sql.lstrip().upper().startswith(("SELECT", "DELETE"))
+    ]
+    assert touching
+    scans = [
+        (sql, row[3])
+        for sql in touching
+        for row in conn.execute("EXPLAIN QUERY PLAN " + sql)
+        if row[3].startswith("SCAN market_provider_observations")
+    ]
+    assert scans == []
+
+
+def test_compaction_releases_the_lock_between_small_batches(isolated_db):
+    _store_old_observations(5)
+    conn = database.get_connection()
+    statements = []
+    conn.set_trace_callback(statements.append)
+    try:
+        result = _compact(batch_size=2)
+    finally:
+        conn.set_trace_callback(None)
+
+    assert result == {"deleted": 5, "summaries_written": 1}
+    assert statements.count("COMMIT") == 3
+    summaries = database.get_market_evidence_summaries(asset_id=ASSET_ID, limit=10)
+    assert [row["observation_count"] for row in summaries] == [5]
+
+
+def test_compaction_leaves_the_rest_for_next_time_when_out_of_time(isolated_db):
+    _store_old_observations(5)
+
+    assert _compact(batch_size=2, max_seconds=0)["deleted"] == 2
+    assert _compact(batch_size=2)["deleted"] == 3
+    summaries = database.get_market_evidence_summaries(asset_id=ASSET_ID, limit=10)
+    assert [row["observation_count"] for row in summaries] == [5]
 
 
 def test_bot_housekeeping_compacts_provider_evidence_after_thirty_days(monkeypatch):
