@@ -25478,6 +25478,7 @@ def resolve_cancel_superseded_by_terminal(operation_id: str) -> Dict[str, Any]:
         if not prepared_only and not submitted:
             conn.commit()
             return {"resolved": False, "reason": "cancel_not_submitted_unconfirmed"}
+        effect_attempted = True
         if prepared_only:
             lease = conn.execute(
                 "SELECT active,expires_at FROM runtime_mutation_lease WHERE singleton_id=1"
@@ -25494,9 +25495,18 @@ def resolve_cancel_superseded_by_terminal(operation_id: str) -> Dict[str, Any]:
                 "WHERE operation_id=? AND attempt=?",
                 (op, events[0]["attempt"]),
             ).fetchone()
-            if claim is None or claim["prepared_event_id"] != events[0]["event_id"]:
+            prepared_evidence = json.loads(events[0]["evidence_json"])
+            if (
+                claim is not None
+                and claim["prepared_event_id"] != events[0]["event_id"]
+            ) or (
+                claim is None
+                and prepared_evidence.get("effect_claim_protocol")
+                != "durable_cohort_claim_v1"
+            ):
                 conn.commit()
-                return {"resolved": False, "reason": "prepared_cancel_not_claimed"}
+                return {"resolved": False, "reason": "prepared_cancel_claim_unproven"}
+            effect_attempted = claim is not None
         finalized = events[-1]
         intent_id = finalized["intent_id"]
         intent_row = conn.execute(
@@ -25532,7 +25542,7 @@ def resolve_cancel_superseded_by_terminal(operation_id: str) -> Dict[str, Any]:
             "attempt": finalized["attempt"],
             "cohort_id": finalized_evidence.get("cohort_id"),
             "member_id": finalized_evidence.get("member_id"),
-            "effect_attempted": True,
+            "effect_attempted": effect_attempted,
             "cancel_result": cancel_result,
             "superseded_by": {
                 "terminal_event_id": terminal["event_id"],

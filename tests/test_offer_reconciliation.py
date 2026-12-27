@@ -10312,7 +10312,7 @@ def test_prepared_cancel_can_be_superseded_only_by_durable_expiry(
         conn.commit()
 
     recovered = database.resolve_cancel_superseded_by_terminal(f"cancel:{TRADE}")
-    expected = proven_expiry and not live_lease and claim_effect
+    expected = proven_expiry and not live_lease
     assert recovered["resolved"] is expected
     blockers = database.get_unresolved_offer_operation_blockers()
     assert bool(blockers) is not expected
@@ -10325,13 +10325,40 @@ def test_prepared_cancel_can_be_superseded_only_by_durable_expiry(
         assert events[-1]["outcome"] == CANCEL_FAILED
 
 
+def test_prepared_cancel_without_claim_protocol_stays_blocked(isolated_database):
+    _persist_created_offer()
+    database.prepare_offer_cancel(
+        operation_id=f"cancel:{TRADE}",
+        event_id=PREPARED_EVENT_ID,
+        trade_id=TRADE,
+        intent_id="intent-task9",
+        attempt=1,
+        wallet_identity_json={"wallet_fingerprint_hash": WALLET, "network": NETWORK},
+        evidence_json={"trade_id": TRADE},
+        prepared_at=AT,
+    )
+    evidence = _evidence(
+        offers=[_offer(status=5, transaction_id="")],
+        transactions=[],
+        coins={COIN: _coin(COIN, asset_id="xch", amount=1000, offer_id=TRADE)},
+    )
+    assert reconcile_offer("intent-task9", evidence=evidence, now=AFTER)["applied"]
+    assert (
+        database.resolve_cancel_superseded_by_terminal(f"cancel:{TRADE}")["resolved"]
+        is False
+    )
+    assert len(database.get_unresolved_offer_operation_blockers()) == 1
+
+
+@pytest.mark.parametrize("claim_effect", [False, True])
 def test_startup_finishes_prepared_cancel_after_terminal_commit_crash(
     isolated_database,
+    claim_effect,
 ):
     import legacy_startup_recovery
 
     _persist_created_offer()
-    _persist_cancel_prepared()
+    _persist_cancel_prepared(claim_effect=claim_effect)
     evidence = _evidence(
         offers=[_offer(status=5, transaction_id="")],
         transactions=[],
