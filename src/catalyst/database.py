@@ -37137,26 +37137,87 @@ def claim_offer_book_improvement(
 
 
 def compact_market_provider_evidence(
-    *, before: datetime, summarized_at: datetime
+    *,
+    before: datetime,
+    summarized_at: datetime,
+    batch_size: int = 100,
+    max_seconds: float = 2.0,
 ) -> Dict[str, int]:
-    """Replace detailed old evidence with non-sensitive daily counts."""
+    """Replace detailed old evidence with non-sensitive daily counts.
+
+    Works in small transactions through the (asset_id, observed_at) index, and
+    takes the write lock only when there is something to remove. Filtering on
+    ``observed_at`` alone read the whole table with the lock held: live
+    2026-12-27 that took 31 s on a 3.5 GB database, the mutation lease
+    heartbeat could not write, and the bot stopped itself.
+
+    Stops after ``max_seconds``; what is left goes on the next housekeeping.
+    """
 
     cutoff = _market_evidence_timestamp(before, "before")
     summarized = _market_evidence_timestamp(summarized_at, "summarized_at")
     conn = get_connection()
+    deadline = time.monotonic() + max_seconds
+    deleted = 0
+    written = set()
+
+    def _result() -> Dict[str, int]:
+        return {"deleted": deleted, "summaries_written": len(written)}
+
+    asset_id = ""
+    while True:
+        # Step from asset to asset through the index instead of scanning.
+        asset_id = conn.execute(
+            "SELECT MIN(asset_id) FROM market_provider_observations WHERE asset_id > ?",
+            (asset_id,),
+        ).fetchone()[0]
+        if asset_id is None:
+            return _result()
+        while conn.execute(
+            "SELECT 1 FROM market_provider_observations "
+            "WHERE asset_id = ? AND observed_at < ? LIMIT 1",
+            (asset_id, cutoff),
+        ).fetchone():
+            removed, keys = _compact_market_evidence_batch(
+                conn, asset_id, cutoff, summarized, batch_size
+            )
+            deleted += removed
+            written |= keys
+            if time.monotonic() >= deadline:
+                return _result()
+
+
+def _compact_market_evidence_batch(
+    conn: sqlite3.Connection,
+    asset_id: str,
+    cutoff: str,
+    summarized: str,
+    batch_size: int,
+) -> tuple[int, set]:
+    """Count and delete one batch in one transaction, so no row counts twice."""
     try:
         conn.execute("BEGIN IMMEDIATE")
-        groups = conn.execute(
+        rows = conn.execute(
             """
-            SELECT asset_id, substr(observed_at, 1, 10) AS summary_day,
-                   provider_id, capability, quality, COUNT(*) AS observation_count
+            SELECT rowid AS row_id, substr(observed_at, 1, 10) AS summary_day,
+                   provider_id, capability, quality
             FROM market_provider_observations
-            WHERE observed_at < ?
-            GROUP BY asset_id, summary_day, provider_id, capability, quality
+            WHERE asset_id = ? AND observed_at < ?
+            LIMIT ?
             """,
-            (cutoff,),
+            (asset_id, cutoff, batch_size),
         ).fetchall()
-        for row in groups:
+        counts: Dict[tuple, int] = {}
+        for row in rows:
+            key = (
+                asset_id,
+                row["summary_day"],
+                row["provider_id"],
+                row["capability"],
+                row["quality"],
+            )
+            counts[key] = counts.get(key, 0) + 1
+        for key, count in counts.items():
             conn.execute(
                 """
                 INSERT INTO market_evidence_summaries (
@@ -37168,21 +37229,14 @@ def compact_market_provider_evidence(
                     observation_count=observation_count + excluded.observation_count,
                     summarized_at=excluded.summarized_at
                 """,
-                (
-                    row["asset_id"],
-                    row["summary_day"],
-                    row["provider_id"],
-                    row["capability"],
-                    row["quality"],
-                    row["observation_count"],
-                    summarized,
-                ),
+                (*key, count, summarized),
             )
-        deleted = conn.execute(
-            "DELETE FROM market_provider_observations WHERE observed_at < ?", (cutoff,)
-        ).rowcount
+        conn.executemany(
+            "DELETE FROM market_provider_observations WHERE rowid = ?",
+            [(row["row_id"],) for row in rows],
+        )
         conn.commit()
-        return {"deleted": int(deleted), "summaries_written": len(groups)}
+        return len(rows), set(counts)
     except Exception:
         conn.rollback()
         raise
