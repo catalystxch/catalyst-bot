@@ -10285,6 +10285,46 @@ def test_exact_expiry_proof_persists_terminal_and_releases_selected_coin(
     )
 
 
+@pytest.mark.parametrize("proven_expiry", [False, True])
+@pytest.mark.parametrize("live_lease", [False, True])
+@pytest.mark.parametrize("claim_effect", [False, True])
+def test_prepared_cancel_can_be_superseded_only_by_durable_expiry(
+    isolated_database, proven_expiry, live_lease, claim_effect
+):
+    _persist_created_offer()
+    _persist_cancel_prepared(claim_effect=claim_effect)
+    if proven_expiry:
+        evidence = _evidence(
+            offers=[_offer(status=5, transaction_id="")],
+            transactions=[],
+            coins={COIN: _coin(COIN, asset_id="xch", amount=1000, offer_id=TRADE)},
+        )
+        result = reconcile_offer("intent-task9", evidence=evidence, now=AFTER)
+        assert result["classification"] == EXPIRED_PROVEN
+        assert result["applied"] is True
+
+    if live_lease:
+        conn = database.get_connection()
+        conn.execute(
+            "UPDATE runtime_mutation_lease SET active=1, "
+            "expires_at='2999-01-01T00:00:00.000000Z' WHERE singleton_id=1"
+        )
+        conn.commit()
+
+    recovered = database.resolve_cancel_superseded_by_terminal(f"cancel:{TRADE}")
+    expected = proven_expiry and not live_lease and claim_effect
+    assert recovered["resolved"] is expected
+    blockers = database.get_unresolved_offer_operation_blockers()
+    assert bool(blockers) is not expected
+    if proven_expiry:
+        assert database.get_offer(TRADE)["status"] == "expired"
+        assert database.get_coin_state(COIN)["status"] == "free"
+    if expected:
+        events = database.get_offer_operation_events(f"cancel:{TRADE}")
+        assert [row["phase"] for row in events] == ["PREPARED", "RECONCILED"]
+        assert events[-1]["outcome"] == CANCEL_FAILED
+
+
 def test_released_expiry_coin_reappears_from_authoritative_wallet_snapshot(
     isolated_database,
 ):

@@ -352,12 +352,14 @@ def test_prepared_creation_with_authoritatively_unlocked_input_is_failed_closed(
     assert calls[-1][1]["resolved_operation_ids"] == [operation_id]
 
 
+@pytest.mark.parametrize("prepared_cancel", [False, True])
 @pytest.mark.parametrize(
     "terminal_classification",
     ["CANCELLED_PROVEN", "FILLED_PROVEN", "EXPIRED_PROVEN"],
 )
 def test_submitted_cancel_is_recovered_from_exact_authoritative_sage_proof(
     terminal_classification,
+    prepared_cancel,
 ):
     """Any proven terminal offer must not strand the next desktop startup."""
     import legacy_startup_recovery
@@ -380,8 +382,8 @@ def test_submitted_cancel_is_recovered_from_exact_authoritative_sage_proof(
         "operation_id": operation_id,
         "operation_type": "CANCEL",
         "intent_id": intent_id,
-        "phase": "FINALIZED",
-        "outcome": "CANCEL_SUBMITTED_UNCONFIRMED",
+        "phase": "PREPARED" if prepared_cancel else "FINALIZED",
+        "outcome": "PREPARED" if prepared_cancel else "CANCEL_SUBMITTED_UNCONFIRMED",
         "blocks_mutation": 1,
     }
     evidence = {
@@ -398,6 +400,9 @@ def test_submitted_cancel_is_recovered_from_exact_authoritative_sage_proof(
         get_legacy_startup_reservation_candidates=lambda limit=128: [],
         get_unresolved_offer_operation_blockers=lambda: [blocker],
         get_offer_intent=lambda requested: intent if requested == intent_id else None,
+        resolve_cancel_superseded_by_terminal=lambda requested: (
+            calls.append(("superseded", requested)) or {"resolved": True}
+        ),
     )
     reconciliation = SimpleNamespace(
         EXPIRED_PROVEN="EXPIRED_PROVEN",
@@ -429,7 +434,10 @@ def test_submitted_cancel_is_recovered_from_exact_authoritative_sage_proof(
     )
 
     assert result == {"examined": 1, "recovered": 1, "remaining": 0}
-    assert [call[0] for call in calls] == ["evidence", "context", "reconcile"]
+    expected = ["evidence", "context", "reconcile"]
+    if prepared_cancel and terminal_classification != "CANCELLED_PROVEN":
+        expected.append("superseded")
+    assert [call[0] for call in calls] == expected
     assert calls[2][1] == intent_id
     assert calls[2][2]["cancel_context"] is cancel_context
     assert calls[2][2]["evidence"] is evidence

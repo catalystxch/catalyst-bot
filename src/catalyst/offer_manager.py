@@ -7980,10 +7980,15 @@ class OfferManager:
                 or (
                     is_superseded
                     and (
-                        len(events) != 3
-                        or events[1]["phase"] != "FINALIZED"
-                        or events[1]["outcome"]
-                        not in {CANCEL_SUBMITTED_UNCONFIRMED, CANCEL_UNKNOWN}
+                        len(events) not in {2, 3}
+                        or (
+                            len(events) == 3
+                            and (
+                                events[1]["phase"] != "FINALIZED"
+                                or events[1]["outcome"]
+                                not in {CANCEL_SUBMITTED_UNCONFIRMED, CANCEL_UNKNOWN}
+                            )
+                        )
                         or result["outcome"] != CANCEL_FAILED
                         or type(final_evidence.get("superseded_by")) is not dict
                     )

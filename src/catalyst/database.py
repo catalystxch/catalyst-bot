@@ -25461,17 +25461,43 @@ def resolve_cancel_superseded_by_terminal(operation_id: str) -> Dict[str, Any]:
             (op,),
         ).fetchall()
         events = [validate_offer_operation_event(dict(row)) for row in rows]
-        if (
-            len(events) != 2
-            or events[0]["phase"] != "PREPARED"
-            or events[1]["phase"] != "FINALIZED"
-            or events[1]["outcome"]
-            not in {"CANCEL_SUBMITTED_UNCONFIRMED", "CANCEL_UNKNOWN"}
-            or events[1]["blocks_mutation"] != 1
-        ):
+        prepared_only = (
+            len(events) == 1
+            and events[0]["phase"] == "PREPARED"
+            and events[0]["outcome"] == "PREPARED"
+            and events[0]["blocks_mutation"] == 1
+        )
+        submitted = (
+            len(events) == 2
+            and events[0]["phase"] == "PREPARED"
+            and events[1]["phase"] == "FINALIZED"
+            and events[1]["outcome"]
+            in {"CANCEL_SUBMITTED_UNCONFIRMED", "CANCEL_UNKNOWN"}
+            and events[1]["blocks_mutation"] == 1
+        )
+        if not prepared_only and not submitted:
             conn.commit()
             return {"resolved": False, "reason": "cancel_not_submitted_unconfirmed"}
-        finalized = events[1]
+        if prepared_only:
+            lease = conn.execute(
+                "SELECT active,expires_at FROM runtime_mutation_lease WHERE singleton_id=1"
+            ).fetchone()
+            if (
+                lease
+                and lease["active"]
+                and str(lease["expires_at"] or "") > _stability_wall_clock()
+            ):
+                conn.commit()
+                return {"resolved": False, "reason": "live_runtime_lease"}
+            claim = conn.execute(
+                "SELECT prepared_event_id FROM offer_cancel_effect_claims "
+                "WHERE operation_id=? AND attempt=?",
+                (op, events[0]["attempt"]),
+            ).fetchone()
+            if claim is None or claim["prepared_event_id"] != events[0]["event_id"]:
+                conn.commit()
+                return {"resolved": False, "reason": "prepared_cancel_not_claimed"}
+        finalized = events[-1]
         intent_id = finalized["intent_id"]
         intent_row = conn.execute(
             "SELECT * FROM offer_intents WHERE intent_id=?", (intent_id,)
@@ -25491,7 +25517,7 @@ def resolve_cancel_superseded_by_terminal(operation_id: str) -> Dict[str, Any]:
         ):
             conn.commit()
             return {"resolved": False, "reason": "offer_not_terminal"}
-        terminal = dict(terminal_row)
+        terminal = validate_offer_operation_event(dict(terminal_row))
         finalized_evidence = json.loads(finalized["evidence_json"])
         from cancel_outcomes import cancellation_result
 

@@ -635,8 +635,17 @@ def recover_legacy_sage_reservations(
         for blocker in blockers
         if type(blocker) is dict
         and blocker.get("operation_type") == "CANCEL"
-        and blocker.get("phase") == "FINALIZED"
-        and blocker.get("outcome") in {"CANCEL_SUBMITTED_UNCONFIRMED", "CANCEL_UNKNOWN"}
+        and (
+            (
+                blocker.get("phase") == "PREPARED"
+                and blocker.get("outcome") == "PREPARED"
+            )
+            or (
+                blocker.get("phase") == "FINALIZED"
+                and blocker.get("outcome")
+                in {"CANCEL_SUBMITTED_UNCONFIRMED", "CANCEL_UNKNOWN"}
+            )
+        )
         and blocker.get("blocks_mutation") == 1
     ]
     result["examined"] += len(submitted_cancels)
@@ -784,6 +793,17 @@ def recover_legacy_sage_reservations(
                 and reconciled.get("applied") is True
                 and reconciled.get("classification") == terminal_classification
             ):
+                if (
+                    blocker.get("phase") == "PREPARED"
+                    and terminal_classification
+                    != reconciliation_module.CANCELLED_PROVEN
+                ):
+                    superseded = database_module.resolve_cancel_superseded_by_terminal(
+                        blocker["operation_id"]
+                    )
+                    if superseded.get("resolved") is not True:
+                        result["remaining"] += 1
+                        continue
                 result["recovered"] += 1
             else:
                 result["remaining"] += 1
