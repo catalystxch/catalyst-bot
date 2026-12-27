@@ -10424,6 +10424,99 @@ def test_released_expiry_coin_reappears_from_authoritative_wallet_snapshot(
     assert coin["trade_id"] is None
 
 
+@pytest.mark.parametrize("side,asset", [("buy", "xch"), ("sell", "cat")])
+def test_selectable_released_expiry_coin_can_fund_coin_prep(
+    isolated_database, side, asset
+):
+    from coin_prep_batch_plan import CoinSnapshot, SelectableCoin, TargetOutput
+    from coin_prep_fee_funding import prepare_fee_inventory
+
+    _persist_created_offer(side=side)
+    evidence = _evidence(
+        offers=[_offer(status=5, transaction_id="", side=side)],
+        transactions=[],
+        coins={
+            COIN: _coin(
+                COIN,
+                asset_id="xch" if side == "buy" else ASSET,
+                amount=1000,
+                offer_id=TRADE,
+            )
+        },
+    )
+    assert reconcile_offer("intent-task9", evidence=evidence, now=AFTER)["applied"]
+    protected = database.get_coin_reconciliation_protected_ids([COIN])
+    snapshot = CoinSnapshot(
+        (
+            SelectableCoin(
+                asset,
+                COIN.removeprefix("0x"),
+                1000,
+                protected=database.norm_coin_id(COIN) in protected,
+            ),
+        )
+    )
+    funding = prepare_fee_inventory(
+        snapshot,
+        (TargetOutput(asset, "replacement", 0, 900, 0),),
+        {"xch": 0, "cat": 0},
+    )
+    assert funding["principal_funded"] is True
+    assert protected == []
+    # The planning query must not loosen legacy mutation/projection guards.
+    assert database.upsert_coin(COIN, asset, 1000) is False
+
+
+@pytest.mark.parametrize("terminal_spent", [False, True])
+def test_prep_funding_still_fences_active_offers_and_proven_spends(
+    isolated_database, terminal_spent
+):
+    _persist_created_offer()
+    if terminal_spent:
+        assert reconcile_offer("intent-task9", evidence=_evidence(), now=AFTER)[
+            "applied"
+        ]
+    assert database.get_coin_reconciliation_protected_ids([COIN]) == [
+        database.norm_coin_id(COIN)
+    ]
+
+
+def test_released_expiry_coin_with_a_new_offer_reservation_is_still_fenced(
+    isolated_database,
+):
+    _persist_created_offer()
+    evidence = _evidence(
+        offers=[_offer(status=5, transaction_id="")],
+        transactions=[],
+        coins={COIN: _coin(COIN, asset_id="xch", amount=1000, offer_id=TRADE)},
+    )
+    assert reconcile_offer("intent-task9", evidence=evidence, now=AFTER)["applied"]
+    database.prepare_offer_intent(
+        intent_id="reuse-expired",
+        operation_id="create:reuse-expired",
+        event_id="create:reuse-expired:prepared",
+        run_id="run-task9",
+        wallet_fingerprint_hash=WALLET,
+        network=NETWORK,
+        asset_id=ASSET,
+        side="buy",
+        tier="inner",
+        purpose="normal_lifecycle",
+        slot_key="slot:reuse-expired",
+        generation=0,
+        offered_amount_atomic="1000",
+        requested_amount_atomic="2000",
+        selected_coin_ids_json=[COIN],
+        wallet_identity_json={"wallet_fingerprint_hash": WALLET, "network": NETWORK},
+        evidence_json={"reuse": "released coin"},
+        prepared_at=AFTER,
+        reserve_selected_coins=False,
+    )
+    assert database.get_coin_reconciliation_protected_ids([COIN]) == [
+        database.norm_coin_id(COIN)
+    ]
+
+
 def test_exact_expiry_with_later_spent_input_retires_stale_lock_as_spent(
     isolated_database,
 ):

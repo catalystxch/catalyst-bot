@@ -12487,7 +12487,10 @@ def _coin_terminal_mutation_is_protected(
 
 
 def _batch_coin_terminal_mutation_protection(
-    conn: sqlite3.Connection, coin_ids: list[str]
+    conn: sqlite3.Connection,
+    coin_ids: list[str],
+    *,
+    protect_released_outcomes: bool = True,
 ) -> set[str]:
     """Snapshot every mutation fence once for a wallet coin batch.
 
@@ -12511,7 +12514,10 @@ def _batch_coin_terminal_mutation_protection(
         if row["coin_id"]
     }
     for coin_id in requested & outcome_candidates:
-        if _authoritative_coin_outcome(conn, coin_id) is not None:
+        outcome = _authoritative_coin_outcome(conn, coin_id)
+        if outcome is not None and (
+            protect_released_outcomes or outcome["disposition"] == "spent"
+        ):
             protected.add(coin_id)
 
     protected.update(
@@ -12569,8 +12575,10 @@ def get_coin_reconciliation_protected_ids(coin_ids: Any) -> List[str]:
     reconciled; otherwise the planner repeatedly selects a source that
     :func:`claim_wallet_effect` is required to reject.
 
-    This bounded batch API gives planners the same protection decision used by
-    database mutations without opening the private SQL projection to callers.
+    A validated expiry releases its unspent input for reuse. Planning therefore
+    excludes proven spends, not released outcomes; active effect/offer claims
+    still fence either kind. Legacy projection mutations retain their stricter
+    terminal-history guard.
     """
 
     if type(coin_ids) not in {list, tuple, set}:
@@ -12583,7 +12591,11 @@ def get_coin_reconciliation_protected_ids(coin_ids: Any) -> List[str]:
     if not normalized:
         return []
     conn = get_connection()
-    return sorted(_batch_coin_terminal_mutation_protection(conn, normalized))
+    return sorted(
+        _batch_coin_terminal_mutation_protection(
+            conn, normalized, protect_released_outcomes=False
+        )
+    )
 
 
 # Rule B bounds.  A confirmed operation is only reconsidered after it has been
