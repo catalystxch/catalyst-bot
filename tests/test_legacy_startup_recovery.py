@@ -353,6 +353,7 @@ def test_prepared_creation_with_authoritatively_unlocked_input_is_failed_closed(
 
 
 @pytest.mark.parametrize("prepared_cancel", [False, True])
+@pytest.mark.parametrize("native_context_missing", [False, True])
 @pytest.mark.parametrize(
     "terminal_classification",
     ["CANCELLED_PROVEN", "FILLED_PROVEN", "EXPIRED_PROVEN"],
@@ -360,6 +361,8 @@ def test_prepared_creation_with_authoritatively_unlocked_input_is_failed_closed(
 def test_submitted_cancel_is_recovered_from_exact_authoritative_sage_proof(
     terminal_classification,
     prepared_cancel,
+    native_context_missing,
+    monkeypatch,
 ):
     """Any proven terminal offer must not strand the next desktop startup."""
     import legacy_startup_recovery
@@ -424,6 +427,16 @@ def test_submitted_cancel_is_recovered_from_exact_authoritative_sage_proof(
         ),
     )
 
+    if native_context_missing:
+        monkeypatch.setattr(
+            legacy_startup_recovery,
+            "_native_bulk_cancel_manifest",
+            lambda *_args: {"members": [{"operation_id": operation_id}]},
+        )
+        reconciliation._derive_sage_bulk_cancel_context = lambda *_args, **_kwargs: (
+            calls.append(("bulk-context",)) or None
+        )
+
     result = legacy_startup_recovery.recover_legacy_sage_reservations(
         wallet_fingerprint_hash=WALLET_HASH,
         network="mainnet",
@@ -433,13 +446,25 @@ def test_submitted_cancel_is_recovered_from_exact_authoritative_sage_proof(
         config=SimpleNamespace(CAT_DECIMALS=3),
     )
 
+    if native_context_missing and (
+        not prepared_cancel or terminal_classification == "CANCELLED_PROVEN"
+    ):
+        assert result == {"examined": 1, "recovered": 0, "remaining": 1}
+        assert [call[0] for call in calls] == ["evidence", "bulk-context"]
+        return
     assert result == {"examined": 1, "recovered": 1, "remaining": 0}
-    expected = ["evidence", "context", "reconcile"]
+    expected = [
+        "evidence",
+        "bulk-context" if native_context_missing else "context",
+        "reconcile",
+    ]
     if prepared_cancel and terminal_classification != "CANCELLED_PROVEN":
         expected.append("superseded")
     assert [call[0] for call in calls] == expected
     assert calls[2][1] == intent_id
-    assert calls[2][2]["cancel_context"] is cancel_context
+    assert calls[2][2]["cancel_context"] is (
+        None if native_context_missing else cancel_context
+    )
     assert calls[2][2]["evidence"] is evidence
 
 

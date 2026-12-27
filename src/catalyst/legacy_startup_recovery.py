@@ -698,7 +698,13 @@ def recover_legacy_sage_reservations(
                     database_module=database_module,
                     observed_at=observed_at,
                 )
-                if type(cancel_context) is not dict:
+                # A PREPARED crash has no submitted native-cancel result yet.
+                # That does not invalidate independent expiry/fill proof;
+                # CANCELLED_PROVEN still requires its exact context below.
+                if (
+                    type(cancel_context) is not dict
+                    and blocker.get("phase") != "PREPARED"
+                ):
                     result["remaining"] += 1
                     continue
             else:
@@ -747,6 +753,14 @@ def recover_legacy_sage_reservations(
                     and type(cancel_context) is not dict
                 )
             ):
+                if blocker.get("phase") == "PREPARED":
+                    from super_log import slog
+
+                    slog(
+                        "SAFETY",
+                        "Prepared cancellation still awaits authoritative terminal proof",
+                        {"reason_code": classification.get("reason_code", "UNKNOWN")},
+                    )
                 result["remaining"] += 1
                 continue
             reconcile_intent_ids = [intent_id]
@@ -807,7 +821,15 @@ def recover_legacy_sage_reservations(
                 result["recovered"] += 1
             else:
                 result["remaining"] += 1
-        except Exception:
+        except Exception as exc:
+            if blocker.get("phase") == "PREPARED":
+                from super_log import slog
+
+                slog(
+                    "SAFETY",
+                    "Prepared cancellation terminal recovery remains blocked",
+                    {"error_type": type(exc).__name__, "detail": str(exc)[:200]},
+                )
             result["remaining"] += 1
 
     # A reconciliation implementation can fail closed after recording a
