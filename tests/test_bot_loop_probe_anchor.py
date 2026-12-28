@@ -412,8 +412,16 @@ class ProbeAnchorTests(unittest.TestCase):
             bot_loop.BotLoop, "_enter_runtime_effect_phase", return_value=True
         )
         self._effect_gate_patcher.start()
+        # The real check reads a process-wide safety gate other tests may close.
+        self._cancel_wait_patcher = patch.object(
+            bot_loop.BotLoop,
+            "_wallet_mutations_wait_on_unresolved_operation",
+            return_value=False,
+        )
+        self._cancel_wait_patcher.start()
 
     def tearDown(self):
+        self._cancel_wait_patcher.stop()
         self._effect_gate_patcher.stop()
         self._cfg_patcher.stop()
 

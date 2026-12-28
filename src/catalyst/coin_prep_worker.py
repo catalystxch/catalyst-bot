@@ -2173,6 +2173,11 @@ class CoinPrepWorker:
         """Remember the price the finished sell coins were sized from."""
         if not getattr(self, "cat_target_coins", 0):
             return
+        targets = getattr(self, "_approved_targets", ())
+        if targets and not any(target.asset == "cat" for target in targets):
+            # Buy-only without tiers still passes a token target, but the
+            # approved plan made no sell coins, so theirs keep their price.
+            return
         try:
             from coin_sizing import record_sell_sizing_mid
 

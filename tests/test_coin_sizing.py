@@ -6,8 +6,10 @@ every sell coin held about 65% more tokens than its offer used.
 """
 
 import json
+import sqlite3
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal as D
+from types import SimpleNamespace
 
 import pytest
 
@@ -350,3 +352,40 @@ def test_an_approval_from_before_the_update_still_matches():
     assert execution.configurations_match(current, old)
     changed = {**current, "COIN_PREP_BUY_HEADROOM_PCT": {"kind": "int", "value": 2}}
     assert not execution.configurations_match(changed, old)
+
+
+def test_an_unreadable_approval_uses_the_current_price(market, monkeypatch):
+    def broken(_approval_id):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(database, "get_coin_prep_fee_approval_context", broken)
+    price = coin_sizing.starting_sell_sizing_mid(ASSET, "0.0001", approval_id="x")
+    assert price == coin_sizing.current_sell_sizing_mid(ASSET, "0.0001")
+
+
+def test_a_failed_price_lookup_uses_the_midpoint(market, monkeypatch):
+    def broken(_asset_id):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(
+        coin_sizing.database, "get_latest_market_confidence_snapshot", broken
+    )
+    assert coin_sizing.current_sell_sizing_mid(ASSET, D("0.0001045")) == D("0.0001045")
+    assert coin_sizing.sell_sizing_for_page(ASSET)["sell_sizing_mid"] is None
+
+
+@pytest.mark.parametrize("assets, recorded", [(["xch"], "0.0002"), (["cat"], "0.0003")])
+def test_a_run_that_made_no_sell_coins_keeps_the_recorded_price(
+    market, monkeypatch, assets, recorded
+):
+    from coin_prep_worker import CoinPrepWorker
+
+    coin_sizing.record_sell_sizing_mid(ASSET, "0.0002")
+    monkeypatch.setenv("CAT_ASSET_ID", ASSET)
+    monkeypatch.setenv("_CLI_LIVE_PRICE", "0.0003")
+    worker = CoinPrepWorker.__new__(CoinPrepWorker)
+    worker.cat_target_coins = 50  # both launchers pass this for buy-only runs
+    worker._approved_targets = [SimpleNamespace(asset=a) for a in assets]
+    worker.log = lambda *_: None
+    worker._record_sell_sizing_price()
+    assert coin_sizing.recorded_sell_sizing_mid(ASSET) == D(recorded)

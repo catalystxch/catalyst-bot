@@ -141,6 +141,8 @@ def loop(monkeypatch):
         "_handle_close_gap_requotes": None,
         "_close_gap_mark_requoted": None,
         "_record_shock_requote": None,
+        # The real one reads a process-wide safety gate other tests may close.
+        "_wallet_mutations_wait_on_unresolved_operation": False,
     }.items():
         monkeypatch.setattr(lp, name, lambda *a, _v=value, **k: _v, raising=False)
     monkeypatch.setattr(lp, "_config_enables_side", lambda side: side == "buy")
