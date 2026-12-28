@@ -589,6 +589,7 @@ def consume_fast_reconcile() -> bool:
 
 from tx_fees import (
     fee_pool_enabled,
+    fee_pool_urgent_floor,
     get_effective_transaction_fee_mojos,
     get_fee_coin_size_mojos,
     get_fee_coin_size_xch,
@@ -8120,7 +8121,7 @@ class CoinManager:
         fee_target = get_fee_pool_count()
         if fee_target <= 0:
             return None
-        floor = max(5, fee_target // 4)
+        floor = fee_pool_urgent_floor(fee_target)
         have = int(self._tier_spares.get("xch", {}).get("fees", 0) or 0)
         if have >= floor:
             return None
@@ -8150,7 +8151,7 @@ class CoinManager:
         # stalls live requotes (live 2026-11-26: a 41/50 refill blocked a
         # requote).  Above the urgent floor the refill waits; below it the
         # pool is refilled regardless, since cancels need it.
-        fee_urgent_floor = max(5, fee_target // 4)
+        fee_urgent_floor = fee_pool_urgent_floor(fee_target)
         if fee_xch_mojos <= 0 or fee_xch_have >= fee_threshold:
             return None
         urgent = fee_xch_have < fee_urgent_floor

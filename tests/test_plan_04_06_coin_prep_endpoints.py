@@ -1051,6 +1051,40 @@ class TestCoinPrepVerify(_FlaskBase):
         self.assertTrue(body["all_sufficient"])
         self.assertTrue(body["balance_sufficient"])
 
+    def test_a_slightly_low_fee_pool_does_not_ask_for_coin_prep(self):
+        """Cancel All spends fee coins, and the bot refills them while running."""
+        query = (
+            "tier_enabled=true&inner_xch=1&inner_xch_count=2&inner_cat=5"
+            "&new_inner_cat=10&inner_cat_count=2&fees_xch=0.0035&fees_xch_count=50"
+        )
+        for fee_coins, ready in ((50, True), (45, True), (12, True), (11, False)):
+            with self.subTest(fee_coins=fee_coins):
+                body = self._verify_with_tokens(
+                    query,
+                    tokens=3_000_000_000_000,
+                    coins=(10**12, 10**12, 5_000, 5_000) + (3_500_000_000,) * fee_coins,
+                )
+                self.assertEqual(body["all_sufficient"], ready)
+                self.assertEqual(body["tiers"]["fees"]["xch_have"], fee_coins)
+
+    def test_a_tiny_fee_pool_is_ready_only_when_full(self):
+        query = "tier_enabled=true&fees_xch=0.0035&fees_xch_count=3"
+        for fee_coins, ready in ((3, True), (2, False)):
+            with self.subTest(fee_coins=fee_coins):
+                body = self._verify_with_tokens(
+                    query, tokens=10**12, coins=(3_500_000_000,) * fee_coins
+                )
+                self.assertEqual(body["all_sufficient"], ready)
+
+    def test_a_low_fee_pool_does_not_hide_a_missing_trading_coin(self):
+        body = self._verify_with_tokens(
+            "tier_enabled=true&inner_xch=1&inner_xch_count=2"
+            "&fees_xch=0.0035&fees_xch_count=50",
+            tokens=3_000_000_000_000,
+            coins=(10**12,) + (3_500_000_000,) * 45,
+        )
+        self.assertFalse(body["all_sufficient"])
+
     def test_drifted_coins_are_costed_as_new_ones(self):
         drift = [{"side": "cat", "tier": "inner", "ratio": "0.4", "coin_count": 2}]
         body = self._verify_with_tokens(

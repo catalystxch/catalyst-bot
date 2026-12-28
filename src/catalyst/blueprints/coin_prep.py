@@ -49,6 +49,7 @@ from database import (
     log_event,
 )
 from pc_diagnostics import collect_pc_diagnostics as _collect_pc_diagnostics
+from tx_fees import fee_pool_urgent_floor
 
 
 # Package directory — the parent of blueprints/ (i.e. src/catalyst/).
@@ -2411,9 +2412,14 @@ def api_coin_prep_verify(_args=None):
                     and cat_needed > 0
                     and liquidity_mode != "buy_only"
                 )
+                xch_required = xch_needed
+                if tier == "fees" and bootstrap_context is None:
+                    # The running bot refills fee coins itself, so only a pool
+                    # below its urgent floor needs a Coin Prep.
+                    xch_required = min(xch_needed, fee_pool_urgent_floor(xch_needed))
                 sufficient = (
                     (
-                        ((not needs_xch) or xch_have >= xch_needed)
+                        ((not needs_xch) or xch_have >= xch_required)
                         and ((not needs_cat) or cat_have >= cat_needed)
                     )
                     if needed > 0
