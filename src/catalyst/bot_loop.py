@@ -4930,6 +4930,7 @@ class BotLoop:
         # would starve the other side's new prices.
         sides.sort(key=lambda s: self._close_gap_overlapping_inner(s) > 0)
         mode = (decision or {}).get("mode", "tighten")
+        batched = getattr(self.offer_manager, "cancel_batch_sides", set)()
         budget = float(getattr(cfg, "REQUOTE_TIME_BUDGET_SECS", 30) or 30)
         for side in sides:
             if not self._close_gap_decision_current(decision):
@@ -4948,6 +4949,8 @@ class BotLoop:
                 break
             if side in probe_sides_blocked or side in self._requoted_this_cycle:
                 continue
+            if side in batched:
+                continue  # A price move already picked this side's offers.
             try:
                 if not self.risk_manager.should_enable_side(side, mid_price):
                     continue
@@ -14424,6 +14427,26 @@ class BotLoop:
         )
 
     def _handle_requoting(
+        self, mid_price: Decimal, current_buy_ids: set, current_sell_ids: set
+    ):
+        """Requote both sides, then send their cancels together in one go."""
+        begin = getattr(self.offer_manager, "begin_cancel_batch", None)
+        if not callable(begin):
+            return self._requote_sides(mid_price, current_buy_ids, current_sell_ids)
+        begin()
+        try:
+            self._requote_sides(mid_price, current_buy_ids, current_sell_ids)
+            waiting = self.offer_manager.cancel_batch_sides()
+            if not waiting or not self._enter_runtime_effect_phase("requote"):
+                return
+            for side in waiting - self.offer_manager.send_cancel_batch():
+                # Nothing came down, so the move is still due on this side.
+                self.__dict__.get("_staged_requote_baseline", {}).pop(side, None)
+            self.coin_manager.snapshot_coins("offer_requoted")
+        finally:
+            self.offer_manager.drop_cancel_batch()
+
+    def _requote_sides(
         self, mid_price: Decimal, current_buy_ids: set, current_sell_ids: set
     ):
         """Check if offers need requoting due to price movement or forced convergence."""
