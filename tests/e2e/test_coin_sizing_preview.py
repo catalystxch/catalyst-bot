@@ -153,27 +153,28 @@ def test_a_plan_that_fits_the_wallet_is_not_called_too_low(app, prepared):
 
 
 @pytest.mark.parametrize(
-    "stale,xch_short,cat_short,title",
+    "stale,xch_short,cat_available,title",
     [
-        (True, False, True, "Sell Price Out Of Date"),
-        (False, False, True, "Insufficient Balance"),
-        (True, True, True, "Insufficient Balance"),
-        (True, True, False, "Insufficient Balance"),
+        (True, False, 10, "Sell Price Out Of Date"),
+        (False, False, 10, "Insufficient Balance"),
+        (True, True, 10, "Insufficient Balance"),
+        (True, True, 11, "Insufficient Balance"),
+        (True, False, 0, "Insufficient Balance"),
     ],
 )
 def test_an_out_of_date_sell_price_is_not_called_a_low_balance(
-    app, stale, xch_short, cat_short, title
+    app, stale, xch_short, cat_available, title
 ):
     """After a break the sell price is a guess, so it cannot prove a shortfall."""
     shown = app.evaluate(
-        """({stale, xchShort, catShort}) => {
+        """({stale, xchShort, catAvailable}) => {
             bot_state = {pricing: {mid: 0.0001045, sell_price_stale: stale}, balances: {}};
             showCoinPrepConfirm({tier_enabled: false, liquidity_mode: 'two_sided',
                 default_trade_xch: 2, max_active_buy: 5, max_active_sell: 5,
                 coin_prep_headroom_pct: 15}, 'must_resize', 'Your coins need splitting.', {
                 balance_sufficient: false,
                 xch_available_mojos: 10, xch_needed_mojos: xchShort ? 11 : 10,
-                cat_available_mojos: 10, cat_needed_mojos: catShort ? 11 : 10,
+                cat_available_mojos: catAvailable, cat_needed_mojos: 11,
             });
             const at = id => document.getElementById(id);
             return {banner: at('cpReasonBanner').textContent,
@@ -181,7 +182,7 @@ def test_an_out_of_date_sell_price_is_not_called_a_low_balance(
                 disabled: at('cpConfirmBtn').disabled,
                 fee: at('coinPrepConfirmOverlay').textContent};
         }""",
-        {"stale": stale, "xchShort": xch_short, "catShort": cat_short},
+        {"stale": stale, "xchShort": xch_short, "catAvailable": cat_available},
     )
     guess = title == "Sell Price Out Of Date"
     assert title in shown["banner"]

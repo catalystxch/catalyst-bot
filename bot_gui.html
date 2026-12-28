@@ -37127,7 +37127,7 @@ function closeCtgErrorModal() {
             // Without a recent sell price the token cost is a guess, so it
             // cannot prove that the wallet holds too few tokens.
             const isPriceGuess = isError && reason !== 'error' && !bootstrapRender
-                && sellPriceIsStale()
+                && sellPriceIsStale() && Number(verification.cat_available_mojos) > 0
                 && Number(verification.xch_available_mojos) >= Number(verification.xch_needed_mojos);
             if (isPriceGuess) reasonMessage = SELL_PRICE_STALE_MESSAGE;
             if (reasonEl) {
