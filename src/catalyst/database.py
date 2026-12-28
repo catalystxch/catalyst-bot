@@ -10131,7 +10131,9 @@ def upsert_coin(
         protected = (
             coin_id in protection_snapshot
             if protection_snapshot is not None
-            else _coin_terminal_mutation_is_protected(conn, coin_id)
+            else _coin_terminal_mutation_is_protected(
+                conn, coin_id, allow_released=True
+            )
         )
         if protected:
             if started_transaction:
@@ -12476,10 +12478,20 @@ def _authoritative_coin_outcome(
 
 
 def _coin_terminal_mutation_is_protected(
-    conn: sqlite3.Connection, coin_id: str
+    conn: sqlite3.Connection, coin_id: str, *, allow_released: bool = False
 ) -> bool:
+    """Return whether durable authority forbids changing this coin's row.
+
+    Lock, free and spend updates stay fenced after any terminal outcome, so a
+    late update for the closed offer cannot move the coin. ``allow_released``
+    is for inventory updates only: a coin handed back by an expired or
+    cancelled offer is ours to reuse and must be relabelled.
+    """
     normalized = norm_coin_id(coin_id)
-    if _authoritative_coin_outcome(conn, normalized) is not None:
+    outcome = _authoritative_coin_outcome(conn, normalized)
+    if outcome is not None and not (
+        allow_released and outcome["disposition"] == "released"
+    ):
         return True
     if normalized in _active_wallet_effect_coin_ids(conn):
         return True
@@ -12505,7 +12517,8 @@ def _batch_coin_terminal_mutation_protection(
     every call. A Sage wallet snapshot contains hundreds of coins, so repeating
     those global scans for each row can hold SQLite's writer lock longer than
     the runtime lease. This helper preserves the same fences while evaluating
-    the global sets once per snapshot transaction.
+    the global sets once per snapshot transaction. It serves inventory updates
+    and coin planners, so a coin released by its closed offer is not fenced.
     """
 
     requested = {norm_coin_id(coin_id) for coin_id in coin_ids}
@@ -12521,7 +12534,7 @@ def _batch_coin_terminal_mutation_protection(
         if row["coin_id"]
     }
     for coin_id in requested & outcome_candidates:
-        if _authoritative_coin_outcome(conn, coin_id) is not None:
+        if _coin_has_authoritative_permanent_spend(conn, coin_id):
             protected.add(coin_id)
 
     protected.update(
