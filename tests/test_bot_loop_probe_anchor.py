@@ -1485,6 +1485,31 @@ class ProbeAnchorTests(unittest.TestCase):
         self.assertTrue(kwargs["slot_sequence"])
         self.assertFalse(kwargs["interpolate_refill_prices"])
 
+    def test_a_repricing_refill_leaves_the_drift_baseline_alone(self):
+        # Moving it to each refill's own price hid a slow drift: early batches
+        # stayed at the first price and later refills were held for good.
+        loop = bot_loop.BotLoop()
+        om = loop.offer_manager
+        om.get_replenishment_slots = lambda *_a, **_k: [3]
+        om.reprice_slots = lambda side: {3} if side == "sell" else set()
+        om.create_ladder = lambda mid, side, **_k: [
+            {"offer_bech32": f"offer1{side}", "trade_id": f"new-{side}"}
+        ]
+        for name in (
+            "_ladder_grid_mid",
+            "_ladder_anchor_plain_mid",
+            "_last_quoted_price",
+            "_last_quoted_plain_mid",
+        ):
+            setattr(loop, name, {"buy": Decimal("1"), "sell": Decimal("1")})
+        live = {"s1"}
+        loop._create_offers_if_needed(
+            Decimal("1.004"), 1, 1, current_buy_ids=live, current_sell_ids=live
+        )
+
+        self.assertEqual(loop._last_quoted_price["sell"], Decimal("1"))
+        self.assertEqual(loop._last_quoted_plain_mid["sell"], Decimal("1"))
+
     def test_an_ordinary_refill_is_still_held_after_a_big_move(self):
         self.assertEqual(self._sell_refill(set(), "1.50"), [])
 

@@ -46,7 +46,7 @@
 **Interfaces — Produces:**
 - `cfg.REPRICE_CANCEL_FIRST: bool = True`, `offer_manager.CANCEL_FIRST_MAX_DOWN = 5`
 - `requote_side(..., cancel_first_allowed: bool = False)`; result gains `cancel_first_count: int`.
-- `reprice_slots(side: str) -> set[int]`. `create_ladder` forgets a slot as soon as any route fills it. Entries lapse after 30 minutes, or when a cancel did not take and the offer is still plainly open.
+- `reprice_slots(side: str) -> set[int]`. `create_ladder` forgets a slot as soon as any route fills it. An empty slot stays remembered until filled, unless its cancel did not take or the ladder no longer has it.
 
 - [ ] Tests: 8 offers and no spare cancel exactly 5, in at-risk order, with `reason="reprice_cancel_first"`; with 5 slots still down the next pass cancels 0 and returns `refresh_paused`; 1 matching spare stages 1 and cancels the rest up to 5; setting off, or `cancel_first_allowed=False`, returns today's `requote_no_spares` result; failed spare query cancels 0; only successful or submitted cancels are remembered; `MutationBlocked` remembers none and does not raise.
 - [ ] Run them, see them fail. Implement. Run, see them pass. Commit.

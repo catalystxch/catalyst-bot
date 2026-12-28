@@ -7,6 +7,7 @@ every offer at its old price, so most of the balance had to be kept as spares.
 from __future__ import annotations
 
 from decimal import Decimal as D
+from types import SimpleNamespace
 
 import pytest
 
@@ -16,7 +17,7 @@ import mutation_gate
 import offer_manager
 from cancel_outcomes import CANCEL_CONFIRMED, CANCEL_FAILED, CANCEL_UNKNOWN
 from reaction_strategy import classify_drift
-from test_requote_whole_ladder import TIERS, loop  # noqa: F401 - fixture
+from test_requote_whole_ladder import TIERS, loop, _cycle as _whole_ladder_cycle  # noqa: F401 - fixture
 
 ASSET = "cd" * 32
 
@@ -53,6 +54,8 @@ def side(monkeypatch):
     m.cancelled = []
     m.staged_slots = []
     m.outcome = CANCEL_CONFIRMED
+    m.refused_slots = set()
+    m.create_fails = False
     monkeypatch.setattr(offer_manager, "get_open_offers", lambda **_k: list(m.offers))
     monkeypatch.setattr(database, "get_free_coins", lambda _w: list(m.coins))
     monkeypatch.setattr(offer_manager, "log_event", lambda *a, **k: None)
@@ -91,7 +94,11 @@ def side(monkeypatch):
 
     m.cancel_offers = cancel
 
-    def create(_price, _side, *, slot_sequence, **_k):
+    def create(_price, _side, *, slot_sequence, plan_only=False, **_k):
+        if plan_only:
+            return [{"slot": s} for s in slot_sequence if s not in m.refused_slots]
+        if m.create_fails:
+            return []
         m.staged_slots.extend(slot_sequence)
         return [{"trade_id": f"new{s}", "slot": s} for s in slot_sequence]
 
@@ -172,8 +179,9 @@ def test_the_next_batch_waits_until_the_slots_are_filled(side):
 
     for slot in range(5):
         side._forget_reprice_slot("sell", slot)
+        side.offers.append({"trade_id": f"t{slot + 10}", "tier": "inner"})
     _requote(side)
-    assert side.cancelled[1][0] == ["t5", "t6", "t7"]
+    assert side.cancelled[1][0] == ["t5", "t6", "t7", "t10", "t11"]
 
 
 def test_an_offer_already_being_cancelled_is_not_cancelled_again(side):
@@ -244,12 +252,87 @@ def test_an_offer_whose_cancel_did_not_take_is_tried_again(side):
     ]
 
 
-def test_a_slot_does_not_block_later_batches_for_ever(side, monkeypatch):
+def test_an_empty_slot_keeps_holding_back_the_next_batch(side, monkeypatch):
+    """However long it takes: forgetting it would drain the ladder in fives."""
     _requote(side)
-    later = offer_manager.time.time() + 1801
+    side.offers = side.offers[5:]
+    later = offer_manager.time.time() + 86400
     monkeypatch.setattr(offer_manager.time, "time", lambda: later)
+    _requote(side)
 
-    assert side.reprice_slots("sell") == set()
+    assert len(side.cancelled) == 1
+
+
+def test_a_slot_the_ladder_no_longer_has_is_forgotten(side, monkeypatch):
+    _requote(side)
+    monkeypatch.setattr(offer_manager.cfg, "MAX_ACTIVE_SELL_OFFERS", 2)
+
+    assert side.reprice_slots("sell") == {0, 1}
+
+
+def test_an_offer_whose_replacement_would_be_refused_stays_up(side):
+    side.refused_slots = {0, 2}
+    _requote(side)
+    assert side.cancelled[0][0] == ["t1", "t3", "t4", "t5", "t6"]
+
+
+def test_nothing_comes_down_when_every_replacement_would_be_refused(side):
+    side.refused_slots = set(range(8))
+    result = _requote(side)
+
+    assert side.cancelled == []
+    assert result["refresh_paused"] is True
+
+
+def test_nothing_comes_down_when_posting_with_a_spare_just_failed(side):
+    side.coins = [_coin("inner")]
+    side.create_fails = True
+    _requote(side)
+
+    assert side.cancelled == []
+
+
+def test_returned_coins_are_kept_for_the_empty_slots(side):
+    """The next price move must not spend them on offers that are still up."""
+    _requote(side)
+    side.offers = side.offers[5:]
+    side.coins = [_coin("inner")] * 5
+    result = _requote(side)
+
+    assert side.staged_slots == []
+    assert result["refresh_paused"] is True
+
+    side.coins = [_coin("inner")] * 6  # one more than the slots need
+    _requote(side)
+    assert side.staged_slots == [5]
+
+
+def test_cancels_queued_for_later_count_as_down(side):
+    """Without a bulk cancel one goes now and the rest are retried later."""
+    side.outcome = CANCEL_FAILED
+    real_cancel = side.cancel_offers
+
+    def one_by_one(ids, **kwargs):
+        side._pending_cancel_retries = {tid: {} for tid in ids[1:]}
+        return {
+            **real_cancel(ids, **kwargs),
+            ids[0]: {"success": True, "outcome": CANCEL_CONFIRMED},
+        }
+
+    side.cancel_offers = one_by_one
+    _requote(side)
+    side.offers = side.offers[1:]
+    _requote(side)
+
+    assert len(side.cancelled) == 1
+    assert side.reprice_slots("sell") == {0, 1, 2, 3, 4}
+
+
+@pytest.mark.parametrize("live,down", [(1, 1), (2, 1), (6, 3), (7, 5)])
+def test_a_small_ladder_never_loses_most_of_itself(side, live, down):
+    side.offers = side.offers[:live]
+    _requote(side)
+    assert len(side.cancelled[0][0]) == down
 
 
 # --- the bot loop: when it may cancel first, and how that counts ------------
@@ -384,3 +467,50 @@ def test_a_whole_side_is_repriced_with_no_spares_five_at_a_time(
     assert sorted(repriced) == list(range(50))
     assert most_down == 5
     assert backoffs == []
+
+
+def test_an_unproven_cancel_keeps_the_forced_requote_for_later(ready, monkeypatch):
+    calls = []
+    ready.offer_manager.requote_side = lambda *a, **k: calls.append(a)
+    monkeypatch.setattr(
+        ready, "_wallet_mutations_wait_on_unresolved_operation", lambda: True
+    )
+    ready._force_requote["buy"] = True
+    _whole_ladder_cycle(ready, "1.03")
+
+    assert calls == []
+    assert ready._force_requote["buy"] is True
+
+
+def test_planning_runs_the_real_checks_and_creates_nothing(monkeypatch):
+    """Which replacements would be accepted, asked of the real ladder code."""
+    monkeypatch.setattr(offer_manager.cfg, "TIER_ENABLED", False, raising=False)
+    monkeypatch.setattr(offer_manager.cfg, "DRY_RUN", False, raising=False)
+    monkeypatch.setattr(offer_manager, "get_open_offers", lambda **_k: [])
+
+    def no_wallet(*_a, **_k):
+        raise AssertionError("planning must not touch the wallet")
+
+    monkeypatch.setattr(offer_manager, "get_exact_spendable_coins_rpc", no_wallet)
+    m = offer_manager.OfferManager()
+    m._select_coin_for_offer = no_wallet
+    too_close = []
+
+    def buffer_ok(price, _side):
+        too_close.append(price)
+        return len(too_close) != 1  # only the first slot sits too near the AMM
+
+    m.amm_monitor = SimpleNamespace(check_amm_buffer=buffer_ok)
+    planned = m.create_ladder(
+        D("0.0001"),
+        "sell",
+        slot_sequence=[0, 3, 7],
+        total_slots=50,
+        spread_fraction=D("0.05"),
+        interpolate_refill_prices=False,
+        plan_only=True,
+    )
+
+    assert [spec["slot"] for spec in planned] == [3, 7]
+    assert all(spec["price"] > D("0.0001") for spec in planned)
+    assert m.get_position_guard_pause() == {}

@@ -1255,6 +1255,7 @@ class Config:
         "AUTO_REQUOTE",
         "REQUOTE_BPS",
         "REQUOTE_COOLDOWN_SECS",
+        "REPRICE_CANCEL_FIRST",
         "REQUOTE_BATCH_SIZE",
         "REQUOTE_COIN_FREE_WAIT",
         "TIBET_SHOCK_CANCEL_TRIGGER_PCT",

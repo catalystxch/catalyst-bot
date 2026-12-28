@@ -2261,6 +2261,23 @@ class BotLoop:
             and not self._wallet_mutations_wait_on_unresolved_operation()
         )
 
+    def _requote_waits_for_cancel_proof(self, side: str) -> bool:
+        """Hold a requote that the safety gate would refuse anyway.
+
+        A cancel sent for the other side, or earlier in this cycle, is not
+        proven yet. Trying now would count as a failed requote and block this
+        side's refills for 90 seconds.
+        """
+        if not self._wallet_mutations_wait_on_unresolved_operation():
+            return False
+        log_event(
+            "info",
+            "requote_waits_for_cancel_proof",
+            f"Requote {side} waits: an earlier cancel is not confirmed yet",
+            data={"side": side},
+        )
+        return True
+
     def _leftover_requote_must_wait(self, side: str, live_count: int) -> bool:
         """Should a pass that only finishes an earlier price move wait?
 
@@ -13458,6 +13475,10 @@ class BotLoop:
                     )
                     log_event("warning", "emergency_requote", msg)
 
+                    if self._requote_waits_for_cancel_proof(eq_side):
+                        self._force_requote[eq_side] = True
+                        continue
+
                     spread = self.risk_manager.get_adjusted_spread(eq_side)
                     requote_mid = self._get_probe_anchored_mid(eq_side, mid_price)
                     price_cap = (
@@ -14897,6 +14918,10 @@ class BotLoop:
                     _max_offers = self._close_gap_inner_requote_cap(
                         _max_offers, _allowed_tiers
                     )
+                if self._requote_waits_for_cancel_proof(side):
+                    if severity != RequoteSeverity.NONE:
+                        self._force_requote[side] = True
+                    continue
                 if not self._enter_runtime_effect_phase("requote"):
                     return
                 requote_result = self.offer_manager.requote_side(
@@ -16109,6 +16134,7 @@ class BotLoop:
         _parallel_results = {"buy": [], "sell": []}
         _parallel_mid = {"buy": mid_price, "sell": mid_price}
         _recovery_anchor_drift_refill_sides = set()
+        _repricing_refill_sides = set()
         _no_free_slot_sides = set()
 
         def _create_side(side, needed, spread):
@@ -16170,6 +16196,7 @@ class BotLoop:
                         if slot in _taken_down
                     ]
             if _repricing_slots:
+                _repricing_refill_sides.add(side)
                 log_event(
                     "info",
                     "reprice_refill",
@@ -16515,7 +16542,10 @@ class BotLoop:
                         "requote remains queued for full-side realignment after "
                         "recovery exits",
                     )
-                else:
+                elif side not in _repricing_refill_sides:
+                    # A repricing refill leaves the baseline where its price
+                    # move put it. Following each refill's own price would
+                    # hide a slow drift from the offers repriced first.
                     self._last_quoted_price[side] = _parallel_mid.get(side, mid_price)
                     # F67: remember the un-anchored mid that was current when this
                     # ladder was built. When the probe expires/clears, the baseline
