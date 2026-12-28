@@ -115,6 +115,7 @@ def loop(monkeypatch):
     lp._probe_state = {}
     lp._recovery_state = {}
     lp._wallet_sync_stale_cycle = False
+    lp._running = True
     lp._loop_count = 10
     lp._requoted_this_cycle = set()
     lp._market_confidence_result = None
