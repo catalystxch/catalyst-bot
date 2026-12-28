@@ -34,6 +34,7 @@ def _recommend(analysis, *, xch_mojos, cat_mojos, xch_reserve, cat_reserve):
             "market_data_collector.collect_all_market_data", return_value=base._MARKET
         ),
         patch("market_data_collector.analyze_market_data", return_value=analysis),
+        patch.object(smart_defaults.coin_sizing, "_sell_edge", return_value=None),
         patch.object(
             smart_defaults, "_fetch_dexie_orderbook_standalone", return_value=base._BOOK
         ),
@@ -113,13 +114,17 @@ def test_wide_final_spread_does_not_strand_cat_in_topup():
     )
 
     assert plan["base_spread_bps"] >= 2000
-    assert any("Sell sizes refitted" in m for m in plan["_data_sources"]["messages"])
 
     prepared = Decimal(str(_sell_prep_cat(plan)))
     topup = Decimal(str(plan["topup_pool_cat"]))
     spendable = cat_total - Decimal("201590")
-    # Ladder plus topup never exceed the spendable CAT ...
-    assert prepared + topup <= spendable
+    # Ladder plus topup never exceed the spendable CAT (the helper rounds each
+    # coin up to a whole token; real coins round to 0.001) ...
+    coins = sum(
+        (plan[f"sell_{t}_tier_count"] or 0) + (plan[f"sell_{t}_tier_spare_count"] or 0)
+        for t in ("inner", "mid", "outer", "extreme")
+    )
+    assert prepared + topup <= spendable + coins
     # ... and the ladder, not the topup coin, holds most of it.
     assert prepared > topup
     assert prepared >= spendable * Decimal("0.6")

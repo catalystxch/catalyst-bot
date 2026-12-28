@@ -26,6 +26,7 @@ from typing import Any, Dict
 from flask import Blueprint, Response, current_app, jsonify, request
 
 import api_server
+from coin_sizing import sell_sizing_for_page
 from config import cfg
 from database import (
     backup_database,
@@ -1800,6 +1801,7 @@ def api_status():
             cat_name = api_server._active_cat.get("name") or (
                 cfg.CAT_NAME if hasattr(cfg, "CAT_NAME") else ""
             )
+            pricing.update(sell_sizing_for_page(active_asset_id))
             prebot_pricing_safe = api_server._client_safe_payload(
                 api_server._decimal_safe(pricing)
             )
@@ -2015,6 +2017,12 @@ def api_status():
                 ask = mid * (1 + spread_frac / 2)
 
         pricing_out = {**startup_pricing, "bid": bid, "mid": mid, "ask": ask}
+        pricing_out.update(
+            sell_sizing_for_page(
+                api_server._active_cat.get("asset_id")
+                or getattr(cfg, "CAT_ASSET_ID", "")
+            )
+        )
 
         # --- Offers ---
         is_running = raw.get("running", False)

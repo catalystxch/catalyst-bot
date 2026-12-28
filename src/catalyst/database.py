@@ -8514,10 +8514,10 @@ def _get_reconcile_tier_sizes_mojos(wallet_type: str) -> Dict[str, int]:
         if not bool(getattr(_cfg, "TIER_ENABLED", False)):
             return {}
 
-        headroom_pct = Decimal(str(getattr(_cfg, "COIN_PREP_HEADROOM_PCT", 10) or 10))
-        if headroom_pct < 0:
-            headroom_pct = Decimal("0")
-        prep_mult = Decimal("1") + (headroom_pct / Decimal("100"))
+        from coin_sizing import prep_headroom_pct
+
+        side = "buy" if wallet_type == "xch" else "sell"
+        prep_mult = Decimal("1") + prep_headroom_pct(side) / Decimal("100")
 
         # XCH wallet funds BUY offers → use buy tier sizes.
         # CAT wallet funds SELL offers → use sell tier sizes.
@@ -8583,6 +8583,16 @@ def _get_reconcile_tier_sizes_mojos(wallet_type: str) -> Dict[str, int]:
             except Exception:
                 pass
             return result
+
+        from coin_sizing import recorded_sell_sizing_mid
+
+        if recorded_sell_sizing_mid(getattr(_cfg, "CAT_ASSET_ID", "")) is not None:
+            # Label new coins against the same targets Coin Prep made them for.
+            from coin_manager import get_tier_sizes_mojos_from_cfg
+
+            return dict(
+                get_tier_sizes_mojos_from_cfg(is_cat=True, allow_fresh_price=False)
+            )
 
         price = None
         try:

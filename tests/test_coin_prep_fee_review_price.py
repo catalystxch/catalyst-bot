@@ -85,10 +85,11 @@ def test_one_sided_book_uses_the_price_smart_settings_trusted(review):
     saved_at = _saved(14)
     _snapshot(derived_at=saved_at)
     result = _collect(review)
-    assert _cat_amounts(result) == [11_000]
+    # Sells are posted just under the outside ask of 0.011, not at the midpoint.
+    assert _cat_amounts(result) == [10_011]
     assert result["sizing_price"] == {
         "source": "saved",
-        "price_xch": "0.01",
+        "price_xch": "0.010989",
         "saved_at": saved_at,
     }
 
@@ -176,7 +177,7 @@ def test_preview_discloses_the_saved_price_and_approval_accepts_it(review, monke
     assert preview["available"] is True
     assert preview["sizing_price"] == {
         "source": "saved",
-        "price_xch": "0.01",
+        "price_xch": "0.010989",
         "saved_at": saved_at,
     }
     consent = {

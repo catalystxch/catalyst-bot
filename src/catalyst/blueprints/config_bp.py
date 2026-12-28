@@ -16,7 +16,7 @@ from __future__ import annotations
 import json as _json
 import sys
 from datetime import datetime, timezone, timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
 from flask import Blueprint, current_app, jsonify, request
 
@@ -191,6 +191,7 @@ _KEY_MAP = {
     "cat_reserve": "CAT_RESERVE",
     "xch_reserve_pct": "XCH_RESERVE_PCT",
     "cat_reserve_pct": "CAT_RESERVE_PCT",
+    "keep_in_reserve_pct": "KEEP_IN_RESERVE_PCT",
     "dry_run": "DRY_RUN",
     "enable_buy": "ENABLE_BUY",
     "enable_sell": "ENABLE_SELL",
@@ -224,6 +225,7 @@ _KEY_MAP = {
     "inventory_enabled": "INVENTORY_ENABLED",
     "skew_intensity": "SKEW_INTENSITY",
     "max_position_xch": "MAX_POSITION_XCH",
+    "max_position_auto_xch": "MAX_POSITION_AUTO_XCH",
     "liquidity_mode": "LIQUIDITY_MODE",
     "tier_enabled": "TIER_ENABLED",
     "buy_ladder_reversed": "BUY_LADDER_REVERSED",
@@ -267,6 +269,7 @@ _KEY_MAP = {
     "dbx_max_spread_bps": "DBX_MAX_SPREAD_BPS",
     "coin_prep_multiplier": "COIN_PREP_MULTIPLIER",
     "coin_prep_headroom_pct": "COIN_PREP_HEADROOM_PCT",
+    "coin_prep_buy_headroom_pct": "COIN_PREP_BUY_HEADROOM_PCT",
     "transaction_fee_mode": "TRANSACTION_FEE_MODE",
     "transaction_fee_xch": "TRANSACTION_FEE_XCH",
     "transaction_fee_target_secs": "TRANSACTION_FEE_TARGET_SECS",
@@ -637,6 +640,15 @@ def api_config_update():
                 value = normalize_reserve_pct(value)
             except ValueError as exc:
                 errors.append(f"{env_key}: {exc}")
+                continue
+
+        if env_key == "KEEP_IN_RESERVE_PCT":
+            try:
+                _keep = Decimal(str(value).strip())
+            except (InvalidOperation, ValueError):
+                _keep = Decimal("NaN")
+            if not (_keep.is_finite() and 5 <= _keep <= 50):
+                errors.append("KEEP_IN_RESERVE_PCT must be between 5 and 50")
                 continue
 
         if env_key == "TOXICITY_PROTECTION_LEVEL":

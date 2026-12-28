@@ -60,7 +60,7 @@ def test_skips_used_unspendable_and_too_small_coins(monkeypatch):
         used_coin_ids=set(),
     )
 
-    assert picked is None  # aa used, bb not spendable, dd under 80%
+    assert picked is None  # aa used, bb not spendable, dd under half
 
 
 def test_never_shrinks_when_a_coin_already_covers_the_sell(monkeypatch):
@@ -74,3 +74,18 @@ def test_never_shrinks_when_a_coin_already_covers_the_sell(monkeypatch):
     )
 
     assert picked is None
+
+
+def test_a_big_price_drop_still_posts_a_smaller_sell(monkeypatch):
+    """A 30% drop leaves coins covering about three quarters of the sell."""
+    coin = int(SPEND * 0.74)
+    manager = _manager(monkeypatch, [_coin("aa", coin), _coin("bb", int(SPEND * 0.49))])
+
+    picked = manager._shrunk_sell_coin(
+        coin_size_tier="inner",
+        spend_amount=SPEND,
+        spendable_amounts={"aa": coin, "bb": int(SPEND * 0.49)},
+        used_coin_ids=set(),
+    )
+
+    assert picked == ("aa", coin)

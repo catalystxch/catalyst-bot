@@ -387,6 +387,7 @@ def test_bootstrap_coin_prep_uses_exact_campaign_outputs_including_single_coins(
     assert tier_requires_split(2) is True
 
     precision_worker = object.__new__(CoinPrepWorker)
+    precision_worker.coin_prep_headroom_pct = Decimal("0")
     precision_worker.coin_prep_headroom_multiplier = Decimal("1")
     prepared_xch = {
         tier: precision_worker._apply_prep_headroom_xch(amount)

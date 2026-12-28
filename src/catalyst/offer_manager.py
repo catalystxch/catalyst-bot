@@ -1585,8 +1585,10 @@ class OfferManager:
             return 2
         return 3
 
-    # A sell may shrink to a tier coin holding at least this share of it.
-    _SELL_SHRINK_MIN_FRACTION = Decimal("0.80")
+    # A sell may shrink to a tier coin holding at least this share of it. The
+    # posted sell price can drop about 30% in a day when rivals undercut, more
+    # than the coins' padding; a smaller sell keeps the slot filled meanwhile.
+    _SELL_SHRINK_MIN_FRACTION = Decimal("0.50")
 
     def _shrunk_sell_coin(
         self,
