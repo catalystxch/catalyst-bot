@@ -736,6 +736,7 @@ def test_nothing_is_cancelled_once_the_bot_is_stopping(both, side, monkeypatch):
         both, "_enter_runtime_effect_phase", lambda _p: next(allowed, False)
     )
     both.requote()
+    assert both._staged_requote_baseline == {}
     assert side.cancelled == []
     side.send_cancel_batch()
     assert side.cancelled == []
@@ -748,6 +749,7 @@ def test_an_error_part_way_through_drops_the_batch(both, side, monkeypatch):
     monkeypatch.setattr(both, "_handle_close_gap_requotes", fail)
     with pytest.raises(RuntimeError):
         both.requote()
+    assert both._staged_requote_baseline == {}
     side.send_cancel_batch()
     assert side.cancelled == []
 

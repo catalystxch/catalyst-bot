@@ -14434,17 +14434,20 @@ class BotLoop:
         if not callable(begin):
             return self._requote_sides(mid_price, current_buy_ids, current_sell_ids)
         begin()
+        unsent = set()
         try:
-            self._requote_sides(mid_price, current_buy_ids, current_sell_ids)
-            waiting = self.offer_manager.cancel_batch_sides()
-            if not waiting or not self._enter_runtime_effect_phase("requote"):
-                return
-            for side in waiting - self.offer_manager.send_cancel_batch():
-                # Nothing came down, so the move is still due on this side.
-                self.__dict__.get("_staged_requote_baseline", {}).pop(side, None)
-            self.coin_manager.snapshot_coins("offer_requoted")
+            try:
+                self._requote_sides(mid_price, current_buy_ids, current_sell_ids)
+            finally:
+                unsent = self.offer_manager.cancel_batch_sides()
+            if unsent and self._enter_runtime_effect_phase("requote"):
+                unsent = unsent - self.offer_manager.send_cancel_batch()
+                self.coin_manager.snapshot_coins("offer_requoted")
         finally:
             self.offer_manager.drop_cancel_batch()
+            for side in unsent:
+                # Nothing came down, so the move is still due on this side.
+                self.__dict__.get("_staged_requote_baseline", {}).pop(side, None)
 
     def _requote_sides(
         self, mid_price: Decimal, current_buy_ids: set, current_sell_ids: set
