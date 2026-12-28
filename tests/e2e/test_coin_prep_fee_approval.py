@@ -1704,10 +1704,14 @@ def test_skip_with_stopped_bot_and_open_wallet_offers_is_safe(page):
 def test_unfunded_principal_explains_locked_coins(page):
     _open_gui(page)
     page.evaluate(
-        "() => showCoinPrepFeeUnavailable('FEE_PREP_PRINCIPAL_UNFUNDED', [], '')"
+        """() => {
+            document.getElementById('cpConfirmBtn').textContent = 'Estimating network fees…';
+            showCoinPrepFeeUnavailable('FEE_PREP_PRINCIPAL_UNFUNDED', [], '');
+        }"""
     )
     status = page.locator("#cpFeeStatus")
     expect(status).to_contain_text("FEE_PREP_PRINCIPAL_UNFUNDED")
     expect(status).to_contain_text("locked in open offers")
     expect(status).not_to_contain_text("fee provider are ready")
     expect(page.locator("#cpConfirmBtn")).to_be_disabled()
+    expect(page.locator("#cpConfirmBtn")).not_to_contain_text("Estimating")
