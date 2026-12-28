@@ -1177,6 +1177,7 @@ def api_bot_start():
                 "bot_status": state.get("status") or "blocked",
             }
         ), 400
+    server.alerts.clear(server.SAFETY_STOP_ALERT_ID)
     server.events.emit("bot_control", {"action": "started"})
     result = {"success": True, "status": "started"}
     if warnings:
