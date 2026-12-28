@@ -83,7 +83,7 @@ Amendment, approved 2026-12-28: the posted sell price can fall about 30% in a
 day when rivals undercut, which is more than the padding covers. When a coin is
 then too small for its offer, the sell is posted smaller, using what the coin
 holds, down to half its normal size. Coins are not rebuilt for it. The price
-used for sizing is recorded when Coin Prep starts, so targets do not move with
+used for sizing is recorded when Coin Prep finishes, so targets do not move with
 every rival offer.
 
 ### Part C: Smart Settings fills the balance

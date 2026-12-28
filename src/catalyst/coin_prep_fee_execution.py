@@ -112,6 +112,13 @@ def _decode_configuration(encoded):
     return configuration
 
 
+def configurations_match(current, frozen):
+    """Compare settings by meaning, so one added by an update is not a change."""
+    return current == frozen or _decode_configuration(current) == (
+        _decode_configuration(frozen)
+    )
+
+
 def cancellation_recovery_configuration_matches(current, frozen):
     """Allow only restored ladder projection drift for cancellation recovery."""
     current_values = _decode_configuration(current)

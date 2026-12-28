@@ -21344,6 +21344,13 @@
             return Number(posted) > 0 ? posted : midPrice;
         }
 
+        function coinPrepPreparedSellMid(midPrice) {
+            // Coins that already exist are judged by the price they were
+            // made for, or a rival offer would make good coins look wrong.
+            const prepared = bot_state?.pricing?.prepared_sell_sizing_mid;
+            return Number(prepared) > 0 ? prepared : midPrice;
+        }
+
         function formatCoinPrepXch(value) {
             const num = Number(value || 0);
             if (!Number.isFinite(num)) return '--';
@@ -36212,7 +36219,7 @@ function closeCtgErrorModal() {
                     params.set('bootstrap_campaign_id', bootstrapCampaign.campaign_id);
                     params.set('bootstrap_campaign_revision', String(bootstrapCampaign.revision));
                 } else if (tierEnabled) {
-                    const midPrice = coinPrepSellSizingMid(Number(bot_state?.pricing?.mid || 0));
+                    const midPrice = coinPrepPreparedSellMid(Number(bot_state?.pricing?.mid || 0));
                     const tiers = ['inner', 'mid', 'outer', 'extreme'];
                     const sizeKey = (t) => t + '_size_xch';
                     const countKey = (t) => t + '_tier_count';
@@ -36359,7 +36366,7 @@ function closeCtgErrorModal() {
                         getCoinPrepBuyHeadroomPct(config.coin_prep_headroom_pct));
                     if (tradeSize > 0) params.set('trade_size', String(tradeSize));
                     if (tradeSize > 0) params.set('prepared_xch_size', String(tradeSize * headroom));
-                    const midPrice = coinPrepSellSizingMid(Number(bot_state?.pricing?.mid || 0));
+                    const midPrice = coinPrepPreparedSellMid(Number(bot_state?.pricing?.mid || 0));
                     if (tradeSize > 0 && midPrice > 0) {
                         params.set('prepared_cat_size', String(uniformCoinPrepCatCapacity(tradeSize, midPrice, config.coin_prep_headroom_pct)));
                     }

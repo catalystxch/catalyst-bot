@@ -66,7 +66,8 @@ def market(monkeypatch):
 def test_sells_are_sized_from_the_outside_ask(market):
     price = coin_sizing.current_sell_sizing_mid(ASSET, D("0.0001045"))
     # The first sell sits 0.1% under the ask; the ladder starts 9.4% over mid.
-    assert price == D("0.000163") * D("0.999") / D("1.094")
+    inner = D("0.000163") * D("0.999") / D("1.094")
+    assert inner * D("0.95") < price <= inner
 
 
 @pytest.mark.parametrize("change", ["normal_market", "stale", "red", "no_ask", "none"])
@@ -117,7 +118,7 @@ def test_prepared_sell_coins_fit_the_offers_they_back(market):
     for tier, count in COUNTS.items():
         posted = thin_market_slot_price(slot, "sell", edge, D("1000"), 50)
         needed = D(SELLS[tier]) / posted * 1000
-        assert D("1.10") < sizes[tier] / needed < D("1.16"), tier
+        assert D("1.1499") < sizes[tier] / needed < D("1.20"), tier
         slot += count
 
 
@@ -158,16 +159,18 @@ def test_launch_uses_the_approved_sizes_over_a_market_that_moved(market, monkeyp
     )
     market["trusted_ask"] = "0.000105"
 
-    price = coin_sizing.begin_sell_sizing(ASSET, "0.0001045", approval_id="x" * 64)
+    price = coin_sizing.starting_sell_sizing_mid(
+        ASSET, "0.0001045", approval_id="x" * 64
+    )
 
     assert abs(price / D("0.00014884") - 1) < D("0.000001")
-    assert coin_sizing.recorded_sell_sizing_mid(ASSET) == price
 
 
 def test_launch_without_an_approval_uses_the_current_price(market):
-    price = coin_sizing.begin_sell_sizing(ASSET, "0.0001045")
+    price = coin_sizing.starting_sell_sizing_mid(ASSET, "0.0001045")
     assert price == coin_sizing.current_sell_sizing_mid(ASSET, "0.0001045")
-    assert coin_sizing.recorded_sell_sizing_mid(ASSET) == price
+    # Only finished coins change the record; this run could still fail.
+    assert coin_sizing.recorded_sell_sizing_mid(ASSET) is None
 
 
 BUYS = {"inner": "2.3579", "mid": "1.9651", "outer": "1.4737", "extreme": "0.786"}
@@ -264,8 +267,86 @@ def test_a_coin_just_big_enough_for_its_buy_is_not_drift(monkeypatch):
 def test_status_sends_the_sell_price_only_when_it_is_not_the_midpoint(
     market, monkeypatch
 ):
-    assert coin_sizing.sell_sizing_mid_for_page(ASSET) == format(
+    assert coin_sizing.sell_sizing_for_page(ASSET)["sell_sizing_mid"] == format(
         coin_sizing.current_sell_sizing_mid(ASSET, None), "f"
     )
     monkeypatch.setattr(coin_sizing.cfg, "THIN_MARKET_MODE", False)
-    assert coin_sizing.sell_sizing_mid_for_page(ASSET) is None
+    assert coin_sizing.sell_sizing_for_page(ASSET)["sell_sizing_mid"] is None
+
+
+@pytest.mark.parametrize(
+    "spread,edge,padding", [("3000", "300", "10"), ("4000", "300", "7")]
+)
+def test_outer_sells_fit_their_coins_at_wide_spreads(
+    market, monkeypatch, spread, edge, padding
+):
+    """Posted sells climb less steeply than the ladder coins were sized on."""
+    monkeypatch.setattr(coin_sizing.cfg, "SPREAD_BPS", D(spread))
+    monkeypatch.setattr(coin_sizing.cfg, "MIN_EDGE_BPS", D(edge))
+    monkeypatch.setattr(coin_sizing.cfg, "COIN_PREP_HEADROOM_PCT", D(padding))
+    coin_sizing.record_sell_sizing_mid(
+        ASSET, coin_sizing.current_sell_sizing_mid(ASSET, None)
+    )
+    sizes = coin_manager.get_tier_sizes_mojos_from_cfg(is_cat=True)
+    slot = 0
+    for tier, count in COUNTS.items():
+        posted = thin_market_slot_price(
+            slot, "sell", D("0.000163") * D("0.999"), D("1000"), 50
+        )
+        needed = D(SELLS[tier]) / posted * 1000
+        assert sizes[tier] / needed > 1 + D(padding) / 100 - D("0.0001"), tier
+        slot += count
+
+
+def test_one_size_for_all_offers_uses_the_posted_price_itself(market, monkeypatch):
+    monkeypatch.setattr(coin_sizing.cfg, "TIER_ENABLED", False)
+    monkeypatch.setattr(coin_sizing.cfg, "DEFAULT_TRADE_XCH", D("0.5"))
+    price = coin_sizing.current_sell_sizing_mid(ASSET, "0.0001045")
+    assert price == D("0.000163") * D("0.999")
+    approved = f"inner={D('0.5') / price * D('1.15')}"
+    assert coin_sizing.sell_sizing_mid_from_sizes(approved) == pytest.approx(price)
+
+
+@pytest.mark.parametrize(
+    "sell_coins,live_price,expected",
+    [
+        (50, "0.00015", D("0.00015")),
+        # Buy-only: no sell coins were made, so theirs keep their price.
+        (0, "0.00015", D("0.0002")),
+        # Sized from some other price: go back to following the market.
+        (50, "", None),
+    ],
+)
+def test_finished_coin_prep_records_the_price_it_used(
+    market, monkeypatch, sell_coins, live_price, expected
+):
+    from coin_prep_worker import CoinPrepWorker
+
+    coin_sizing.record_sell_sizing_mid(ASSET, "0.0002")
+    monkeypatch.setenv("CAT_ASSET_ID", ASSET)
+    monkeypatch.setenv("_CLI_LIVE_PRICE", live_price)
+    worker = CoinPrepWorker.__new__(CoinPrepWorker)
+    worker.cat_target_coins = sell_coins
+    worker.log = lambda *_: None
+    worker._record_sell_sizing_price()
+    assert coin_sizing.recorded_sell_sizing_mid(ASSET) == expected
+
+
+def test_the_page_gets_the_price_existing_coins_were_made_for(market):
+    assert coin_sizing.sell_sizing_for_page(ASSET)["prepared_sell_sizing_mid"] is None
+    coin_sizing.record_sell_sizing_mid(ASSET, "0.0002")
+    assert (
+        coin_sizing.sell_sizing_for_page(ASSET)["prepared_sell_sizing_mid"] == "0.0002"
+    )
+
+
+def test_an_approval_from_before_the_update_still_matches():
+    import coin_prep_fee_execution as execution
+
+    current = execution.encode_execution_configuration(
+        {key: None for key in execution._configuration_keys()}
+    )
+    old = {k: v for k, v in current.items() if k != "COIN_PREP_BUY_HEADROOM_PCT"}
+    assert execution.configurations_match(current, old)
+    changed = {**current, "COIN_PREP_BUY_HEADROOM_PCT": {"kind": "int", "value": 2}}
+    assert not execution.configurations_match(changed, old)

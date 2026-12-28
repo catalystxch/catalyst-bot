@@ -594,6 +594,7 @@ def read_approved_prep_fee_snapshot(
     from coin_prep_fee_approval import canonical_fee_contract, validate_fee_consent
     from coin_prep_fee_execution import (
         cancellation_recovery_configuration_matches,
+        configurations_match,
         encode_execution_configuration,
         validate_execution_context,
     )
@@ -639,7 +640,7 @@ def read_approved_prep_fee_snapshot(
     recipe = validate_execution_context(binding, approved["scope"], approved["plan"])
 
     def configuration_matches(encoded):
-        return encoded == binding["configuration"] or (
+        return configurations_match(encoded, binding["configuration"]) or (
             allow_campaign_fee_recovery
             and cancellation_recovery_configuration_matches(
                 encoded, binding["configuration"]

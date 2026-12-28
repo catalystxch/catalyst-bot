@@ -2169,6 +2169,18 @@ class CoinPrepWorker:
         except Exception as e:
             self.log(f"Could not save prep settings: {e}")
 
+    def _record_sell_sizing_price(self) -> None:
+        """Remember the price the finished sell coins were sized from."""
+        if not getattr(self, "cat_target_coins", 0):
+            return
+        try:
+            from coin_sizing import record_sell_sizing_mid
+
+            price = os.getenv("_CLI_LIVE_PRICE", "").strip() or None
+            record_sell_sizing_mid(os.getenv("CAT_ASSET_ID", ""), price)
+        except Exception as e:
+            self.log(f"Could not record the sell sizing price: {e}")
+
     def _record_prep_reserve_advisory_baseline(self) -> None:
         """Remember reserve totals so prep leftovers do not trigger deposit alerts."""
         try:
@@ -2234,6 +2246,7 @@ class CoinPrepWorker:
             f"CAT: {self._prepared_coin_count_from_total(cat_final)}/{self.cat_target_coins} (+reserve)",
         )
         self._save_successful_prep_settings(xch_final, cat_final)
+        self._record_sell_sizing_price()
         return True
 
     def _direct_batch_targets(self):
@@ -11308,6 +11321,7 @@ class CoinPrepWorker:
                 self.log("💾 Saved prep settings to coin_prep_last.json")
             except Exception as e:
                 self.log(f"⚠️ Could not save prep settings: {e}")
+            self._record_sell_sizing_price()
 
             return True
 

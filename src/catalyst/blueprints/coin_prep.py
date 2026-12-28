@@ -3058,7 +3058,7 @@ def _api_coin_prep_trigger_locked():
                 # We rely on the DB/superlog/log file for debugging instead of
                 # popping a Windows terminal in front of the GUI.
                 import subprocess as _sp
-                from coin_sizing import begin_sell_sizing, prep_headroom_pct
+                from coin_sizing import starting_sell_sizing_mid, prep_headroom_pct
                 from coin_manager import (
                     _coin_prep_active_cat_wallet_id,
                     _coin_prep_worker_command,
@@ -3375,7 +3375,7 @@ def _api_coin_prep_trigger_locked():
                     # offers. Without this, prep defaults to Dexie's last_price,
                     # which can lag by 40%+ on thin markets and undersize the
                     # CAT sniper pool (sniper sell creation then fails).
-                    _sizing_mid = begin_sell_sizing(
+                    _sizing_mid = starting_sell_sizing_mid(
                         cfg.CAT_ASSET_ID,
                         api_server._get_live_mid_price_str(),
                         approval_id=_fee_approval_id,
@@ -3423,7 +3423,7 @@ def _api_coin_prep_trigger_locked():
                     # Uniform coin prep — uses _prep_coin_multiplier from request context
                     coin_multiplier = _prep_coin_multiplier
                     total_coins = int((max_buy + max_sell) * coin_multiplier)
-                    _sizing_mid = begin_sell_sizing(
+                    _sizing_mid = starting_sell_sizing_mid(
                         cfg.CAT_ASSET_ID,
                         api_server._get_live_mid_price_str(),
                         approval_id=_fee_approval_id,

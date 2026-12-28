@@ -13158,9 +13158,11 @@ class CoinManager:
                         _live_mid = _get_live_mid_price_str()
                     except Exception:
                         _live_mid = None
-                from coin_sizing import begin_sell_sizing
+                from coin_sizing import starting_sell_sizing_mid
 
-                _sizing_mid = begin_sell_sizing(cfg.CAT_ASSET_ID, _live_mid)
+                _sizing_mid = starting_sell_sizing_mid(
+                    cfg.CAT_ASSET_ID, _live_mid, approval_id=fee_approval_id
+                )
                 if _sizing_mid is not None:
                     cmd.extend(["--live-price", format(_sizing_mid, "f")])
             except Exception:

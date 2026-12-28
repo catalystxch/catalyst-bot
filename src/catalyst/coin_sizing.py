@@ -4,7 +4,7 @@ Coin Prep, top-ups, the coin classifier, the size-drift check and the fee
 quote each turn "XCH per offer" into "tokens per coin". They must agree, or
 good coins are re-labelled and rebuilt. In a thin market sells are posted from
 the outside ask rather than the midpoint, so that is what their coins must be
-sized for. The price is recorded when Coin Prep starts and then left alone:
+sized for. The price is recorded when Coin Prep finishes and then left alone:
 one rival offer appearing or leaving must not change every coin's target.
 """
 
@@ -17,7 +17,12 @@ from typing import Optional
 
 import database
 from config import cfg
-from ladder_sizing import TIER_ORDER, summarize_sell_ladder_cat, thin_market_side_mid
+from ladder_sizing import (
+    TIER_ORDER,
+    summarize_sell_ladder_cat,
+    thin_market_edges,
+    thin_market_sell_sizing_mid,
+)
 
 SAVED_PRICE_MAX_AGE = timedelta(minutes=15)
 
@@ -46,8 +51,20 @@ def prep_headroom_pct(side: str) -> Decimal:
     return max(Decimal("0"), pct) if pct.is_finite() else Decimal("10")
 
 
+def _sell_tier_counts() -> dict:
+    return {
+        tier: max(0, int(getattr(cfg, f"SELL_{tier.upper()}_TIER_COUNT", 0) or 0))
+        for tier in TIER_ORDER
+    }
+
+
+def _max_sell_offers(tier_counts: dict) -> int:
+    configured = int(getattr(cfg, "MAX_ACTIVE_SELL_OFFERS", 0) or 0)
+    return configured if configured > 0 else sum(tier_counts.values())
+
+
 def current_sell_sizing_mid(asset_id: str, mid) -> Optional[Decimal]:
-    """The midpoint whose sell ladder starts where sells are posted now.
+    """The midpoint whose sell ladder fits the prices sells are posted at now.
 
     Falls back to ``mid`` outside thin-market mode, and when no outside bid
     and ask were trusted and saved within the last few minutes.
@@ -62,29 +79,52 @@ def current_sell_sizing_mid(asset_id: str, mid) -> Optional[Decimal]:
         age = datetime.now(timezone.utc) - datetime.fromisoformat(saved["derived_at"])
         if not timedelta(0) <= age <= SAVED_PRICE_MAX_AGE:
             return fallback
-        price = thin_market_side_mid(
-            "sell",
+        edges = thin_market_edges(
             trusted_bid=saved["trusted_bid"],
             trusted_ask=saved["trusted_ask"],
             step_bps=getattr(cfg, "THIN_MARKET_EDGE_STEP_BPS", Decimal("10")),
-            min_edge_bps=getattr(cfg, "MIN_EDGE_BPS", Decimal("0")),
         )
+        if edges is None:
+            return fallback
+        price = edges[1]
+        if bool(getattr(cfg, "TIER_ENABLED", False)):
+            tier_counts = _sell_tier_counts()
+            price = thin_market_sell_sizing_mid(
+                price,
+                depth_bps=getattr(cfg, "THIN_MARKET_LADDER_DEPTH_BPS", Decimal("1000")),
+                spread_bps=getattr(cfg, "SPREAD_BPS", Decimal("0")),
+                min_edge_bps=getattr(cfg, "MIN_EDGE_BPS", Decimal("0")),
+                max_offers=_max_sell_offers(tier_counts),
+                tier_counts=tier_counts,
+            )
     except (ArithmeticError, KeyError, TypeError, ValueError):
         return fallback
     return _positive(price) or fallback
 
 
-def sell_sizing_mid_for_page(asset_id: str) -> Optional[str]:
-    """What the page sizes sell coins from, when that is not the midpoint."""
-    price = current_sell_sizing_mid(asset_id, None)
-    return None if price is None else format(price, "f")
+def sell_sizing_for_page(asset_id: str) -> dict:
+    """What the page sizes sell coins from. None means the midpoint.
+
+    New coins follow today's prices; coins that already exist are judged by
+    the price they were made for.
+    """
+
+    def _text(price):
+        return None if price is None else format(price, "f")
+
+    return {
+        "sell_sizing_mid": _text(current_sell_sizing_mid(asset_id, None)),
+        "prepared_sell_sizing_mid": _text(recorded_sell_sizing_mid(asset_id)),
+    }
 
 
 def record_sell_sizing_mid(asset_id: str, price) -> bool:
-    value = _positive(price)
-    if value is None or not str(asset_id or "").strip():
+    """Remember the price sell coins were just made for. None forgets it."""
+    value = None if price is None else _positive(price)
+    if not str(asset_id or "").strip() or (value is None and price is not None):
         return False
-    return bool(database.set_setting(_key(asset_id), format(value, "f")))
+    text = "" if value is None else format(value, "f")
+    return bool(database.set_setting(_key(asset_id), text))
 
 
 def recorded_sell_sizing_mid(asset_id: str) -> Optional[Decimal]:
@@ -105,6 +145,12 @@ def sell_sizing_mid_from_sizes(cat_tier_sizes: str) -> Optional[Decimal]:
     The coins are made at the approved sizes, so the recorded price has to
     match them and not a market that moved after the approval.
     """
+    padding = 1 + prep_headroom_pct("sell") / 100
+    if not bool(getattr(cfg, "TIER_ENABLED", False)):
+        size = _positive(str(cat_tier_sizes or "").partition("=")[2])
+        trade = _positive(getattr(cfg, "DEFAULT_TRADE_XCH", 0))
+        return trade * padding / size if size and trade else None
+    tier_counts = _sell_tier_counts()
     sizes_xch = {
         tier: Decimal(str(getattr(cfg, f"SELL_{tier.upper()}_SIZE_XCH", 0) or 0))
         for tier in TIER_ORDER
@@ -112,15 +158,11 @@ def sell_sizing_mid_from_sizes(cat_tier_sizes: str) -> Optional[Decimal]:
     at_one = summarize_sell_ladder_cat(
         mid_price=Decimal("1"),
         spread_fraction=Decimal(str(getattr(cfg, "SPREAD_BPS", 0) or 0)) / 10000,
-        max_offers=int(getattr(cfg, "MAX_ACTIVE_SELL_OFFERS", 0) or 0),
-        tier_counts={
-            tier: int(getattr(cfg, f"SELL_{tier.upper()}_TIER_COUNT", 0) or 0)
-            for tier in TIER_ORDER
-        },
+        max_offers=_max_sell_offers(tier_counts),
+        tier_counts=tier_counts,
         tier_sizes_xch=sizes_xch,
         min_edge_bps=Decimal(str(getattr(cfg, "MIN_EDGE_BPS", 0) or 0)),
     ).max_cat_per_tier
-    padding = 1 + prep_headroom_pct("sell") / 100
     for entry in str(cat_tier_sizes or "").split(","):
         tier, _, size = entry.partition("=")
         size = _positive(size)
@@ -130,10 +172,14 @@ def sell_sizing_mid_from_sizes(cat_tier_sizes: str) -> Optional[Decimal]:
     return None
 
 
-def begin_sell_sizing(
+def starting_sell_sizing_mid(
     asset_id: str, mid, *, approval_id: Optional[str] = None
 ) -> Optional[Decimal]:
-    """Settle and record the price a starting Coin Prep sizes sell coins at."""
+    """The price a starting Coin Prep sizes sell coins at.
+
+    The worker records it once the coins exist, so a run that fails leaves
+    the old coins judged by their own price.
+    """
     price = None
     if approval_id and bool(getattr(cfg, "THIN_MARKET_MODE", False)):
         try:
@@ -146,6 +192,4 @@ def begin_sell_sizing(
             price = None
     if price is None:
         price = current_sell_sizing_mid(asset_id, mid)
-    if price is not None:
-        record_sell_sizing_mid(asset_id, price)
     return price

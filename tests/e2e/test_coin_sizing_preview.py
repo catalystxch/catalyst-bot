@@ -61,10 +61,16 @@ def test_preview_uses_the_buy_padding_once_it_is_set(app, padding, factor):
 
 
 @pytest.mark.parametrize("tiered", [True, False])
-def test_readiness_check_asks_for_the_prepared_sizes(app, tiered):
+@pytest.mark.parametrize("prepared", [SELL_MID, None])
+def test_readiness_check_judges_coins_by_the_price_they_were_made_for(
+    app, tiered, prepared
+):
+    """Today's ask (0.0003) must not make good coins look wrong."""
+    price = prepared or "0.0001045"
     query = app.evaluate(
-        """async ({tiered, sellMid}) => {
-            bot_state = {pricing: {mid: 0.0001045, sell_sizing_mid: sellMid}, balances: {}};
+        """async ({tiered, prepared}) => {
+            bot_state = {pricing: {mid: 0.0001045, sell_sizing_mid: '0.0003',
+                prepared_sell_sizing_mid: prepared}, balances: {}};
             window._coinPrepBuyHeadroomPct = 2;
             let url = '';
             apiFetch = async u => { if (String(u).includes('coin-prep')) url = url || String(u);
@@ -78,7 +84,7 @@ def test_readiness_check_asks_for_the_prepared_sizes(app, tiered):
             });
             return Object.fromEntries(new URL(url, 'http://x').searchParams);
         }""",
-        {"tiered": tiered, "sellMid": SELL_MID},
+        {"tiered": tiered, "prepared": prepared},
     )
     xch, cat = (
         ("inner_xch", "inner_cat")
@@ -87,8 +93,8 @@ def test_readiness_check_asks_for_the_prepared_sizes(app, tiered):
     )
     assert float(query[xch]) == pytest.approx(2.0227 * 1.02)
     expected = (
-        _backend_inner(SELL_MID)
+        _backend_inner(price)
         if tiered
-        else Decimal("2.0227") / Decimal(SELL_MID) * Decimal("1.15")
+        else Decimal("2.0227") / Decimal(price) * Decimal("1.15")
     )
     assert Decimal(query[cat]) == pytest.approx(expected, abs=Decimal("0.001"))
