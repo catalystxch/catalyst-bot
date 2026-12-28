@@ -1806,6 +1806,12 @@ def get_tier_sizes_mojos_from_cfg(
         except Exception:
             pass
         if price is None or price <= 0:
+            # The price this token's coins were prepared for. Following the
+            # live one instead would re-label good coins on every move.
+            from coin_sizing import recorded_sell_sizing_mid
+
+            price = recorded_sell_sizing_mid(getattr(cfg, "CAT_ASSET_ID", ""))
+        if price is None or price <= 0:
             try:
                 p = Decimal(str(getattr(cfg, "LAST_QUOTED_MID", 0) or 0))
                 if p > 0:
@@ -13150,8 +13156,11 @@ class CoinManager:
                         _live_mid = _get_live_mid_price_str()
                     except Exception:
                         _live_mid = None
-                if _live_mid is not None and str(_live_mid).strip():
-                    cmd.extend(["--live-price", str(_live_mid)])
+                from coin_sizing import begin_sell_sizing
+
+                _sizing_mid = begin_sell_sizing(cfg.CAT_ASSET_ID, _live_mid)
+                if _sizing_mid is not None:
+                    cmd.extend(["--live-price", format(_sizing_mid, "f")])
             except Exception:
                 pass
 
@@ -13437,8 +13446,12 @@ class CoinManager:
         try:
             # CAT coins fund SELL offers, so use the sell-side mid size.
             xch_trade_size = self.get_target_xch_coin_size(side="sell")
-            # Try to get price from the price engine (cached last price)
-            price = self._get_current_price()
+            from coin_sizing import recorded_sell_sizing_mid
+
+            # The price the coins were prepared for, else the live one.
+            price = (
+                recorded_sell_sizing_mid(cfg.CAT_ASSET_ID) or self._get_current_price()
+            )
             if price and price > 0:
                 cat_per_offer = xch_trade_size / price
                 return round_cat_display_amount_up_to_mojo(

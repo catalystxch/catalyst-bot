@@ -8584,6 +8584,16 @@ def _get_reconcile_tier_sizes_mojos(wallet_type: str) -> Dict[str, int]:
                 pass
             return result
 
+        from coin_sizing import recorded_sell_sizing_mid
+
+        if recorded_sell_sizing_mid(getattr(_cfg, "CAT_ASSET_ID", "")) is not None:
+            # Label new coins against the same targets Coin Prep made them for.
+            from coin_manager import get_tier_sizes_mojos_from_cfg
+
+            return dict(
+                get_tier_sizes_mojos_from_cfg(is_cat=True, allow_fresh_price=False)
+            )
+
         price = None
         try:
             conn = get_connection()

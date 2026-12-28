@@ -362,10 +362,20 @@ def _sizing_price(asset_id: str) -> dict | None:
     """Prefer the live two-sided quote, then a recently saved trusted price."""
     import api_server
 
+    from coin_sizing import current_sell_sizing_mid
+
     live = api_server._get_readonly_mid_price_str()
-    if live is not None:
-        return {"source": "live", "price_xch": live, "saved_at": None}
-    return _saved_sizing_price(asset_id)
+    quote = (
+        {"source": "live", "price_xch": live, "saved_at": None}
+        if live is not None
+        else _saved_sizing_price(asset_id)
+    )
+    if quote is not None:
+        # Thin-market sells are posted from the outside ask, not the midpoint.
+        price = current_sell_sizing_mid(asset_id, quote["price_xch"])
+        if price is not None:
+            quote["price_xch"] = format(price, "f")
+    return quote
 
 
 def _campaign_is_stopped_for_fee_recovery(campaign: object) -> bool:
