@@ -1,6 +1,6 @@
 # Coin Sizing (small reserve, part B) Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans. Steps use checkbox (`- [ ]`) syntax.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans. Steps use checkbox (`- [x]`) syntax.
 
 **Goal:** Prepared coins hold what an offer needs plus a small cushion, instead of 15% (buys) and about 65% (sells) too much.
 
@@ -34,7 +34,7 @@
 - `record_sell_sizing_mid(asset_id: str, price) -> bool` and `recorded_sell_sizing_mid(asset_id: str) -> Decimal | None` (`bot_settings` key `sell_sizing_mid:<asset>`; `None` when thin-market mode is off).
 - `prep_headroom_pct(side: str) -> Decimal`: `COIN_PREP_BUY_HEADROOM_PCT` for buys when set, otherwise `COIN_PREP_HEADROOM_PCT`.
 
-- [ ] Failing tests, then code, then commit.
+- [x] Failing tests, then code, then commit.
 
 ### Task 2: Every size user reads it
 
@@ -42,26 +42,26 @@
 
 - Coin Prep launch (page and bot) and the fee quote use `current_sell_sizing_mid`; launch records the price it passes as `--live-price`.
 - `get_tier_sizes_mojos_from_cfg(is_cat=True)` and `get_target_cat_coin_size` prefer the recorded price after `_CLI_LIVE_PRICE`.
-- [ ] Test: worker, fee quote, classifier, top-up and drift check give the same target for every sell tier; moving the ask changes none of them.
+- [x] Test: worker, fee quote, classifier, top-up and drift check give the same target for every sell tier; moving the ask changes none of them.
 
 ### Task 3: Buys get their own padding
 
 **Files:** `config.py`, `coin_manager.py`, `coin_prep_economics.py`, `coin_prep_fee_runtime.py`, `coin_prep_worker.py`, `blueprints/coin_prep.py`, `database.py`.
 
 - `COIN_PREP_BUY_HEADROOM_PCT`: unset by default, 0-100. Part C saves 2.
-- [ ] Test: unset gives today's sizes; 2 changes only XCH targets, in all users alike.
+- [x] Test: unset gives today's sizes; 2 changes only XCH targets, in all users alike.
 
 ### Task 4: Post a smaller sell when the price falls past the cushion
 
 **Files:** `offer_manager.py`; test `tests/test_sell_shrink_to_coin.py`.
 
 - `_SELL_SHRINK_MIN_FRACTION` 0.80 -> 0.50 (approved 28 December).
-- [ ] Test: a coin covering 74% of the sell is used; one covering 49% is not.
+- [x] Test: a coin covering 74% of the sell is used; one covering 49% is not.
 
 ### Task 5: The page shows the same sizes
 
 **Files:** `bot_gui.html`, the status route that supplies its price; test in `tests/e2e/`.
 
-- [ ] Browser test: the preview equals the backend for a thin market and for a separate buy padding.
+- [x] Browser test: the preview equals the backend for a thin market and for a separate buy padding.
 
 ### Task 6: Full suite and browser tests at low priority, fresh reviewer, pull request

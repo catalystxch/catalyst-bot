@@ -14017,6 +14017,7 @@
                             const ds = parseFloat(g('DBX_MAX_SPREAD_BPS') || 0); if (ds > 0) document.getElementById('configDbxMaxSpreadBps').value = (ds / 100).toFixed(1);
                             const cpm = parseFloat(g('COIN_PREP_MULTIPLIER') || 0); if (cpm > 0) document.getElementById('configCoinPrepMultiplier').value = cpm;
                             const cphp = parseFloat(g('COIN_PREP_HEADROOM_PCT') || 0); if (cphp >= 0) document.getElementById('configCoinPrepHeadroomPct').value = cphp;
+                            const cpbhp = parseFloat(g('COIN_PREP_BUY_HEADROOM_PCT')); window._coinPrepBuyHeadroomPct = cpbhp >= 0 ? cpbhp : null;
                         }
                         const loadedTierSpareTotal = loadedTierSpareCounts.inner + loadedTierSpareCounts.mid + loadedTierSpareCounts.outer + loadedTierSpareCounts.extreme;
                         if (blankFreshTemplates) {
@@ -21330,6 +21331,19 @@
             return 1 + (getCoinPrepHeadroomPct(headroomPct) / 100);
         }
 
+        function getCoinPrepBuyHeadroomPct(sellHeadroomPct) {
+            // Buys share the sells' padding until their own is set.
+            const own = window._coinPrepBuyHeadroomPct;
+            return getCoinPrepHeadroomPct(own ?? sellHeadroomPct);
+        }
+
+        function coinPrepSellSizingMid(midPrice) {
+            // In a thin market sells are posted from the outside ask, so the
+            // server sends the price their coins are really sized from.
+            const posted = bot_state?.pricing?.sell_sizing_mid;
+            return Number(posted) > 0 ? posted : midPrice;
+        }
+
         function formatCoinPrepXch(value) {
             const num = Number(value || 0);
             if (!Number.isFinite(num)) return '--';
@@ -22003,6 +22017,7 @@
                 const headroomPctEl = document.getElementById('configCoinPrepHeadroomPct');
                 const headroomPct = parseFloat(headroomPctEl?.value || 10) || 10;
                 const prepFactor = 1 + (headroomPct / 100);
+                const buyPrepFactor = getCoinPrepHeadroomMultiplier(getCoinPrepBuyHeadroomPct(headroomPct));
                 // Swap design: field sizes are already in the correct orientation.
                 const buyLadderReversed = false;
                 const tiers = ['inner', 'mid', 'outer', 'extreme'];
@@ -22010,7 +22025,7 @@
                 const _liveM = (typeof bot_state !== 'undefined' && bot_state?.pricing?.mid)
                     ? parseFloat(bot_state.pricing.mid) || 0
                     : 0;
-                const midPrice = (window._smartMidPrice > 0) ? window._smartMidPrice : _liveM;
+                const midPrice = coinPrepSellSizingMid((window._smartMidPrice > 0) ? window._smartMidPrice : _liveM);
                 const sumCost = (counts, sizeMap) => tiers.reduce(
                     (s, t) => s + (counts[t] || 0) * (sizeMap[t] || 0), 0
                 );
@@ -22029,8 +22044,8 @@
                     ? (parseFloat(getWalletBalance('xch')) || 0) : 0;
                 const xchReserve = parseFloat(document.getElementById('configXchReserve')?.value) || 0;
                 const xchAvailable = Math.max(0, xchBalance - xchReserve);
-                const buyLiveXch = sumCost(buyLiveBySize, tierSizes) * prepFactor;
-                const buySpareXch = sumCost(buyRecommended, tierSizes) * prepFactor;
+                const buyLiveXch = sumCost(buyLiveBySize, tierSizes) * buyPrepFactor;
+                const buySpareXch = sumCost(buyRecommended, tierSizes) * buyPrepFactor;
                 const usableXchForSpares = Math.max(0, (xchAvailable * 0.92) - buyLiveXch);
                 const xchScale = (buySpareXch > 0 && buySpareXch > usableXchForSpares)
                     ? Math.max(0, usableXchForSpares / buySpareXch) : 1;
@@ -22452,6 +22467,7 @@
             if (!buySideActive) maxBuy = 0;
             if (!sellSideActive) maxSell = 0;
             const prepMult = getCoinPrepHeadroomMultiplier(headroomPct);
+            const buyPrepMult = getCoinPrepHeadroomMultiplier(getCoinPrepBuyHeadroomPct(headroomPct));
             const plan = {
                 tierEnabled,
                 prepMult,
@@ -22462,7 +22478,7 @@
                 totalCatForCoinPrep: 0,
                 minXchForOffers: 0,
                 minCatForOffers: 0,
-                preparedXchSize: tradeSize * prepMult,
+                preparedXchSize: tradeSize * buyPrepMult,
                 preparedCatPerCoin: uniformCoinPrepCatCapacity(tradeSize, midPrice, headroomPct),
                 offerTierSizesXch: {},
                 preparedTierSizesXch: {},
@@ -22614,7 +22630,7 @@
                 for (const tier of plan.tierSequence) {
                     plan.tierCounts[tier] = buySizeCounts[tier] || 0;
                     const _buySizeXch = _sizeOrientedBuy[tier] || 0;
-                    plan.preparedTierSizesXch[tier] = _buySizeXch * prepMult;
+                    plan.preparedTierSizesXch[tier] = _buySizeXch * buyPrepMult;
                     plan.preparedTierSizesCat[tier] = sellLadderCatPlan.tierPreparedCat?.[tier] || 0;
                     plan.xchCoinsNeeded += plan.tierCounts[tier];
                     plan.catCoinsNeeded += sellWeightedCounts[tier] || 0;
@@ -23272,7 +23288,8 @@
             // totals.  Falls back to live price when no snapshot exists
             // (e.g. manual settings without Smart Settings).
             const _liveMid = pairReady ? (bot_state?.pricing?.mid || 0) : 0;
-            const midPrice = (window._smartMidPrice > 0) ? window._smartMidPrice : _liveMid;
+            const smartOrLiveMid = (window._smartMidPrice > 0) ? window._smartMidPrice : _liveMid;
+            const midPrice = pairReady ? coinPrepSellSizingMid(smartOrLiveMid) : smartOrLiveMid;
 
             tradingSettingsImpossible = false;
             const tradeSizeWarn = document.getElementById('tradeSizeWarning');
@@ -23458,7 +23475,7 @@
             if (tradeSize > 0 && maxBuy > 0 && xchBalance > 0) {
                 if (minXchForOffers > xchBalance) {
                     showInputWarning(maxBuyWarn, 'critical',
-                        `? ${maxBuy} buy offers need ${minXchForOffers.toFixed(4)} XCH in prepared coins (+${prepHeadroomPct}% headroom), but you only have ${xchBalance.toFixed(4)} XCH`);
+                        `? ${maxBuy} buy offers need ${minXchForOffers.toFixed(4)} XCH in prepared coins (+${getCoinPrepBuyHeadroomPct(prepHeadroomPct)}% headroom), but you only have ${xchBalance.toFixed(4)} XCH`);
                     tradingSettingsImpossible = true;
                 } else if (minXchForOffers > xchAvailable) {
                     showInputWarning(maxBuyWarn, 'critical',
@@ -23512,7 +23529,7 @@
             if (_botXchForCoinPrep > xchAvailable && tradeSize > 0 && maxBuy > 0) {
                 coinPrepImpossible = true;
                 coinPrepImpossibleReasons.push(
-                    `XCH: coin prep needs ${_botXchForCoinPrep.toFixed(4)} XCH across ${xchCoinsNeeded} prepared coins (+${prepHeadroomPct}% headroom), but only ${xchAvailable.toFixed(4)} XCH is available after reserve.`
+                    `XCH: coin prep needs ${_botXchForCoinPrep.toFixed(4)} XCH across ${xchCoinsNeeded} prepared coins (+${getCoinPrepBuyHeadroomPct(prepHeadroomPct)}% headroom), but only ${xchAvailable.toFixed(4)} XCH is available after reserve.`
                 );
             }
             if (_botCatForCoinPrep > catAvailable && catPerCoin > 0 && maxSell > 0) {
@@ -23892,7 +23909,8 @@
             const pairReady = isPairDataReadyFor(settingsCAT.asset_id);
             // F65: use Smart Settings snapshot price if available
             const _liveMid2 = pairReady ? (bot_state?.pricing?.mid || 0) : 0;
-            const midPrice = (window._smartMidPrice > 0) ? window._smartMidPrice : _liveMid2;
+            const smartOrLiveMid = (window._smartMidPrice > 0) ? window._smartMidPrice : _liveMid2;
+            const midPrice = pairReady ? coinPrepSellSizingMid(smartOrLiveMid) : smartOrLiveMid;
 
             // Don't show warnings if we have no balance data yet (no CAT selected / not fetched)
             const hasBalanceData = xchBalance > 0 && pairReady;
@@ -36194,7 +36212,7 @@ function closeCtgErrorModal() {
                     params.set('bootstrap_campaign_id', bootstrapCampaign.campaign_id);
                     params.set('bootstrap_campaign_revision', String(bootstrapCampaign.revision));
                 } else if (tierEnabled) {
-                    const midPrice = Number(bot_state?.pricing?.mid || 0);
+                    const midPrice = coinPrepSellSizingMid(Number(bot_state?.pricing?.mid || 0));
                     const tiers = ['inner', 'mid', 'outer', 'extreme'];
                     const sizeKey = (t) => t + '_size_xch';
                     const countKey = (t) => t + '_tier_count';
@@ -36207,6 +36225,8 @@ function closeCtgErrorModal() {
                     const configuredMaxSell = parseInt(config.max_active_sell || config.MAX_ACTIVE_SELL_OFFERS || 0)
                         || tiers.reduce((sum, t) => sum + (parseInt(sellTierCountsForVerify[t]) || 0), 0);
                     const prepFactor = getCoinPrepHeadroomMultiplier(config.coin_prep_headroom_pct);
+                    const buyPrepFactor = getCoinPrepHeadroomMultiplier(
+                        getCoinPrepBuyHeadroomPct(config.coin_prep_headroom_pct));
                     const sellLadderCatPlan = buildSellLadderCatPlan({
                         midPrice,
                         spreadBps: parseFloat(config.spread_bps ?? config.SPREAD_BPS
@@ -36244,7 +36264,7 @@ function closeCtgErrorModal() {
                     for (const t of tiers) {
                         const buyXch = Number(config[`buy_${t}_size_xch`] || config[sizeKey(t)] || 0);
                         const sellXch = Number(config[`sell_${t}_size_xch`] || config[sizeKey(t)] || 0);
-                        const preparedBuyXch = buyXch * prepFactor;
+                        const preparedBuyXch = buyXch * buyPrepFactor;
                         const buyCnt = preparedBuyCounts[t] || 0;
                         const sellCnt = preparedSellCounts[t] || 0;
                         const preparedSellCat = sellLadderCatPlan.tierPreparedCat[t] || 0;
@@ -36335,10 +36355,11 @@ function closeCtgErrorModal() {
                     const tradeSize = Number(config.default_trade_xch || 0);
                     const maxBuy = parseInt(config.max_active_buy || 0);
                     const maxSell = parseInt(config.max_active_sell || 0);
-                    const headroom = getCoinPrepHeadroomMultiplier(config.coin_prep_headroom_pct);
+                    const headroom = getCoinPrepHeadroomMultiplier(
+                        getCoinPrepBuyHeadroomPct(config.coin_prep_headroom_pct));
                     if (tradeSize > 0) params.set('trade_size', String(tradeSize));
                     if (tradeSize > 0) params.set('prepared_xch_size', String(tradeSize * headroom));
-                    const midPrice = Number(bot_state?.pricing?.mid || 0);
+                    const midPrice = coinPrepSellSizingMid(Number(bot_state?.pricing?.mid || 0));
                     if (tradeSize > 0 && midPrice > 0) {
                         params.set('prepared_cat_size', String(uniformCoinPrepCatCapacity(tradeSize, midPrice, config.coin_prep_headroom_pct)));
                     }
@@ -36919,7 +36940,7 @@ function closeCtgErrorModal() {
             const maxSell = parseInt(config.max_active_sell) || 0;
             // F65: use Smart Settings snapshot price if available
             const _liveM3 = bot_state.pricing.mid || 0;
-            const midPrice = (window._smartMidPrice > 0) ? window._smartMidPrice : _liveM3;
+            const midPrice = coinPrepSellSizingMid((window._smartMidPrice > 0) ? window._smartMidPrice : _liveM3);
             const tierEnabled = !!config.tier_enabled;
             const catTokenName = (currentCAT && currentCAT.name) || 'Tokens';
             const prepHeadroomPct = getCoinPrepHeadroomPct(config.coin_prep_headroom_pct);
@@ -37029,7 +37050,9 @@ function closeCtgErrorModal() {
                     cpConfirmBtn.title = '';
                     _coinPrepConfirmReadyText = bootstrapRender
                         ? bootstrapRender.buttonText
-                        : `Yes, Prepare Coins (+${prepHeadroomPct}% headroom)`;
+                        : getCoinPrepBuyHeadroomPct(prepHeadroomPct) === prepHeadroomPct
+                            ? `Yes, Prepare Coins (+${prepHeadroomPct}% headroom)`
+                            : `Yes, Prepare Coins (+${getCoinPrepBuyHeadroomPct(prepHeadroomPct)}% buys, +${prepHeadroomPct}% sells)`;
                     cpConfirmBtn.textContent = 'Estimating network fees…';
                 }
             }

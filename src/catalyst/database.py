@@ -8514,10 +8514,10 @@ def _get_reconcile_tier_sizes_mojos(wallet_type: str) -> Dict[str, int]:
         if not bool(getattr(_cfg, "TIER_ENABLED", False)):
             return {}
 
-        headroom_pct = Decimal(str(getattr(_cfg, "COIN_PREP_HEADROOM_PCT", 10) or 10))
-        if headroom_pct < 0:
-            headroom_pct = Decimal("0")
-        prep_mult = Decimal("1") + (headroom_pct / Decimal("100"))
+        from coin_sizing import prep_headroom_pct
+
+        side = "buy" if wallet_type == "xch" else "sell"
+        prep_mult = Decimal("1") + prep_headroom_pct(side) / Decimal("100")
 
         # XCH wallet funds BUY offers → use buy tier sizes.
         # CAT wallet funds SELL offers → use sell tier sizes.

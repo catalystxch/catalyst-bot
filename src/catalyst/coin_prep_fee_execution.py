@@ -75,7 +75,18 @@ def encode_execution_configuration(configuration):
     return encoded
 
 
+# Settings added since approvals were first stored. A stored approval without
+# one was made when it could not be set, which "none" describes exactly.
+_LATER_CONFIGURATION_KEYS = ("COIN_PREP_BUY_HEADROOM_PCT",)
+
+
 def _decode_configuration(encoded):
+    if type(encoded) is dict:
+        unset = {"kind": "none", "value": None}
+        encoded = {
+            **{key: dict(unset) for key in _LATER_CONFIGURATION_KEYS},
+            **encoded,
+        }
     if type(encoded) is not dict or set(encoded) != _configuration_keys():
         raise ValueError("FEE_EXECUTION_CONTEXT_INVALID")
     configuration = {}

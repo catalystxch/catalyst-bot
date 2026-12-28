@@ -74,6 +74,12 @@ def current_sell_sizing_mid(asset_id: str, mid) -> Optional[Decimal]:
     return _positive(price) or fallback
 
 
+def sell_sizing_mid_for_page(asset_id: str) -> Optional[str]:
+    """What the page sizes sell coins from, when that is not the midpoint."""
+    price = current_sell_sizing_mid(asset_id, None)
+    return None if price is None else format(price, "f")
+
+
 def record_sell_sizing_mid(asset_id: str, price) -> bool:
     value = _positive(price)
     if value is None or not str(asset_id or "").strip():

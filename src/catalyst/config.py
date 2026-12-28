@@ -917,6 +917,13 @@ class Config:
         # ----- Coin Prep -----
         self.COIN_PREP_MULTIPLIER = _decimal("COIN_PREP_MULTIPLIER", "1.0")
         self.COIN_PREP_HEADROOM_PCT = _decimal("COIN_PREP_HEADROOM_PCT", "10")
+        # Buys spend a fixed amount of XCH, so their coins need little padding.
+        # None means not set: buys then use COIN_PREP_HEADROOM_PCT like sells.
+        self.COIN_PREP_BUY_HEADROOM_PCT = (
+            _decimal("COIN_PREP_BUY_HEADROOM_PCT", "0")
+            if _strip_quotes(os.getenv("COIN_PREP_BUY_HEADROOM_PCT", ""))
+            else None
+        )
         # Maximum ratio of coin size to offer size in exact_tier_spend_mode.
         # Prevents a 5 XCH coin being used for a 0.634 XCH offer (87% locked
         # as change, causing cascading wrong-size cycles). When no coin fits
@@ -1283,6 +1290,7 @@ class Config:
         "CAT_COIN_SIZE",
         "COIN_PREP_MULTIPLIER",
         "COIN_PREP_HEADROOM_PCT",
+        "COIN_PREP_BUY_HEADROOM_PCT",
         "COIN_MAX_SIZE_RATIO",
         "COIN_OVERSIZE_FALLBACK_RATIO",
         "TRANSACTION_FEE_MODE",

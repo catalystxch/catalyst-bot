@@ -168,3 +168,104 @@ def test_launch_without_an_approval_uses_the_current_price(market):
     price = coin_sizing.begin_sell_sizing(ASSET, "0.0001045")
     assert price == coin_sizing.current_sell_sizing_mid(ASSET, "0.0001045")
     assert coin_sizing.recorded_sell_sizing_mid(ASSET) == price
+
+
+BUYS = {"inner": "2.3579", "mid": "1.9651", "outer": "1.4737", "extreme": "0.786"}
+
+
+def _buy_targets(monkeypatch):
+    """Each XCH coin-size target, as every part of the app works it out."""
+    import coin_prep_economics as economics
+    import coin_prep_fee_runtime as runtime
+    from coin_prep_worker import CoinPrepWorker
+
+    monkeypatch.setattr(coin_sizing.cfg, "BUY_LADDER_REVERSED", False, raising=False)
+    monkeypatch.setattr(coin_sizing.cfg, "LIQUIDITY_MODE", "two_sided", raising=False)
+    for tier, size in BUYS.items():
+        for key, value in {
+            f"BUY_{tier.upper()}_SIZE_XCH": D(size),
+            f"BUY_{tier.upper()}_TIER_COUNT": 5,
+        }.items():
+            monkeypatch.setattr(coin_sizing.cfg, key, value, raising=False)
+    configuration = {
+        **runtime._configuration(),
+        "CAT_RESERVE": D("0"),
+        "XCH_RESERVE": D("0"),
+    }
+    recipe = economics.build_standard_prep_economics(
+        configuration=configuration,
+        fee_pool={"enabled": False, "count": 0, "coin_size_xch": "0"},
+        live_price="0.0001045",
+    )
+    quote = dict(
+        pair.split("=") for pair in recipe["worker_args"]["buy_tier_sizes"].split(",")
+    )
+    worker = CoinPrepWorker.__new__(CoinPrepWorker)
+    worker._read_prep_headroom()
+    scale = D(10) ** 12
+    users = {
+        "classifier": coin_manager.get_tier_sizes_mojos_from_cfg(is_cat=False),
+        "new coins": database._get_reconcile_tier_sizes_mojos("xch"),
+        "fee quote": {t: int(D(quote[t]) * scale) for t in BUYS},
+        "worker": {
+            t: int(worker._apply_prep_headroom_xch(D(s)) * scale)
+            for t, s in BUYS.items()
+        },
+    }
+    return {name: {t: sizes[t] for t in BUYS} for name, sizes in users.items()}
+
+
+@pytest.mark.parametrize("buy_padding,factor", [(None, "1.15"), (D("2"), "1.02")])
+def test_every_part_agrees_on_buy_coin_sizes(market, monkeypatch, buy_padding, factor):
+    monkeypatch.setattr(coin_sizing.cfg, "COIN_PREP_BUY_HEADROOM_PCT", buy_padding)
+    monkeypatch.delenv("_CLI_PREP_HEADROOM_PCT", raising=False)
+    monkeypatch.delenv("_CLI_PREP_BUY_HEADROOM_PCT", raising=False)
+    monkeypatch.setenv("COIN_PREP_HEADROOM_PCT", "15")
+    monkeypatch.setenv("COIN_PREP_BUY_HEADROOM_PCT", str(buy_padding or ""))
+    sells = coin_manager.get_tier_sizes_mojos_from_cfg(is_cat=True)
+
+    expected = {t: int(D(s) * D(factor) * D(10) ** 12) for t, s in BUYS.items()}
+    for name, sizes in _buy_targets(monkeypatch).items():
+        assert sizes == expected, name
+    assert coin_manager.get_tier_sizes_mojos_from_cfg(is_cat=True) == sells
+
+
+def test_exact_campaign_sizes_are_never_padded(monkeypatch):
+    from coin_prep_worker import CoinPrepWorker
+
+    monkeypatch.setenv("_CLI_PREP_HEADROOM_PCT", "0")
+    monkeypatch.delenv("_CLI_PREP_BUY_HEADROOM_PCT", raising=False)
+    monkeypatch.setenv("COIN_PREP_BUY_HEADROOM_PCT", "2")
+    worker = CoinPrepWorker.__new__(CoinPrepWorker)
+    worker._read_prep_headroom()
+    assert worker._apply_prep_headroom_xch(D("1")) == D("1")
+
+
+def test_an_approval_frozen_before_the_update_still_decodes():
+    """Cancelling a stopped campaign's offers relies on its old approval."""
+    import coin_prep_fee_execution as execution
+
+    keys = execution._configuration_keys() - {"COIN_PREP_BUY_HEADROOM_PCT"}
+    old = {key: {"kind": "none", "value": None} for key in keys}
+    assert execution._decode_configuration(old)["COIN_PREP_BUY_HEADROOM_PCT"] is None
+
+
+def test_a_coin_just_big_enough_for_its_buy_is_not_drift(monkeypatch):
+    monkeypatch.setattr(coin_sizing.cfg, "COIN_PREP_HEADROOM_PCT", D("15"))
+    monkeypatch.setattr(
+        coin_sizing.cfg, "COIN_PREP_BUY_HEADROOM_PCT", D("2"), raising=False
+    )
+    buy_low, _ = coin_manager._effective_tier_size_drift_bounds(None, None, "buy")
+    sell_low, _ = coin_manager._effective_tier_size_drift_bounds(None, None, "sell")
+    assert buy_low == pytest.approx(0.98)
+    assert sell_low == pytest.approx(1 / 1.15)
+
+
+def test_status_sends_the_sell_price_only_when_it_is_not_the_midpoint(
+    market, monkeypatch
+):
+    assert coin_sizing.sell_sizing_mid_for_page(ASSET) == format(
+        coin_sizing.current_sell_sizing_mid(ASSET, None), "f"
+    )
+    monkeypatch.setattr(coin_sizing.cfg, "THIN_MARKET_MODE", False)
+    assert coin_sizing.sell_sizing_mid_for_page(ASSET) is None

@@ -1447,6 +1447,7 @@ def _infer_designation_by_size(
 def _effective_tier_size_drift_bounds(
     low_ratio: Optional[float],
     high_ratio: Optional[float],
+    side: str = "sell",
 ) -> Tuple[float, float]:
     """Return usable bounds for already-prepared tier coins.
 
@@ -1462,11 +1463,9 @@ def _effective_tier_size_drift_bounds(
         default_low = float(DEFAULT_FLOOR_TOLERANCE)
     except Exception:
         default_low = 0.98
-    try:
-        headroom_pct = Decimal(str(getattr(cfg, "COIN_PREP_HEADROOM_PCT", "0") or "0"))
-    except Exception:
-        headroom_pct = Decimal("0")
-    headroom_pct = max(Decimal("0"), headroom_pct)
+    from coin_sizing import prep_headroom_pct
+
+    headroom_pct = prep_headroom_pct(side)
     if headroom_pct > 0:
         funded_floor = Decimal("1") / (Decimal("1") + (headroom_pct / Decimal("100")))
         default_low = min(default_low, float(funded_floor))
@@ -1509,11 +1508,13 @@ def check_tier_size_drift_standalone(
     """
     from database import get_coins_by_designation
 
-    low_ratio, high_ratio = _effective_tier_size_drift_bounds(low_ratio, high_ratio)
     findings: List[Dict] = []
     if not cfg.TIER_ENABLED:
         return findings
     for wallet_type, is_cat in (("xch", False), ("cat", True)):
+        low, high = _effective_tier_size_drift_bounds(
+            low_ratio, high_ratio, "sell" if is_cat else "buy"
+        )
         try:
             if allow_fresh_price:
                 live_sizes = get_tier_sizes_mojos_from_cfg(is_cat=is_cat)
@@ -1554,7 +1555,7 @@ def check_tier_size_drift_standalone(
                 else (amounts[n // 2 - 1] + amounts[n // 2]) / 2.0
             )
             ratio = float(median) / float(live_size)
-            if ratio < low_ratio or ratio > high_ratio:
+            if ratio < low or ratio > high:
                 findings.append(
                     {
                         "side": wallet_type,
@@ -1631,7 +1632,7 @@ def reclassify_tier_spare_coins(*, promote_reserve: bool = True) -> Dict[str, in
             current_target = int(live_sizes.get(current_tier, 0) or 0)
             if current_target > 0:
                 retention_low, retention_high = _effective_tier_size_drift_bounds(
-                    None, None
+                    None, None, "sell" if wallet_type == "cat" else "buy"
                 )
                 current_ratio = Decimal(amount) / Decimal(current_target)
                 if (
@@ -1759,17 +1760,9 @@ def get_tier_sizes_mojos_from_cfg(
     # so inner-sized coins classify as inner instead of drifting to mid.
     # Reading the non-existent `COIN_PREP_HEADROOM_MULT` key used to leave
     # prep_mult=1.0 and cause ~40 relabels per cycle.
-    try:
-        _raw = getattr(cfg, "COIN_PREP_HEADROOM_PCT", None)
-        # Explicit None / missing → default 10%. A legitimate PCT=0 (zero
-        # headroom) must pass through; the `or` short-circuit would treat
-        # it as missing and substitute the default — wrong.
-        headroom_pct = Decimal("10") if _raw is None else Decimal(str(_raw))
-        if headroom_pct < 0:
-            headroom_pct = Decimal("0")
-        prep_mult = Decimal("1") + (headroom_pct / Decimal("100"))
-    except Exception:
-        prep_mult = Decimal("1.10")
+    from coin_sizing import prep_headroom_pct
+
+    prep_mult = Decimal("1") + prep_headroom_pct(side) / Decimal("100")
 
     if is_cat:
         # Need a price to convert XCH-denominated tier sizes to CAT mojos.
@@ -5249,9 +5242,11 @@ class CoinManager:
         except Exception:
             return []
 
-        low_ratio, high_ratio = _effective_tier_size_drift_bounds(low_ratio, high_ratio)
         findings: List[Dict] = []
         for wallet_type, is_cat in (("xch", False), ("cat", True)):
+            low, high = _effective_tier_size_drift_bounds(
+                low_ratio, high_ratio, "sell" if is_cat else "buy"
+            )
             try:
                 live_sizes = get_tier_sizes_mojos_from_cfg(is_cat=is_cat)
             except Exception:
@@ -5282,7 +5277,7 @@ class CoinManager:
                 else:
                     median = (amounts[n // 2 - 1] + amounts[n // 2]) / 2.0
                 ratio = float(median) / float(live_size)
-                if ratio < low_ratio or ratio > high_ratio:
+                if ratio < low or ratio > high:
                     findings.append(
                         {
                             "side": wallet_type,
@@ -7538,7 +7533,7 @@ class CoinManager:
                                         )
                                     )
                                 )
-                                * self._get_coin_prep_headroom_multiplier()
+                                * self._get_coin_prep_headroom_multiplier("buy")
                                 * xch_scale
                             )
                         # Buffer: 25% of spare allocation, min 1, max 2.
@@ -7732,7 +7727,7 @@ class CoinManager:
                     ):
                         sniper_xch_size = int(
                             sniper_xch_size_dec
-                            * self._get_coin_prep_headroom_multiplier()
+                            * self._get_coin_prep_headroom_multiplier("buy")
                             * xch_scale
                         )
                         if (
@@ -12379,7 +12374,9 @@ class CoinManager:
             # would be incorrectly flagged as a misfit — absorbed back into
             # the reserve on the very next cycle, causing an infinite loop.
             # Dividing by prep_mult restores the true offer sizes.
-            prep_mult = self._get_coin_prep_headroom_multiplier()
+            prep_mult = self._get_coin_prep_headroom_multiplier(
+                "sell" if is_cat else "buy"
+            )
             pm = (
                 Decimal(str(prep_mult)) if prep_mult and prep_mult > 1 else Decimal("1")
             )
@@ -12999,6 +12996,9 @@ class CoinManager:
             # Coin prep multiplier: prep up to N× coins for spare capacity
             multiplier = getattr(cfg, "COIN_PREP_MULTIPLIER", Decimal("1.0"))
             prep_headroom_pct = getattr(cfg, "COIN_PREP_HEADROOM_PCT", Decimal("10"))
+            from coin_sizing import prep_headroom_pct as _side_headroom_pct
+
+            buy_headroom_pct = _side_headroom_pct("buy")
 
             if cfg.TIER_ENABLED:
                 # Tier-aware coin prep: pass PER-SIDE tier sizes and counts so the
@@ -13101,6 +13101,7 @@ class CoinManager:
                 cmd.extend(["--tier-counts-cat", cat_counts_str])
                 cmd.extend(["--cat-target", str(cat_total_coins)])
                 cmd.extend(["--prep-headroom-pct", str(prep_headroom_pct)])
+                cmd.extend(["--prep-buy-headroom-pct", str(buy_headroom_pct)])
 
                 tier_detail = " + ".join(
                     f"{c} {t} × {buy_tier_sizes_for_coins.get(t, Decimal('0'))}"
@@ -13123,6 +13124,7 @@ class CoinManager:
                 cmd.extend(["--xch-size", str(target_xch_size)])
                 cmd.extend(["--cat-target", str(total_coins)])
                 cmd.extend(["--prep-headroom-pct", str(prep_headroom_pct)])
+                cmd.extend(["--prep-buy-headroom-pct", str(buy_headroom_pct)])
                 log_event(
                     "info",
                     "coin_prep_config",
@@ -13416,7 +13418,9 @@ class CoinManager:
         the shared legacy MID_SIZE_XCH. Callers that need the sell-side
         equivalent (CAT coin prep) pass side="sell".
         """
-        prep_mult = self._get_coin_prep_headroom_multiplier()
+        prep_mult = self._get_coin_prep_headroom_multiplier(
+            (side or "buy").strip().lower()
+        )
         if cfg.TIER_ENABLED:
             from config import get_buy_tier_size_xch, get_sell_tier_size_xch
 
@@ -13466,17 +13470,11 @@ class CoinManager:
         # Fallback to config value
         return cfg.CAT_COIN_SIZE
 
-    def _get_coin_prep_headroom_multiplier(self) -> Decimal:
-        """Return the multiplier applied to prepared coin sizes."""
-        try:
-            headroom_pct = Decimal(
-                str(getattr(cfg, "COIN_PREP_HEADROOM_PCT", Decimal("10")))
-            )
-        except Exception:
-            headroom_pct = Decimal("10")
-        if headroom_pct < 0:
-            headroom_pct = Decimal("0")
-        return Decimal("1") + (headroom_pct / Decimal("100"))
+    def _get_coin_prep_headroom_multiplier(self, side: str = "sell") -> Decimal:
+        """Return the multiplier applied to one side's prepared coin sizes."""
+        from coin_sizing import prep_headroom_pct
+
+        return Decimal("1") + prep_headroom_pct(side) / Decimal("100")
 
     def _get_current_price(self) -> Optional[Decimal]:
         """Get current mid price for CAT size derivation.

@@ -3058,7 +3058,7 @@ def _api_coin_prep_trigger_locked():
                 # We rely on the DB/superlog/log file for debugging instead of
                 # popping a Windows terminal in front of the GUI.
                 import subprocess as _sp
-                from coin_sizing import begin_sell_sizing
+                from coin_sizing import begin_sell_sizing, prep_headroom_pct
                 from coin_manager import (
                     _coin_prep_active_cat_wallet_id,
                     _coin_prep_worker_command,
@@ -3403,6 +3403,8 @@ def _api_coin_prep_trigger_locked():
                         cat_live_counts_str,
                         "--prep-headroom-pct",
                         str(getattr(cfg, "COIN_PREP_HEADROOM_PCT", Decimal("10"))),
+                        "--prep-buy-headroom-pct",
+                        str(prep_headroom_pct("buy")),
                         "--run-id",
                         run_id,
                     ]
@@ -3439,6 +3441,8 @@ def _api_coin_prep_trigger_locked():
                         str(total_coins),
                         "--prep-headroom-pct",
                         str(getattr(cfg, "COIN_PREP_HEADROOM_PCT", Decimal("10"))),
+                        "--prep-buy-headroom-pct",
+                        str(prep_headroom_pct("buy")),
                         "--run-id",
                         run_id,
                     ]

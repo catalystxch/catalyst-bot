@@ -267,6 +267,7 @@ _KEY_MAP = {
     "dbx_max_spread_bps": "DBX_MAX_SPREAD_BPS",
     "coin_prep_multiplier": "COIN_PREP_MULTIPLIER",
     "coin_prep_headroom_pct": "COIN_PREP_HEADROOM_PCT",
+    "coin_prep_buy_headroom_pct": "COIN_PREP_BUY_HEADROOM_PCT",
     "transaction_fee_mode": "TRANSACTION_FEE_MODE",
     "transaction_fee_xch": "TRANSACTION_FEE_XCH",
     "transaction_fee_target_secs": "TRANSACTION_FEE_TARGET_SECS",
