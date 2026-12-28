@@ -10476,6 +10476,15 @@ def test_returned_offer_coin_can_be_relabelled(isolated_database):
     assert database.free_coin(coin_id) is False
 
 
+def test_confirmation_snapshot_keeps_released_terminal_coin_fenced(isolated_database):
+    coin_id = _expire_offer_and_return_its_coin()
+    conn = database.get_connection()
+    assert database._batch_coin_terminal_mutation_protection(conn, [coin_id]) == set()
+    assert database._batch_coin_terminal_mutation_protection(
+        conn, [coin_id], allow_released=False
+    ) == {coin_id}
+
+
 def test_returned_coin_reserved_by_a_new_offer_is_protected_again(isolated_database):
     coin_id = _expire_offer_and_return_its_coin()
     _prepare_replacement_with_coin(COIN, "returned-coin-reuse")

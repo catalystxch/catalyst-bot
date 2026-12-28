@@ -12509,7 +12509,7 @@ def _coin_terminal_mutation_is_protected(
 
 
 def _batch_coin_terminal_mutation_protection(
-    conn: sqlite3.Connection, coin_ids: list[str]
+    conn: sqlite3.Connection, coin_ids: list[str], *, allow_released: bool = True
 ) -> set[str]:
     """Snapshot every mutation fence once for a wallet coin batch.
 
@@ -12519,6 +12519,9 @@ def _batch_coin_terminal_mutation_protection(
     the runtime lease. This helper preserves the same fences while evaluating
     the global sets once per snapshot transaction. It serves inventory updates
     and coin planners, so a coin released by its closed offer is not fenced.
+    Confirmation uses ``allow_released=False`` to preserve the stricter
+    single-output guard, including released terminal outcomes. The caller
+    must retain its transaction until all protected writes are complete.
     """
 
     requested = {norm_coin_id(coin_id) for coin_id in coin_ids}
@@ -12534,7 +12537,10 @@ def _batch_coin_terminal_mutation_protection(
         if row["coin_id"]
     }
     for coin_id in requested & outcome_candidates:
-        if _coin_has_authoritative_permanent_spend(conn, coin_id):
+        outcome = _authoritative_coin_outcome(conn, coin_id)
+        if outcome is not None and not (
+            allow_released and outcome["disposition"] == "released"
+        ):
             protected.add(coin_id)
 
     protected.update(
@@ -26863,6 +26869,14 @@ def record_coin_prep_operation_outcome(
                         "last_seen=? WHERE coin_id=?",
                         (when, norm_coin_id(fee_coin_id)),
                     )
+            # No commit or external work occurs inside this confirmation
+            # transaction. Validate global claim/intent fences once, rather
+            # than once per output while monopolizing SQLite's writer lock.
+            protected_outputs = _batch_coin_terminal_mutation_protection(
+                conn,
+                [output["coin_id"] for output in evidence_payload["expected_outputs"]],
+                allow_released=False,
+            )
             for output in evidence_payload["expected_outputs"]:
                 output_coin_id = norm_coin_id(output["coin_id"])
                 output_wallet_type = output_wallet_types.get(
@@ -26889,7 +26903,7 @@ def record_coin_prep_operation_outcome(
                     "FROM coins WHERE coin_id=?",
                     (output_coin_id,),
                 ).fetchone()
-                if _coin_terminal_mutation_is_protected(conn, output_coin_id):
+                if output_coin_id in protected_outputs:
                     if (
                         not output_is_spent
                         or existing_output is None
