@@ -6327,6 +6327,15 @@ class OfferManager:
             for slot in [s for s, (tid, _size) in down.items() if tid in still_up]:
                 del down[slot]
 
+    @staticmethod
+    def _same_price(live, planned) -> bool:
+        """Would reposting leave the price where it is (within 5 bps)?"""
+        try:
+            old, new = Decimal(str(live)), Decimal(str(planned))
+            return new > 0 and abs(old - new) / new * 10000 < 5
+        except (ArithmeticError, TypeError, ValueError):
+            return False
+
     def begin_cancel_batch(self) -> None:
         """Collect cancel-first offers from both sides instead of sending them.
 
@@ -6809,6 +6818,10 @@ class OfferManager:
 
             # ── No spare fits: take the offer down first ──
             unfunded = {}
+            unchanged = set()  # Offers already at the price they would get.
+            live_by_slot = {
+                slot: offer for offer, _parent, slot in refresh_by_parent.values()
+            }
 
             def _accepted_at_new_price(slots: List[int]) -> set:
                 planned = self.create_ladder(
@@ -6829,7 +6842,15 @@ class OfferManager:
                     market_confidence=market_confidence,
                     plan_only=True,
                 )
-                return {int(spec["slot"]) for spec in planned}
+                accepted = set()
+                for spec in planned:
+                    slot = int(spec["slot"])
+                    offer = live_by_slot.get(slot) or {}
+                    if self._same_price(offer.get("price_xch"), spec.get("price")):
+                        unchanged.add(str(offer.get("trade_id")))
+                    else:
+                        accepted.add(slot)
+                return accepted
 
             # Practice mode never reposts, so a cancel would only lose the offer.
             if (
@@ -6864,6 +6885,21 @@ class OfferManager:
                             plan=_accepted_at_new_price,
                             market_mid=self._market_mid_from(market_confidence),
                         )
+                        scope_trade_ids = [
+                            tid for tid in scope_trade_ids if tid not in unchanged
+                        ]
+                        if not taken and not scope_trade_ids:
+                            return {
+                                "offers": [],
+                                "fully_replaced": True,
+                                "replaced_count": 0,
+                                "target_count": 0,
+                                "original_target_count": 0,
+                                "pending_cancel_count": 0,
+                                "failed_cancel_count": 0,
+                                "tier_filter_drained": True,
+                                "leftover_trade_ids": [],
+                            }
                         return {
                             "offers": [],
                             "fully_replaced": False,
@@ -7021,6 +7057,9 @@ class OfferManager:
                     plan=_accepted_at_new_price,
                     market_mid=self._market_mid_from(market_confidence),
                 )
+                scope_trade_ids = [
+                    tid for tid in scope_trade_ids if tid not in unchanged
+                ]
             return {
                 "offers": new_offers,
                 "cancel_first_count": taken_down,
