@@ -14030,8 +14030,9 @@
                             const ds = parseFloat(g('DBX_MAX_SPREAD_BPS') || 0); if (ds > 0) document.getElementById('configDbxMaxSpreadBps').value = (ds / 100).toFixed(1);
                             const cpm = parseFloat(g('COIN_PREP_MULTIPLIER') || 0); if (cpm > 0) document.getElementById('configCoinPrepMultiplier').value = cpm;
                             const cphp = parseFloat(g('COIN_PREP_HEADROOM_PCT') || 0); if (cphp >= 0) document.getElementById('configCoinPrepHeadroomPct').value = cphp;
-                            const cpbhp = parseFloat(g('COIN_PREP_BUY_HEADROOM_PCT')); window._coinPrepBuyHeadroomPct = cpbhp >= 0 ? cpbhp : null;
                         }
+                        // No field shows this one, so load it on a fresh start too.
+                        const cpbhp = parseFloat(g('COIN_PREP_BUY_HEADROOM_PCT')); window._coinPrepBuyHeadroomPct = cpbhp >= 0 ? cpbhp : null;
                         const loadedTierSpareTotal = loadedTierSpareCounts.inner + loadedTierSpareCounts.mid + loadedTierSpareCounts.outer + loadedTierSpareCounts.extreme;
                         if (blankFreshTemplates) {
                             setTierSpareMode('auto');

@@ -635,8 +635,17 @@ def recover_legacy_sage_reservations(
         for blocker in blockers
         if type(blocker) is dict
         and blocker.get("operation_type") == "CANCEL"
-        and blocker.get("phase") == "FINALIZED"
-        and blocker.get("outcome") in {"CANCEL_SUBMITTED_UNCONFIRMED", "CANCEL_UNKNOWN"}
+        and (
+            (
+                blocker.get("phase") == "PREPARED"
+                and blocker.get("outcome") == "PREPARED"
+            )
+            or (
+                blocker.get("phase") == "FINALIZED"
+                and blocker.get("outcome")
+                in {"CANCEL_SUBMITTED_UNCONFIRMED", "CANCEL_UNKNOWN"}
+            )
+        )
         and blocker.get("blocks_mutation") == 1
     ]
     result["examined"] += len(submitted_cancels)
@@ -660,6 +669,18 @@ def recover_legacy_sage_reservations(
                 or str(intent.get("network") or "").strip().lower() != safe_network
             ):
                 raise ValueError("submitted cancel authority binding is invalid")
+            if intent.get("lifecycle_state") == "terminal":
+                # A previous pass may have committed exact terminal proof and
+                # stopped before closing its cancellation. Re-reading history
+                # would produce a different evidence digest, not a replay.
+                superseded = database_module.resolve_cancel_superseded_by_terminal(
+                    blocker["operation_id"]
+                )
+                if superseded.get("resolved") is True:
+                    result["recovered"] += 1
+                else:
+                    result["remaining"] += 1
+                continue
             evidence = reconciliation_module.load_authoritative_evidence(
                 intent, wallet_facade=wallet_facade
             )
@@ -689,7 +710,13 @@ def recover_legacy_sage_reservations(
                     database_module=database_module,
                     observed_at=observed_at,
                 )
-                if type(cancel_context) is not dict:
+                # A PREPARED crash has no submitted native-cancel result yet.
+                # That does not invalidate independent expiry/fill proof;
+                # CANCELLED_PROVEN still requires its exact context below.
+                if (
+                    type(cancel_context) is not dict
+                    and blocker.get("phase") != "PREPARED"
+                ):
                     result["remaining"] += 1
                     continue
             else:
@@ -738,6 +765,14 @@ def recover_legacy_sage_reservations(
                     and type(cancel_context) is not dict
                 )
             ):
+                if blocker.get("phase") == "PREPARED":
+                    from super_log import slog
+
+                    slog(
+                        "SAFETY",
+                        "Prepared cancellation still awaits authoritative terminal proof",
+                        {"reason_code": classification.get("reason_code", "UNKNOWN")},
+                    )
                 result["remaining"] += 1
                 continue
             reconcile_intent_ids = [intent_id]
@@ -784,10 +819,29 @@ def recover_legacy_sage_reservations(
                 and reconciled.get("applied") is True
                 and reconciled.get("classification") == terminal_classification
             ):
+                if (
+                    blocker.get("phase") == "PREPARED"
+                    and terminal_classification
+                    != reconciliation_module.CANCELLED_PROVEN
+                ):
+                    superseded = database_module.resolve_cancel_superseded_by_terminal(
+                        blocker["operation_id"]
+                    )
+                    if superseded.get("resolved") is not True:
+                        result["remaining"] += 1
+                        continue
                 result["recovered"] += 1
             else:
                 result["remaining"] += 1
-        except Exception:
+        except Exception as exc:
+            if blocker.get("phase") == "PREPARED":
+                from super_log import slog
+
+                slog(
+                    "SAFETY",
+                    "Prepared cancellation terminal recovery remains blocked",
+                    {"error_type": type(exc).__name__, "detail": str(exc)[:200]},
+                )
             result["remaining"] += 1
 
     # A reconciliation implementation can fail closed after recording a

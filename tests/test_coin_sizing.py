@@ -142,6 +142,22 @@ def test_the_price_is_recovered_from_the_approved_coin_sizes(market):
     assert coin_sizing.sell_sizing_mid_from_sizes("") is None
 
 
+def test_the_approved_price_is_found_with_only_the_older_shared_sizes(
+    market, monkeypatch
+):
+    for tier, size in SELLS.items():
+        monkeypatch.setattr(coin_sizing.cfg, f"SELL_{tier.upper()}_SIZE_XCH", D("0"))
+        monkeypatch.setattr(
+            coin_sizing.cfg, f"{tier.upper()}_SIZE_XCH", D(size), raising=False
+        )
+    coin_sizing.record_sell_sizing_mid(ASSET, "0.00014884")
+    sizes = coin_manager.get_tier_sizes_mojos_from_cfg(is_cat=True)
+    approved = ",".join(f"{t}={D(sizes[t]) / 1000}" for t in SELLS)
+    price = coin_sizing.sell_sizing_mid_from_sizes(approved)
+    assert price is not None
+    assert abs(price / D("0.00014884") - 1) < D("0.000001")
+
+
 def test_buy_padding_is_separate_only_once_it_is_set(market, monkeypatch):
     assert coin_sizing.prep_headroom_pct("buy") == D("15")
     monkeypatch.setattr(coin_sizing.cfg, "COIN_PREP_BUY_HEADROOM_PCT", D("2"))

@@ -1494,7 +1494,7 @@ class ProbeAnchorTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         _side, price, kwargs = calls[0]
         self.assertEqual(price, Decimal("1.50"))
-        self.assertTrue(set(kwargs["slot_sequence"]) <= {7, 9})
+        self.assertLessEqual(set(kwargs["slot_sequence"]), {7, 9})
         self.assertTrue(kwargs["slot_sequence"])
         self.assertFalse(kwargs["interpolate_refill_prices"])
 

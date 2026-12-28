@@ -6447,6 +6447,131 @@ def _claimed_unfinalized_cancel_with_latch():
 _ACTIVE = [{"trade_id": TRADE_ID, "status": "active"}]
 
 
+def _resolve_cancel_recovery_latch():
+    # Issue #348: startup can have orphaned PREPARED claims after an earlier
+    # recovery resolved the global latch. The journal remains authoritative.
+    conn = database.get_connection()
+    conn.execute(
+        "UPDATE runtime_safety_latch SET state='resolved', "
+        "blocking_operation_ids_json='[]' WHERE singleton_id=1"
+    )
+    conn.commit()
+
+
+def test_claimed_cancel_is_recovered_with_resolved_latch(isolated_database):
+    _seed_locked_offer()
+    _claimed_unfinalized_cancel_with_latch()
+    _resolve_cancel_recovery_latch()
+
+    result = offer_manager.recover_unsent_claimed_cancels_at_startup(
+        now=_CLAIMED_EPOCH + 700, offers=_ACTIVE, pending=[]
+    )
+
+    assert result == {"examined": 1, "recovered": 1}
+    assert database.get_unresolved_offer_operation_blockers() == []
+    assert database.get_offer(TRADE_ID)["status"] == "open"
+    events = database.get_offer_operation_events(OPERATION_ID)
+    assert events[-1]["outcome"] == CANCEL_FAILED
+    assert events[-1]["blocks_mutation"] == 0
+    assert database.get_runtime_safety_latch()["state"] == "resolved"
+
+
+def test_prepared_cancel_cohort_recovers_after_latch_resolution(isolated_database):
+    trade_ids = [f"{i:064x}" for i in range(1, 12)]
+    manifest = database.canonical_offer_cancel_cohort_manifest(
+        [
+            {
+                "trade_id": trade_id,
+                "operation_id": f"cancel:{trade_id}",
+                "intent_id": f"cancel-target:{trade_id}",
+                "attempt": 1,
+                "prepared_event_id": f"cancel:{trade_id}:attempt:1:prepared",
+            }
+            for trade_id in trade_ids
+        ]
+    )
+    requests = [
+        {
+            "operation_id": member["operation_id"],
+            "event_id": member["prepared_event_id"],
+            "trade_id": member["trade_id"],
+            "intent_id": member["intent_id"],
+            "attempt": 1,
+            "wallet_identity_json": {"snapshot_sha256": "b" * 64},
+            "evidence_json": {
+                "trade_id": member["trade_id"],
+                "intent_id": member["intent_id"],
+                "operation_id": member["operation_id"],
+                "attempt": 1,
+                "cohort_id": manifest["cohort_id"],
+                "cohort_size": 11,
+                "member_id": member["member_id"],
+                "reason": "startup_recovery_test",
+                "continuation_journal_sha256": "d" * 64,
+                "wallet_effect": {"secure": True, "fee_mojos": None},
+                "effect_claim_protocol": "durable_cohort_claim_v1",
+            },
+        }
+        for member in manifest["members"]
+    ]
+    database.prepare_offer_cancel_cohort(
+        manifest_json=manifest, member_requests_json=requests, prepared_at=AT
+    )
+    database.claim_offer_cancel_cohort_effects(
+        manifest_json=manifest, claimed_at=_CLAIMED_AT
+    )
+    _resolve_cancel_recovery_latch()
+
+    result = offer_manager.recover_unsent_claimed_cancels_at_startup(
+        now=_CLAIMED_EPOCH + 700,
+        offers=[{"trade_id": trade_id, "status": "active"} for trade_id in trade_ids],
+        pending=[],
+    )
+
+    assert result == {"examined": 11, "recovered": 11}
+    assert database.get_unresolved_offer_operation_blockers() == []
+    assert all(
+        database.get_offer_operation_events(f"cancel:{trade_id}")[-1]["outcome"]
+        == CANCEL_FAILED
+        for trade_id in trade_ids
+    )
+
+
+def test_resolved_latch_does_not_recover_an_unclaimed_cancel(isolated_database):
+    database.prepare_offer_cancel(
+        operation_id=OPERATION_ID,
+        event_id=f"{OPERATION_ID}:attempt:1:prepared",
+        trade_id=TRADE_ID,
+        intent_id=INTENT_ID,
+        attempt=1,
+        wallet_identity_json={"snapshot_sha256": "b" * 64},
+        evidence_json={"trade_id": TRADE_ID},
+        prepared_at=AT,
+    )
+    _resolve_cancel_recovery_latch()
+    result = offer_manager.recover_unsent_claimed_cancels_at_startup(
+        now=_CLAIMED_EPOCH + 700, offers=_ACTIVE, pending=[]
+    )
+    assert result["recovered"] == 0
+    assert len(database.get_unresolved_offer_operation_blockers()) == 1
+
+
+def test_unsent_cancel_does_not_release_an_unrelated_tripped_latch(isolated_database):
+    _claimed_unfinalized_cancel_with_latch()
+    conn = database.get_connection()
+    conn.execute(
+        "UPDATE runtime_safety_latch SET blocking_operation_ids_json=? WHERE singleton_id=1",
+        (json.dumps(["cancel:" + "f" * 64]),),
+    )
+    conn.commit()
+    result = offer_manager.recover_unsent_claimed_cancels_at_startup(
+        now=_CLAIMED_EPOCH + 700, offers=_ACTIVE, pending=[]
+    )
+    assert result["recovered"] == 0
+    assert len(database.get_unresolved_offer_operation_blockers()) == 1
+    assert database.get_runtime_safety_latch()["state"] == "tripped"
+
+
 def test_claimed_cancel_with_active_offer_and_nothing_pending_is_settled(
     isolated_database,
 ):
@@ -6463,6 +6588,7 @@ def test_claimed_cancel_with_active_offer_and_nothing_pending_is_settled(
     )
 
 
+@pytest.mark.parametrize("resolved_latch", [False, True])
 @pytest.mark.parametrize(
     "now_offset, offers, pending",
     [
@@ -6475,9 +6601,11 @@ def test_claimed_cancel_with_active_offer_and_nothing_pending_is_settled(
     ids=["not-active", "offer-missing", "tx-pending", "pending-unknown", "too-recent"],
 )
 def test_unproven_claimed_cancel_stays_blocked(
-    isolated_database, monkeypatch, now_offset, offers, pending
+    isolated_database, monkeypatch, now_offset, offers, pending, resolved_latch
 ):
     _claimed_unfinalized_cancel_with_latch()
+    if resolved_latch:
+        _resolve_cancel_recovery_latch()
     monkeypatch.setattr(wallet, "get_pending_transactions", lambda: None)
     result = offer_manager.recover_unsent_claimed_cancels_at_startup(
         now=_CLAIMED_EPOCH + now_offset, offers=offers, pending=pending
@@ -6488,10 +6616,14 @@ def test_unproven_claimed_cancel_stays_blocked(
     ]
 
 
+@pytest.mark.parametrize("resolved_latch", [False, True])
 def test_unsent_cancel_recovery_refuses_while_a_runtime_owns_the_lease(
     isolated_database,
+    resolved_latch,
 ):
     _claimed_unfinalized_cancel_with_latch()
+    if resolved_latch:
+        _resolve_cancel_recovery_latch()
     conn = database.get_connection()
     conn.execute(
         "UPDATE runtime_mutation_lease SET active=1, expires_at='2999-01-01T00:00:00.000000Z' "

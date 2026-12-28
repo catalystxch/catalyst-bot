@@ -98,3 +98,22 @@ def test_readiness_check_judges_coins_by_the_price_they_were_made_for(
         else Decimal("2.0227") / Decimal(price) * Decimal("1.15")
     )
     assert Decimal(query[cat]) == pytest.approx(expected, abs=Decimal("0.001"))
+
+
+@pytest.mark.parametrize("fresh_start", [False, True])
+def test_buy_padding_is_loaded_with_the_settings(app, fresh_start):
+    app.evaluate(
+        """(fresh) => {
+            _freshStartBlankTierTemplates = fresh;
+            isSettingsReviewedForCurrentPair = () => false;
+            hasResumedLiveBook = () => false;
+            apiFetch = async () => new Response(
+                JSON.stringify({COIN_PREP_BUY_HEADROOM_PCT: '2'}),
+                {headers: {'Content-Type': 'application/json'}}
+            );
+            window._coinPrepBuyHeadroomPct = undefined;
+            v4SwitchView('settings');
+        }""",
+        fresh_start,
+    )
+    app.wait_for_function("window._coinPrepBuyHeadroomPct === 2", timeout=5000)
