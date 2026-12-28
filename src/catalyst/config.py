@@ -671,6 +671,11 @@ class Config:
         # still enforces the fixed amounts above.
         self.XCH_RESERVE_PCT = _reserve_pct("XCH_RESERVE_PCT")
         self.CAT_RESERVE_PCT = _reserve_pct("CAT_RESERVE_PCT")
+        # Share of each side's balance Smart Settings keeps off the market for
+        # spares, padding, fees and top-ups. Everything else goes on offer.
+        self.KEEP_IN_RESERVE_PCT = _clamped_decimal(
+            "KEEP_IN_RESERVE_PCT", "12", "5", "50"
+        )
 
         # Topup pool — percentage of (spendable - reserve) that Smart
         # Settings allocates to the coin-splitting budget. Operators can
@@ -1274,6 +1279,7 @@ class Config:
         "MZ_RESERVE",
         "XCH_RESERVE_PCT",
         "CAT_RESERVE_PCT",
+        "KEEP_IN_RESERVE_PCT",
         "TOPUP_POOL_PCT",
         "TOPUP_POOL_XCH",
         "TOPUP_POOL_CAT",

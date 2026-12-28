@@ -16,7 +16,7 @@ from __future__ import annotations
 import json as _json
 import sys
 from datetime import datetime, timezone, timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
 from flask import Blueprint, current_app, jsonify, request
 
@@ -191,6 +191,7 @@ _KEY_MAP = {
     "cat_reserve": "CAT_RESERVE",
     "xch_reserve_pct": "XCH_RESERVE_PCT",
     "cat_reserve_pct": "CAT_RESERVE_PCT",
+    "keep_in_reserve_pct": "KEEP_IN_RESERVE_PCT",
     "dry_run": "DRY_RUN",
     "enable_buy": "ENABLE_BUY",
     "enable_sell": "ENABLE_SELL",
@@ -638,6 +639,15 @@ def api_config_update():
                 value = normalize_reserve_pct(value)
             except ValueError as exc:
                 errors.append(f"{env_key}: {exc}")
+                continue
+
+        if env_key == "KEEP_IN_RESERVE_PCT":
+            try:
+                _keep = Decimal(str(value).strip())
+            except (InvalidOperation, ValueError):
+                _keep = Decimal("NaN")
+            if not (_keep.is_finite() and 5 <= _keep <= 50):
+                errors.append("KEEP_IN_RESERVE_PCT must be between 5 and 50")
                 continue
 
         if env_key == "TOXICITY_PROTECTION_LEVEL":

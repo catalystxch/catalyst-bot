@@ -77,7 +77,7 @@ _CONFIDENCE = SimpleNamespace(
 )
 
 
-def _recommend(mode, *, xch_mojos, cat_mojos):
+def _recommend(mode, *, xch_mojos, cat_mojos, sell_edge=None, **extra):
     def balance(wallet_id):
         amount = xch_mojos if wallet_id == 1 else cat_mojos
         return {
@@ -93,6 +93,7 @@ def _recommend(mode, *, xch_mojos, cat_mojos):
     with (
         patch("wallet.get_wallet_balance", side_effect=balance),
         patch("market_data_collector.collect_all_market_data", return_value=_MARKET),
+        patch.object(smart_defaults.coin_sizing, "_sell_edge", return_value=sell_edge),
         patch("market_data_collector.analyze_market_data", return_value=_ANALYSIS),
         patch.object(
             smart_defaults, "_fetch_dexie_orderbook_standalone", return_value=_BOOK
@@ -130,13 +131,15 @@ def _recommend(mode, *, xch_mojos, cat_mojos):
                 cat_decimals=3,
                 cat_ticker_id="TST_XCH",
                 cat_name="TestCAT",
+                **extra,
             )
     assert response.status_code == 200
     return response.get_json()
 
 
 def _active_ladder_xch(plan, side):
-    headroom = Decimal("1") + Decimal(str(plan["coin_prep_headroom_pct"])) / 100
+    key = "coin_prep_buy_headroom_pct" if side == "buy" else "coin_prep_headroom_pct"
+    headroom = Decimal("1") + Decimal(str(plan[key])) / 100
     return sum(
         (
             Decimal(str(plan.get(f"{side}_{tier}_size_xch") or 0))

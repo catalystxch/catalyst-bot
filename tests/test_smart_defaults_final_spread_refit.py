@@ -34,6 +34,7 @@ def _recommend(analysis, *, xch_mojos, cat_mojos, xch_reserve, cat_reserve):
             "market_data_collector.collect_all_market_data", return_value=base._MARKET
         ),
         patch("market_data_collector.analyze_market_data", return_value=analysis),
+        patch.object(smart_defaults.coin_sizing, "_sell_edge", return_value=None),
         patch.object(
             smart_defaults, "_fetch_dexie_orderbook_standalone", return_value=base._BOOK
         ),

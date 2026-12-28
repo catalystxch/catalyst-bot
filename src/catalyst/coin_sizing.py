@@ -19,9 +19,12 @@ import database
 from config import cfg
 from ladder_sizing import (
     TIER_ORDER,
+    classify_slot_tier,
     summarize_sell_ladder_cat,
+    ladder_price_for_slot,
     thin_market_edges,
     thin_market_sell_sizing_mid,
+    thin_market_slot_price,
 )
 
 SAVED_PRICE_MAX_AGE = timedelta(minutes=15)
@@ -63,30 +66,87 @@ def _max_sell_offers(tier_counts: dict) -> int:
     return configured if configured > 0 else sum(tier_counts.values())
 
 
-def current_sell_sizing_mid(asset_id: str, mid) -> Optional[Decimal]:
-    """The midpoint whose sell ladder fits the prices sells are posted at now.
+def _sell_edge(asset_id: str) -> Optional[Decimal]:
+    """The price the first sell is posted at in a thin market, if known.
 
-    Falls back to ``mid`` outside thin-market mode, and when no outside bid
-    and ask were trusted and saved within the last few minutes.
+    None outside thin-market mode, and when no outside bid and ask were
+    trusted and saved within the last few minutes.
     """
-    fallback = _positive(mid)
     if not bool(getattr(cfg, "THIN_MARKET_MODE", False)):
-        return fallback
+        return None
     try:
         saved = database.get_latest_market_confidence_snapshot(asset_id)
         if saved is None or saved["state"] not in ("GREEN", "AMBER"):
-            return fallback
+            return None
         age = datetime.now(timezone.utc) - datetime.fromisoformat(saved["derived_at"])
         if not timedelta(0) <= age <= SAVED_PRICE_MAX_AGE:
-            return fallback
+            return None
         edges = thin_market_edges(
             trusted_bid=saved["trusted_bid"],
             trusted_ask=saved["trusted_ask"],
             step_bps=getattr(cfg, "THIN_MARKET_EDGE_STEP_BPS", Decimal("10")),
         )
-        if edges is None:
-            return fallback
-        price = edges[1]
+    except (ArithmeticError, KeyError, TypeError, ValueError):
+        return None
+    return edges[1] if edges else None
+
+
+def sell_slot_costs(
+    asset_id: str, mid, *, tier_counts: dict, spread_bps, min_edge_bps
+) -> Optional[dict]:
+    """Tokens per XCH of offer, per tier, for a sell ladder being planned.
+
+    Each tier maps to (sum over its slots at the posted prices, tokens its
+    coins are sized for), matching how Coin Prep will size them.
+    """
+    total = sum(tier_counts.values())
+    edge = _sell_edge(asset_id)
+    depth = getattr(cfg, "THIN_MARKET_LADDER_DEPTH_BPS", Decimal("1000"))
+    sizing_mid = _positive(mid)
+    if edge is not None:
+        sizing_mid = thin_market_sell_sizing_mid(
+            edge,
+            depth_bps=depth,
+            spread_bps=spread_bps,
+            min_edge_bps=min_edge_bps,
+            max_offers=total,
+            tier_counts=tier_counts,
+        )
+    if not sizing_mid or total <= 0:
+        return None
+    costs: dict = {}
+    for slot in range(total):
+        tier = classify_slot_tier(slot, total, tier_counts=tier_counts)
+        planned = ladder_price_for_slot(
+            slot,
+            "sell",
+            sizing_mid,
+            Decimal(str(spread_bps)) / 10000,
+            total,
+            min_edge_bps=min_edge_bps,
+        )
+        posted = (
+            planned
+            if edge is None
+            else thin_market_slot_price(slot, "sell", edge, depth, total)
+        )
+        if not planned or not posted:
+            return None
+        live, coin = costs.get(tier, (Decimal("0"), Decimal("0")))
+        costs[tier] = (live + 1 / posted, max(coin, 1 / planned))
+    return costs
+
+
+def current_sell_sizing_mid(asset_id: str, mid) -> Optional[Decimal]:
+    """The midpoint whose sell ladder fits the prices sells are posted at now.
+
+    Falls back to ``mid`` when ``_sell_edge`` has no price.
+    """
+    fallback = _positive(mid)
+    price = _sell_edge(asset_id)
+    if price is None:
+        return fallback
+    try:
         if bool(getattr(cfg, "TIER_ENABLED", False)):
             tier_counts = _sell_tier_counts()
             price = thin_market_sell_sizing_mid(
