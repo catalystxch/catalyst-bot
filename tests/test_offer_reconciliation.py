@@ -10388,6 +10388,61 @@ def test_returned_coin_reserved_by_a_new_offer_is_protected_again(isolated_datab
     assert database.upsert_coin(coin_id, "xch", 1000) is False
 
 
+@pytest.mark.parametrize("side,asset", [("buy", "xch"), ("sell", "cat")])
+def test_selectable_released_expiry_coin_can_fund_coin_prep(
+    isolated_database, side, asset
+):
+    from coin_prep_batch_plan import CoinSnapshot, SelectableCoin, TargetOutput
+    from coin_prep_fee_funding import prepare_fee_inventory
+
+    _persist_created_offer(side=side)
+    evidence = _evidence(
+        offers=[_offer(status=5, transaction_id="", side=side)],
+        transactions=[],
+        coins={
+            COIN: _coin(
+                COIN,
+                asset_id="xch" if side == "buy" else ASSET,
+                amount=1000,
+                offer_id=TRADE,
+            )
+        },
+    )
+    assert reconcile_offer("intent-task9", evidence=evidence, now=AFTER)["applied"]
+    protected = database.get_coin_reconciliation_protected_ids([COIN])
+    snapshot = CoinSnapshot(
+        (
+            SelectableCoin(
+                asset,
+                COIN.removeprefix("0x"),
+                1000,
+                protected=database.norm_coin_id(COIN) in protected,
+            ),
+        )
+    )
+    funding = prepare_fee_inventory(
+        snapshot,
+        (TargetOutput(asset, "replacement", 0, 900, 0),),
+        {"xch": 0, "cat": 0},
+    )
+    assert funding["principal_funded"] is True
+    assert protected == []
+
+
+@pytest.mark.parametrize("terminal_spent", [False, True])
+def test_prep_funding_still_fences_active_offers_and_proven_spends(
+    isolated_database, terminal_spent
+):
+    _persist_created_offer()
+    if terminal_spent:
+        assert reconcile_offer("intent-task9", evidence=_evidence(), now=AFTER)[
+            "applied"
+        ]
+    assert database.get_coin_reconciliation_protected_ids([COIN]) == [
+        database.norm_coin_id(COIN)
+    ]
+
+
 def test_exact_expiry_with_later_spent_input_retires_stale_lock_as_spent(
     isolated_database,
 ):

@@ -36812,6 +36812,7 @@ function closeCtgErrorModal() {
 
         function showCoinPrepFeeUnavailable(reason, providerFailures = [], reasonDetail = '') {
             _coinPrepFeePreview = null;
+            setCoinPrepFeeText('cpConfirmBtn', 'Fee estimate unavailable');
             setCoinPrepFeeText('cpFeeSizingPrice', '');
             if (_coinPrepFeeAgeTimer !== null) clearInterval(_coinPrepFeeAgeTimer);
             _coinPrepFeeAgeTimer = null;
@@ -36843,7 +36844,7 @@ function closeCtgErrorModal() {
             // missing instead of "refresh when ready".
             const fundingHelp = {
                 FEE_PREP_PRICE_UNAVAILABLE: 'Coin Prep needs a price to size your sell coins, but no live two-sided price is available for this token and no trusted price was saved in the last 15 minutes. Run Smart Settings again and save, then refresh this estimate. If Smart Settings cannot find a price either, wait until the token has both buy and sell offers.',
-                FEE_PREP_PRINCIPAL_UNFUNDED: 'Not enough unlocked coins to build this plan. Coin Prep can only split coins that are not locked in open offers. If your open offers already use prepared coins, skip Coin Prep and resume them; otherwise cancel the open offers first.',
+                FEE_PREP_PRINCIPAL_UNFUNDED: 'Not enough usable XCH or CAT to fund the planned coins and configured reserves. Coins locked in open offers or unresolved wallet actions cannot fund Coin Prep. Review the plan and wallet funding before refreshing the estimate.',
                 FEE_PREP_FUNDING_INSUFFICIENT: 'Not enough unlocked XCH left over to pay the network fee for this plan. Free some XCH (for example by cancelling open offers) or reduce the plan, then refresh.',
             };
             if (Object.prototype.hasOwnProperty.call(fundingHelp, reason)) {
