@@ -164,7 +164,14 @@ def sell_sizing_mid_from_sizes(cat_tier_sizes: str) -> Optional[Decimal]:
         return trade * padding / size if size and trade else None
     tier_counts = _sell_tier_counts()
     sizes_xch = {
-        tier: Decimal(str(getattr(cfg, f"SELL_{tier.upper()}_SIZE_XCH", 0) or 0))
+        # Older settings leave these at 0 and use the shared sizes.
+        tier: Decimal(
+            str(
+                getattr(cfg, f"SELL_{tier.upper()}_SIZE_XCH", 0)
+                or getattr(cfg, f"{tier.upper()}_SIZE_XCH", 0)
+                or 0
+            )
+        )
         for tier in TIER_ORDER
     }
     at_one = summarize_sell_ladder_cat(
