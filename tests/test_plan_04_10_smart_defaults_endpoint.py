@@ -1194,7 +1194,38 @@ class TestSmartDefaultsBalanceSizingRegression(_FlaskBase):
                 )
 
         body = resp.get_json()
-        self.assertLessEqual(self._cat_coin_prep_total(body), available_cat)
+        from coin_prep_economics import prepared_cat_sizes
+
+        self.assertFalse(body["sniper_enabled"])
+        # The exact coins Coin Prep makes; the plan fills the balance too
+        # closely for the whole-token estimate above.
+        tiers = [
+            t
+            for t in ("inner", "mid", "outer", "extreme")
+            if body[f"sell_{t}_tier_count"]
+        ]
+        counts = {t: body[f"sell_{t}_tier_count"] for t in tiers}
+        sizes = prepared_cat_sizes(
+            live_sizes={t: str(body[f"sell_{t}_size_xch"]) for t in tiers},
+            price=str(body["smart_mid_price"]),
+            headroom_multiplier=str(
+                1 + Decimal(str(body["coin_prep_headroom_pct"])) / 100
+            ),
+            cat_decimals=3,
+            sell_counts=counts,
+            max_offers=body["max_active_sell"],
+            spread_bps=str(body["base_spread_bps"]),
+            min_edge_bps=str(body["min_edge_bps"]),
+        )
+        prepared = sum(
+            Decimal(str(sizes[t]))
+            * (counts[t] + (body[f"sell_{t}_tier_spare_count"] or 0))
+            for t in tiers
+        )
+        self.assertGreater(prepared, 0)
+        self.assertLessEqual(
+            prepared + Decimal(str(body["topup_pool_cat"])), Decimal("50727.149")
+        )
 
     def test_smart_defaults_reuses_verified_cat_balance_on_transient_zero(self):
         from blueprints import smart_defaults
