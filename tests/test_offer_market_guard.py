@@ -231,4 +231,5 @@ def test_all_production_ladder_paths_forward_current_confidence():
     assert "market_confidence=self._market_confidence_result" in cycle
     assert "market_confidence=self._market_confidence_result" in requote
     assert "market_confidence=self._market_confidence_result" in create
-    assert manager_requote.count("market_confidence=market_confidence") == 2
+    # Both staged creates, and the plan that decides what may be taken down.
+    assert manager_requote.count("market_confidence=market_confidence") == 3
