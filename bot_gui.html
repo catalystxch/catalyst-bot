@@ -36284,7 +36284,8 @@ function closeCtgErrorModal() {
                     params.set('bootstrap_campaign_id', bootstrapCampaign.campaign_id);
                     params.set('bootstrap_campaign_revision', String(bootstrapCampaign.revision));
                 } else if (tierEnabled) {
-                    const midPrice = coinPrepPreparedSellMid(Number(bot_state?.pricing?.mid || 0));
+                    const livePrice = Number(bot_state?.pricing?.mid || 0);
+                    const midPrice = coinPrepPreparedSellMid(livePrice);
                     const tiers = ['inner', 'mid', 'outer', 'extreme'];
                     const sizeKey = (t) => t + '_size_xch';
                     const countKey = (t) => t + '_tier_count';
@@ -36299,8 +36300,8 @@ function closeCtgErrorModal() {
                     const prepFactor = getCoinPrepHeadroomMultiplier(config.coin_prep_headroom_pct);
                     const buyPrepFactor = getCoinPrepHeadroomMultiplier(
                         getCoinPrepBuyHeadroomPct(config.coin_prep_headroom_pct));
-                    const sellLadderCatPlan = buildSellLadderCatPlan({
-                        midPrice,
+                    const sellLadderPlanAt = (price) => buildSellLadderCatPlan({
+                        midPrice: price,
                         spreadBps: parseFloat(config.spread_bps ?? config.SPREAD_BPS
                             ?? ((parseFloat(document.getElementById('configSpreadBps')?.value) || 0) * 100)),
                         minEdgeBps: parseFloat(config.min_edge_bps ?? config.MIN_EDGE_BPS
@@ -36310,6 +36311,10 @@ function closeCtgErrorModal() {
                         sellTierSizes: sellTierSizesForVerify,
                         headroomPct: getCoinPrepHeadroomPct(config.coin_prep_headroom_pct),
                     });
+                    // Existing coins are judged at the price they were made
+                    // for; new ones are paid for at the price used today.
+                    const sellLadderCatPlan = sellLadderPlanAt(midPrice);
+                    const newSellLadderCatPlan = sellLadderPlanAt(coinPrepSellSizingMid(livePrice));
                     const coinPrepMultiplier = clampCoinPrepMultiplier(config.coin_prep_multiplier);
                     const configuredBuyCounts = getConfiguredTierCountsFromConfigXch(config);
                     const configuredSellCounts = getConfiguredTierCountsFromConfig(config);
@@ -36333,6 +36338,7 @@ function closeCtgErrorModal() {
                     );
                     let plannedXchForVerify = 0;
                     let plannedCatForVerify = 0;
+                    let newCatForVerify = 0;
                     for (const t of tiers) {
                         const buyXch = Number(config[`buy_${t}_size_xch`] || config[sizeKey(t)] || 0);
                         const sellXch = Number(config[`sell_${t}_size_xch`] || config[sizeKey(t)] || 0);
@@ -36340,6 +36346,10 @@ function closeCtgErrorModal() {
                         const buyCnt = preparedBuyCounts[t] || 0;
                         const sellCnt = preparedSellCounts[t] || 0;
                         const preparedSellCat = sellLadderCatPlan.tierPreparedCat[t] || 0;
+                        const newSellCat = newSellLadderCatPlan.tierPreparedCat[t] || preparedSellCat;
+                        if (liquidityMode !== 'buy_only' && newSellCat > 0) {
+                            params.set(`new_${t}_cat`, String(newSellCat));
+                        }
                         if (liquidityMode === 'buy_only') {
                             if (preparedBuyXch > 0) params.set(`${t}_xch`, String(preparedBuyXch));
                             if (buyCnt > 0) params.set(`${t}_xch_count`, String(buyCnt));
@@ -36348,6 +36358,7 @@ function closeCtgErrorModal() {
                             if (preparedSellCat > 0) params.set(`${t}_cat`, String(preparedSellCat));
                             if (sellCnt > 0) params.set(`${t}_cat_count`, String(sellCnt));
                             plannedCatForVerify += preparedSellCat * sellCnt;
+                            newCatForVerify += newSellCat * sellCnt;
                         } else {
                             if (preparedBuyXch > 0) params.set(`${t}_xch`, String(preparedBuyXch));
                             if (buyCnt > 0) params.set(`${t}_xch_count`, String(buyCnt));
@@ -36357,6 +36368,7 @@ function closeCtgErrorModal() {
                             }
                             plannedXchForVerify += preparedBuyXch * buyCnt;
                             plannedCatForVerify += preparedSellCat * sellCnt;
+                            newCatForVerify += newSellCat * sellCnt;
                         }
                     }
                     const sniperSize = Number(config.sniper_size_xch || 0);
@@ -36413,7 +36425,7 @@ function closeCtgErrorModal() {
                         const catScale = 10 ** catDecimals;
                         const residual = Math.max(0,
                             liveCatBalance - Math.max(0, Number(config.cat_reserve || 0))
-                            - plannedCatForVerify);
+                            - Math.max(plannedCatForVerify, newCatForVerify));
                         effectiveTopupCat = Math.floor(
                             (residual + Number.EPSILON) * catScale) / catScale;
                     }
@@ -36434,6 +36446,8 @@ function closeCtgErrorModal() {
                     const midPrice = coinPrepPreparedSellMid(Number(bot_state?.pricing?.mid || 0));
                     if (tradeSize > 0 && midPrice > 0) {
                         params.set('prepared_cat_size', String(uniformCoinPrepCatCapacity(tradeSize, midPrice, config.coin_prep_headroom_pct)));
+                        const newMid = coinPrepSellSizingMid(Number(bot_state?.pricing?.mid || 0));
+                        params.set('new_prepared_cat_size', String(uniformCoinPrepCatCapacity(tradeSize, newMid, config.coin_prep_headroom_pct)));
                     }
                     if (maxBuy > 0) params.set('max_buy', String(maxBuy));
                     if (maxSell > 0) params.set('max_sell', String(maxSell));
