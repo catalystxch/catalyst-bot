@@ -164,14 +164,100 @@ def test_a_spare_of_the_wrong_size_does_not_leave_the_offer_stale(side):
     assert len(side.cancelled[0][0]) == 5
 
 
-def test_a_matching_spare_is_used_and_the_rest_are_cancelled(side):
-    side.coins = [_coin("inner")]
+def test_a_few_spares_do_not_start_a_swap_with_its_own_cancel(side):
+    """Live 2026-12-28: each one-offer swap cost a further 2-3 minute wait."""
+    side.coins = [_coin("inner")] * 4
     result = _requote(side)
 
-    assert side.staged_slots == [0]
-    assert side.cancelled[0][0] == ["t1", "t2", "t3", "t4", "t5"]
-    assert len(result["offers"]) == 1
+    assert side.staged_slots == []
+    assert side.cancelled[0][0] == ["t0", "t1", "t2", "t3", "t4"]
     assert result["cancel_first_count"] == 5
+
+
+def test_enough_spares_for_a_whole_batch_are_still_swapped(side):
+    side.coins = [_coin("inner")] * 5
+    result = _requote(side)
+
+    assert side.staged_slots == [0, 1, 2, 3, 4]
+    assert side.cancelled[0][0] == ["t5", "t6", "t7"]
+    assert len(result["offers"]) == 5
+
+
+def test_half_the_batch_goes_to_the_longest_waiting_offers(side):
+    """Live 2026-12-28: the same best offers moved again, 8 of 14 never did."""
+    for n in range(3):
+        side.offers[n]["created_at"] = f"9{n}"  # moved in the last round
+    for n, age in ((3, "80"), (4, "81"), (5, "82"), (6, "10"), (7, "11")):
+        side.offers[n]["created_at"] = age
+    _requote(side)
+
+    assert side.cancelled[0][0] == ["t0", "t1", "t2", "t6", "t7"]
+
+
+# --- one cancel for both sides ----------------------------------------------
+
+
+def _requote_both(m):
+    m.begin_cancel_batch()
+    results = {}
+    everything = m.offers
+    for name, ids in (("buy", range(8)), ("sell", range(10, 18))):
+        m.offers = [
+            {"trade_id": f"t{n}", "tier": "inner", "price_xch": "1", "created_at": "1"}
+            for n in ids
+        ]
+        results[name] = m.requote_side(name, D("1.1"), cancel_first_allowed=True)
+    m.offers = everything
+    return results
+
+
+def test_buys_and_sells_are_cancelled_together(side):
+    results = _requote_both(side)
+    assert side.cancelled == []
+    assert [r["cancel_first_count"] for r in results.values()] == [5, 5]
+
+    assert side.send_cancel_batch() == {"buy", "sell"}
+    assert len(side.cancelled) == 1
+    assert len(side.cancelled[0][0]) == 10
+    assert side.reprice_slots("buy") == {0, 1, 2, 3, 4}
+    assert side.reprice_slots("sell") == {10, 11, 12, 13, 14}
+
+
+def test_a_side_is_collected_only_once(side):
+    side.begin_cancel_batch()
+    _requote(side)
+    again = _requote(side)
+    assert again["cancel_first_count"] == 0
+    assert again["refresh_paused"] is True
+
+    side.send_cancel_batch()
+    assert side.cancelled[0][0] == ["t0", "t1", "t2", "t3", "t4"]
+
+
+@pytest.mark.parametrize("why", ["refused", "failed", "stopping", "dropped"])
+def test_a_batch_that_was_not_sent_leaves_every_offer_up(side, why):
+    _requote_both(side)
+    if why == "refused":
+
+        def refuse(*_a, **_k):
+            raise mutation_gate.MutationBlocked("WALLET_BUSY")
+
+        side.cancel_offers = refuse
+    elif why == "failed":
+        side.outcome = CANCEL_FAILED
+    elif why == "stopping":
+        side._stop_requested = True
+    if why == "dropped":
+        side.drop_cancel_batch()
+    assert side.send_cancel_batch() == set()
+    assert side.reprice_slots("buy") == side.reprice_slots("sell") == set()
+
+
+def test_after_the_batch_is_sent_cancels_go_out_at_once_again(side):
+    side.begin_cancel_batch()
+    assert side.send_cancel_batch() == set()
+    _requote(side)
+    assert len(side.cancelled) == 1
 
 
 def test_the_next_batch_waits_until_the_slots_are_filled(side):
@@ -292,7 +378,7 @@ def test_nothing_comes_down_when_every_replacement_would_be_refused(side):
 
 
 def test_nothing_comes_down_when_posting_with_a_spare_just_failed(side):
-    side.coins = [_coin("inner")]
+    side.coins = [_coin("inner")] * 5
     side.create_fails = True
     _requote(side)
 
@@ -310,6 +396,15 @@ def test_returned_coins_are_kept_for_the_empty_slots(side):
     assert result["refresh_paused"] is True
 
     side.coins = [_coin("inner")] * 6  # one more than the slots need
+    _requote(side)
+    assert side.staged_slots == []
+
+
+def test_slots_stuck_empty_do_not_stop_the_side_using_its_spares(side):
+    _requote(side)
+    side.offers = side.offers[5:]
+    side.coins = [_coin("inner")] * 6
+    side._last_requote_time["sell"] -= 901
     _requote(side)
     assert side.staged_slots == [5]
 
@@ -579,3 +674,99 @@ def test_a_mixed_emergency_pass_stages_the_new_baseline(ready):
     ready._process_emergency_requote_result("buy", result, D("1.2"), D("1.2"))
 
     assert ready._staged_requote_baseline["buy"] == (D("1.2"), D("1.2"))
+
+
+# --- the bot loop sends one cancel for both sides ---------------------------
+
+
+@pytest.fixture
+def both(side, ready, monkeypatch):
+    """Both sides have a price move due and no spare coin."""
+    books = {
+        name: [
+            {"trade_id": f"t{n}", "tier": "inner", "price_xch": "1", "created_at": "1"}
+            for n in ids
+        ]
+        for name, ids in (("buy", range(8)), ("sell", range(10, 18)))
+    }
+    monkeypatch.setattr(
+        offer_manager, "get_open_offers", lambda side, **_k: list(books[side])
+    )
+    monkeypatch.setattr(bot_loop, "get_open_offers", lambda side, **_k: books[side])
+    monkeypatch.setattr(bot_loop.cfg, "MAX_ACTIVE_SELL_OFFERS", 50, raising=False)
+    side.get_position_guard_pause = lambda: {}
+    side.should_requote_graduated = lambda _side, now, last: _reaction().classify_drift(
+        abs(now - last) / last
+    )
+    ready.offer_manager = side
+    monkeypatch.setattr(ready, "_config_enables_side", lambda _side: True)
+    for name in (
+        "_last_quoted_price",
+        "_last_quoted_plain_mid",
+        "_ladder_grid_mid",
+        "_ladder_anchor_plain_mid",
+    ):
+        getattr(ready, name)["sell"] = D("1")
+    ready.requote = lambda: ready._handle_requoting(
+        D("1.03"), {"b"} | set(range(7)), {"s"} | set(range(7))
+    )
+    return ready
+
+
+def test_a_price_move_cancels_both_sides_in_one_go(both, side):
+    both.requote()
+    assert len(side.cancelled) == 1
+    assert len(side.cancelled[0][0]) == 10
+    assert set(both._staged_requote_baseline) == {"buy", "sell"}
+
+
+def test_a_refused_batch_leaves_the_price_move_due(both, side):
+    def refuse(*_a, **_k):
+        raise mutation_gate.MutationBlocked("WALLET_BUSY")
+
+    side.cancel_offers = refuse
+    both.requote()
+    assert both._staged_requote_baseline == {}
+    assert both._requote_leftovers["buy"] == {f"t{n}" for n in range(8)}
+
+
+def test_nothing_is_cancelled_once_the_bot_is_stopping(both, side, monkeypatch):
+    allowed = iter([True, True])
+    monkeypatch.setattr(
+        both, "_enter_runtime_effect_phase", lambda _p: next(allowed, False)
+    )
+    both.requote()
+    assert both._staged_requote_baseline == {}
+    assert side.cancelled == []
+    side.send_cancel_batch()
+    assert side.cancelled == []
+
+
+def test_an_error_part_way_through_drops_the_batch(both, side, monkeypatch):
+    def fail(*_a, **_k):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(both, "_handle_close_gap_requotes", fail)
+    with pytest.raises(RuntimeError):
+        both.requote()
+    assert both._staged_requote_baseline == {}
+    side.send_cancel_batch()
+    assert side.cancelled == []
+
+
+def test_close_the_gap_leaves_a_side_already_in_the_batch(both, side, monkeypatch):
+    calls = []
+    real = side.requote_side
+    side.requote_side = lambda name, *a, **k: calls.append(name) or real(name, *a, **k)
+    monkeypatch.setattr(bot_loop.cfg, "THIN_MARKET_MODE", True, raising=False)
+    monkeypatch.setattr(both, "_close_gap_decision_current", lambda _d: True)
+    monkeypatch.setattr(both, "_close_gap_overlapping_inner", lambda _s: 0)
+    monkeypatch.setattr(
+        both,
+        "_handle_close_gap_requotes",
+        bot_loop.BotLoop._handle_close_gap_requotes.__get__(both),
+    )
+    both._close_gap_requote_sides = ["buy", "sell"]
+    both._close_gap_decision = {"mode": "tighten"}
+    both.requote()
+    assert calls == ["buy", "sell"]

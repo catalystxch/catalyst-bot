@@ -486,6 +486,9 @@ def _wallet_mutation_count(result) -> int:
 # Repricing with no fitting spare takes the old offer down before the new one
 # goes up. This bounds how much of a side is missing at once.
 CANCEL_FIRST_MAX_DOWN = 5
+# Slots still empty this long after a batch came down are stuck, so spare coins
+# may be used for the rest of the side meanwhile.
+CANCEL_FIRST_STUCK_SECS = 900
 
 
 def _has_authoritative_coin_purpose(coin: dict) -> bool:
@@ -6324,8 +6327,37 @@ class OfferManager:
             for slot in [s for s, (tid, _size) in down.items() if tid in still_up]:
                 del down[slot]
 
+    def begin_cancel_batch(self) -> None:
+        """Collect cancel-first offers from both sides instead of sending them.
+
+        Only one cancel may be unconfirmed at a time, so sending the sides
+        separately cost a wait of 2-4 minutes each (live 2026-12-28).
+        """
+        self._cancel_batch = {}
+
+    def drop_cancel_batch(self) -> None:
+        self._cancel_batch = None
+
+    def cancel_batch_sides(self) -> set:
+        """Sides with offers waiting in the batch."""
+        return set(self.__dict__.get("_cancel_batch") or ())
+
+    def send_cancel_batch(self) -> set:
+        """Cancel everything collected at once. Returns the sides taken down."""
+        batch = self.__dict__.get("_cancel_batch") or {}
+        self._cancel_batch = None
+        if not batch or getattr(self, "_stop_requested", False):
+            return set()
+        return {side for side, taken in self._take_down(batch).items() if taken}
+
     def _cancel_first_reprice(
-        self, side: str, unfunded: Dict[str, tuple], *, live_count: int, plan
+        self,
+        side: str,
+        unfunded: Dict[str, tuple],
+        *,
+        live_count: int,
+        plan,
+        market_mid: Optional[Decimal] = None,
     ) -> tuple:
         """Take down offers, five at most with those already down, for a refill.
 
@@ -6334,11 +6366,10 @@ class OfferManager:
 
         Returns ``(taken_down, waiting)``. ``waiting`` means nothing was tried:
         earlier slots are still empty, another cancel is unproven, or no
-        replacement would be accepted right now.
+        replacement would be accepted right now. While a batch is being
+        collected the offers count as taken down but go with the batch.
         """
-        from coin_manager import coin_size_tier_for_slot_position
-
-        if getattr(self, "_stop_requested", False):
+        if getattr(self, "_stop_requested", False) or side in self.cancel_batch_sides():
             return 0, True
         limit = CANCEL_FIRST_MAX_DOWN
         if live_count <= CANCEL_FIRST_MAX_DOWN + 1:
@@ -6348,25 +6379,50 @@ class OfferManager:
         limit -= len(self.reprice_slots(side))
         if limit <= 0:
             return 0, True
-        candidates = [
-            (str(offer.get("trade_id")), slot, str(offer.get("tier") or "mid").lower())
+        slots = {
+            str(offer.get("trade_id")): (slot, offer)
             for offer, _parent, slot in unfunded.values()
             if offer.get("lifecycle_state") not in ("cancel_requested", "cancel_sent")
+        }
+        accepted = plan([slot for slot, _offer in slots.values()])
+        chosen = self._capped_requote_batch(
+            [offer for slot, offer in slots.values() if slot in accepted],
+            limit,
+            side,
+            market_mid,
+        )
+        batch = [
+            (tid, slots[tid][0], str(offer.get("tier") or "mid").lower())
+            for offer in chosen
+            for tid in (str(offer.get("trade_id")),)
         ]
-        accepted = plan([slot for _tid, slot, _tier in candidates])
-        batch = [entry for entry in candidates if entry[1] in accepted][:limit]
         if not batch:
             return 0, True
         log_event(
             "info",
             "requote_cancel_first",
-            f"Requote {side}: no spare coin fits {len(unfunded)} offer(s); "
+            f"Requote {side}: too few spare coins for {len(unfunded)} offer(s); "
             f"cancelling {len(batch)} now and reposting them at the new price",
             data={"side": side, "slots": [slot for _tid, slot, _tier in batch]},
         )
+        if self.__dict__.get("_cancel_batch") is not None:
+            self._cancel_batch[side] = batch
+            return len(batch), False
+        taken = self._take_down({side: batch})
+        return taken.get(side, 0), side not in taken
+
+    def _take_down(self, batches: Dict[str, List[tuple]]) -> Dict[str, int]:
+        """Cancel (trade id, slot, tier) entries of each side in one go.
+
+        Returns how many came down per side, or nothing when the safety gate
+        refused the cancel.
+        """
+        from coin_manager import coin_size_tier_for_slot_position
+
+        sides = " and ".join(batches)
         try:
             results = self.cancel_offers(
-                [trade_id for trade_id, _slot, _tier in batch],
+                [tid for batch in batches.values() for tid, _slot, _tier in batch],
                 reason="reprice_cancel_first",
                 skip_confirmation=True,
             )
@@ -6374,34 +6430,39 @@ class OfferManager:
             log_event(
                 "info",
                 "requote_cancel_first_deferred",
-                f"Requote {side}: cancel deferred by the safety gate: "
+                f"Requote {sides}: cancel deferred by the safety gate: "
                 + mutation_gate.describe_reason(exc.reason_code),
-                data={"side": side, "reason_code": exc.reason_code},
+                data={"side": sides, "reason_code": exc.reason_code},
             )
-            return 0, True
+            return {}
         queued = set(self.__dict__.get("_pending_cancel_retries") or ())
-        taken = {}
-        for trade_id, slot, tier in batch:
-            result = (results or {}).get(trade_id)
-            # An unknown outcome may still land, and a queued retry will be
-            # sent later, so both count as down.
-            if trade_id in queued or (
-                result
-                and (result.get("success") or result.get("outcome") != CANCEL_FAILED)
-            ):
-                taken[slot] = (
-                    trade_id,
-                    coin_size_tier_for_slot_position(tier, side=side),
-                )
-        with self._lock:
-            slots = self.__dict__.setdefault("_reprice_slots", {})
-            slots.setdefault(side, {}).update(taken)
-            if taken:
-                self._last_requote_time[side] = time.time()
-        for slot in taken:
-            # Its own coin is coming back, which is what it was waiting for.
-            self.clear_slot_failure(side, slot)
-        return len(taken), False
+        counts = {}
+        for side, batch in batches.items():
+            taken = {}
+            for trade_id, slot, tier in batch:
+                result = (results or {}).get(trade_id)
+                # An unknown outcome may still land, and a queued retry will be
+                # sent later, so both count as down.
+                if trade_id in queued or (
+                    result
+                    and (
+                        result.get("success") or result.get("outcome") != CANCEL_FAILED
+                    )
+                ):
+                    taken[slot] = (
+                        trade_id,
+                        coin_size_tier_for_slot_position(tier, side=side),
+                    )
+            with self._lock:
+                slots = self.__dict__.setdefault("_reprice_slots", {})
+                slots.setdefault(side, {}).update(taken)
+                if taken:
+                    self._last_requote_time[side] = time.time()
+            for slot in taken:
+                # Its own coin is coming back, which is what it was waiting for.
+                self.clear_slot_failure(side, slot)
+            counts[side] = len(taken)
+        return counts
 
     def requote_side(
         self,
@@ -6786,12 +6847,22 @@ class OfferManager:
                     funded, unfunded = self._split_by_matching_spare(
                         refresh_by_parent, side, spares_by_tier
                     )
+                    # Each swap onto a spare later needs its old offer
+                    # cancelled on its own, with its own wait. A few spares
+                    # are not worth that: the whole batch comes down together.
+                    stuck = bool(self.reprice_slots(side)) and (
+                        time.time() - self._last_requote_time.get(side, 0)
+                        > CANCEL_FIRST_STUCK_SECS
+                    )
+                    if unfunded and len(funded) < CANCEL_FIRST_MAX_DOWN and not stuck:
+                        funded, unfunded = {}, refresh_by_parent
                     if not funded:
                         taken, waiting = self._cancel_first_reprice(
                             side,
                             unfunded,
                             live_count=pre_filter_offer_count,
                             plan=_accepted_at_new_price,
+                            market_mid=self._market_mid_from(market_confidence),
                         )
                         return {
                             "offers": [],
@@ -6948,6 +7019,7 @@ class OfferManager:
                     unfunded,
                     live_count=pre_filter_offer_count,
                     plan=_accepted_at_new_price,
+                    market_mid=self._market_mid_from(market_confidence),
                 )
             return {
                 "offers": new_offers,
