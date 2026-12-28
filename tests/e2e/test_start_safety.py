@@ -403,6 +403,50 @@ def test_coin_prep_pool_rejects_verified_zero_balance(page):
     assert "available after reserve" in result["warning"]
 
 
+@pytest.mark.parametrize("cat_reserve", [0, 50])
+@pytest.mark.parametrize("stale", [True, False])
+def test_an_out_of_date_sell_price_does_not_lock_save(page, stale, cat_reserve):
+    """After a restart the sell price is a guess, so it cannot prove a shortfall."""
+    _ready_setup(page, "allowed")
+    result = page.evaluate(
+        """({stale, catReserve}) => {
+            _pairDataReadyAssetId = currentCAT.asset_id;
+            _catSwitchTargetAssetId = '';
+            window._smartMidPrice = 0;
+            bot_state.balances = mergeVerifiedWalletBalances({
+                xch: {total: 10, confirmed: 10, spendable: 10},
+                cat: {total: 100, confirmed: 100, spendable: 100},
+            }, currentCAT.asset_id);
+            bot_state.pricing = {mid: 0.01, sell_price_stale: stale};
+            document.getElementById('configTradeXch').value = '1';
+            document.getElementById('configMaxBuy').value = '1';
+            document.getElementById('configMaxSell').value = '2';
+            document.getElementById('configTierEnabled').checked = false;
+            document.getElementById('configCoinPrepHeadroomPct').value = '10';
+            document.getElementById('configXchReserve').value = '0';
+            document.getElementById('configCatReserve').value = String(catReserve);
+            document.getElementById('configTransactionFeeEnabled').checked = false;
+            const sniper = document.getElementById('configSniperEnabled');
+            if (sniper) sniper.checked = false;
+            updateCoinPrepPreview();
+            checkReserveWarnings();
+            const at = id => document.getElementById(id);
+            return {
+                valid: validateSettingsForm(),
+                sell: at('maxSellWarning').textContent,
+                reserve: at('catReserveWarning').textContent,
+                prep: at('coinPrepWarning').textContent,
+            };
+        }""",
+        {"stale": stale, "catReserve": cat_reserve},
+    )
+    text = result["sell"] + result["reserve"] + result["prep"]
+    assert result["valid"] is stale
+    assert ("press Smart Settings" in result["reserve"]) is stale
+    assert ("press Smart Settings" in result["sell"]) is stale
+    assert ("Insufficient" in text or "impossible" in text) is not stale
+
+
 def test_save_recomputes_coin_prep_gate_before_cancelling_debounce(page):
     """A rapid reserve edit followed by Save must validate the current inputs."""
     _ready_setup(page, "allowed")

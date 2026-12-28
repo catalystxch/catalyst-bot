@@ -21,6 +21,12 @@ from ladder_sizing import thin_market_slot_price
 ASSET = "a" * 64
 OTHER = "b" * 64
 SELLS = {"inner": "2.0227", "mid": "1.6856", "outer": "1.2643", "extreme": "0.6741"}
+LIVE_SELLS = {
+    "inner": "4.9922",
+    "mid": "4.1604",
+    "outer": "3.1203",
+    "extreme": "1.6641",
+}
 COUNTS = {"inner": 15, "mid": 15, "outer": 12, "extreme": 8}
 
 
@@ -140,6 +146,24 @@ def test_the_price_is_recovered_from_the_approved_coin_sizes(market):
     price = coin_sizing.sell_sizing_mid_from_sizes(approved)
     assert abs(price / D("0.00014884") - 1) < D("0.000001")
     assert coin_sizing.sell_sizing_mid_from_sizes("") is None
+
+
+def test_the_recovered_price_gives_back_every_approved_size_exactly(
+    market, monkeypatch
+):
+    """One size rounded differently leaves that whole tier unrecognised."""
+    for tier, size in LIVE_SELLS.items():
+        monkeypatch.setattr(coin_sizing.cfg, f"SELL_{tier.upper()}_SIZE_XCH", D(size))
+    for step in range(200):
+        made_at = D("0.0001455269") + D(step) * D("0.0000000137")
+        coin_sizing.record_sell_sizing_mid(ASSET, made_at)
+        made = coin_manager.get_tier_sizes_mojos_from_cfg(is_cat=True)
+        approved = ",".join(f"{t}={D(made[t]) / 1000}" for t in LIVE_SELLS)
+
+        price = coin_sizing.sell_sizing_mid_from_sizes(approved)
+        coin_sizing.record_sell_sizing_mid(ASSET, price)
+
+        assert coin_manager.get_tier_sizes_mojos_from_cfg(is_cat=True) == made, made_at
 
 
 def test_the_approved_price_is_found_with_only_the_older_shared_sizes(
@@ -280,6 +304,15 @@ def test_a_coin_just_big_enough_for_its_buy_is_not_drift(monkeypatch):
     sell_low, _ = coin_manager._effective_tier_size_drift_bounds(None, None, "sell")
     assert buy_low == pytest.approx(0.98)
     assert sell_low == pytest.approx(1 / 1.15)
+
+
+def test_status_says_when_the_sell_price_is_out_of_date(market, monkeypatch):
+    """The page must not call the balance too low on a price it cannot know."""
+    assert coin_sizing.sell_sizing_for_page(ASSET)["sell_price_stale"] is False
+    market["derived_at"] = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    assert coin_sizing.sell_sizing_for_page(ASSET)["sell_price_stale"] is True
+    monkeypatch.setattr(coin_sizing.cfg, "THIN_MARKET_MODE", False)
+    assert coin_sizing.sell_sizing_for_page(ASSET)["sell_price_stale"] is False
 
 
 def test_status_sends_the_sell_price_only_when_it_is_not_the_midpoint(

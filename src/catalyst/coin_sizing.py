@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_CEILING, Context, Decimal, InvalidOperation
 from typing import Optional
 
 import database
@@ -178,14 +178,18 @@ def sell_sizing_for_page(asset_id: str) -> dict:
     """What the page sizes sell coins from. None means the midpoint.
 
     New coins follow today's prices; coins that already exist are judged by
-    the price they were made for.
+    the price they were made for. ``sell_price_stale`` means a thin market has
+    no recent sell price, as after a restart, so the midpoint is only a guess.
     """
 
     def _text(price):
         return None if price is None else format(price, "f")
 
+    current = current_sell_sizing_mid(asset_id, None)
     return {
-        "sell_sizing_mid": _text(current_sell_sizing_mid(asset_id, None)),
+        "sell_sizing_mid": _text(current),
+        "sell_price_stale": current is None
+        and bool(getattr(cfg, "THIN_MARKET_MODE", False)),
         "prepared_sell_sizing_mid": _text(recorded_sell_sizing_mid(asset_id)),
     }
 
@@ -242,13 +246,22 @@ def sell_sizing_mid_from_sizes(cat_tier_sizes: str) -> Optional[Decimal]:
         tier_sizes_xch=sizes_xch,
         min_edge_bps=Decimal(str(getattr(cfg, "MIN_EDGE_BPS", 0) or 0)),
     ).max_cat_per_tier
+    # Sizes were rounded up to a whole token unit, so each gives a price at or
+    # just below the real one. The highest fits them all; any lower one makes
+    # another tier a unit too big, and its new coins are not recognised.
+    prices = []
     for entry in str(cat_tier_sizes or "").split(","):
         tier, _, size = entry.partition("=")
         size = _positive(size)
         tokens = at_one.get(tier.strip().lower(), Decimal("0"))
         if size is not None and tokens > 0:
-            return _positive(tokens * padding / size)
-    return None
+            prices.append(tokens * padding / size)
+    if not prices:
+        return None
+    # Nudged up in the 18th digit so dividing by it cannot spill over a unit.
+    return _positive(
+        Context(prec=18, rounding=ROUND_CEILING).create_decimal(max(prices))
+    )
 
 
 def starting_sell_sizing_mid(
