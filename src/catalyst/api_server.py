@@ -2196,6 +2196,51 @@ def _configured_wallet_identity_binding(
         return None
 
 
+SAFETY_STOP_ALERT_ID = "bot_safety_stopped"
+
+_SAFETY_STOP_CAUSES = dict.fromkeys(
+    ("HEARTBEAT_FAILED", "DURABLE_STATE_UNAVAILABLE", "LEASE_EXPIRED"),
+    "it could not save its safety check to the database in time",
+)
+
+
+def _warn_bot_stopped_itself(reason_code: str) -> None:
+    """Tell the operator the bot stopped on its own and offers are unmanaged.
+
+    Live 2026-12-27: the app only showed "Stopped" and an ordinary "Bot loop
+    stopped" line, so 103 live offers were left with nobody aware of it.
+    """
+    if reason_code == "MUTATION_SHUTTING_DOWN":
+        return  # the operator closed the app
+    cause = _SAFETY_STOP_CAUSES.get(reason_code) or mutation_gate.describe_reason(
+        reason_code
+    )
+    message = (
+        f"Trading stopped to stay safe: {cause}. "
+        "Your offers are still live, but nothing is managing them. "
+        "Close and reopen CATalyst, then start the bot."
+    )
+    # In memory first: the database may be what failed. An error alert also
+    # reaches the desktop as a native notification.
+    alerts.set_alert(
+        SAFETY_STOP_ALERT_ID,
+        "error",
+        "The bot stopped itself",
+        message,
+        action="view_logs",
+        action_label="View logs",
+    )
+    try:
+        log_event(
+            "error",
+            SAFETY_STOP_ALERT_ID,
+            f"The bot stopped itself. {message}",
+            data={"reason_code": reason_code},
+        )
+    except Exception:
+        pass  # the alert is already up
+
+
 def _mutation_stop_handler(reason_code: str) -> None:
     """Stop a running bot immediately after the mutation lease fails."""
 
@@ -2225,6 +2270,7 @@ def _mutation_stop_handler(reason_code: str) -> None:
                 current_bot.stop(wait=False)
             except TypeError:
                 current_bot.stop()
+            _warn_bot_stopped_itself(str(reason_code or "MUTATION_GATE_SAFETY_STOP"))
         slog(
             "SAFETY",
             "Bot switched to read-only after mutation safety stop",
