@@ -11,6 +11,7 @@ one rival offer appearing or leaving must not change every coin's target.
 from __future__ import annotations
 
 import json
+import sqlite3
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Optional
@@ -23,6 +24,7 @@ from ladder_sizing import (
     thin_market_edges,
     thin_market_sell_sizing_mid,
 )
+from super_log import slog
 
 SAVED_PRICE_MAX_AGE = timedelta(minutes=15)
 
@@ -98,6 +100,16 @@ def current_sell_sizing_mid(asset_id: str, mid) -> Optional[Decimal]:
                 tier_counts=tier_counts,
             )
     except (ArithmeticError, KeyError, TypeError, ValueError):
+        return fallback
+    except sqlite3.Error as exc:
+        # The midpoint only makes sell coins a little larger than they need to
+        # be. A failed lookup must not take the status page or Coin Prep down.
+        slog(
+            "COIN_SIZING",
+            "Could not read the saved market price; sizing from the midpoint",
+            {"error": str(exc)},
+            level="warning",
+        )
         return fallback
     return _positive(price) or fallback
 
@@ -188,7 +200,7 @@ def starting_sell_sizing_mid(
             price = sell_sizing_mid_from_sizes(
                 (binding.get("worker_args") or {}).get("cat_tier_sizes", "")
             )
-        except (ArithmeticError, KeyError, TypeError, ValueError):
+        except (ArithmeticError, KeyError, TypeError, ValueError, sqlite3.Error):
             price = None
     if price is None:
         price = current_sell_sizing_mid(asset_id, mid)
