@@ -10,10 +10,13 @@ from decimal import Decimal as D
 
 import pytest
 
+import bot_loop
 import database
 import mutation_gate
 import offer_manager
 from cancel_outcomes import CANCEL_CONFIRMED, CANCEL_FAILED, CANCEL_UNKNOWN
+from reaction_strategy import classify_drift
+from test_requote_whole_ladder import TIERS, loop  # noqa: F401 - fixture
 
 ASSET = "cd" * 32
 
@@ -247,3 +250,137 @@ def test_a_slot_does_not_block_later_batches_for_ever(side, monkeypatch):
     monkeypatch.setattr(offer_manager.time, "time", lambda: later)
 
     assert side.reprice_slots("sell") == set()
+
+
+# --- the bot loop: when it may cancel first, and how that counts ------------
+
+
+@pytest.fixture
+def ready(loop):
+    loop._running = True
+    loop.offer_manager.get_position_guard_pause = lambda: {}
+    return loop
+
+
+def test_cancel_first_is_allowed_on_a_healthy_side(ready):
+    assert ready._cancel_first_allowed("buy", D("1"), 50) is True
+
+
+def test_a_ladder_already_at_its_market_cap_can_still_be_repriced(ready, monkeypatch):
+    monkeypatch.setattr(
+        bot_loop, "market_follow_offer_target", lambda count, _c: count // 2
+    )
+    assert ready._cancel_first_allowed("buy", D("1"), 25) is True
+    assert ready._cancel_first_allowed("buy", D("1"), 26) is False
+
+
+@pytest.mark.parametrize(
+    "block",
+    ["stopping", "recovery", "stale_wallet", "no_price", "pending_cancel"]
+    + ["side_off", "risk", "position", "unproven", "market_cap"],
+)
+def test_nothing_is_taken_down_that_could_not_be_put_back(ready, monkeypatch, block):
+    price = D("1")
+    if block == "stopping":
+        ready._running = False
+    elif block == "recovery":
+        monkeypatch.setattr(ready, "_recovery_is_active", lambda: True)
+    elif block == "stale_wallet":
+        ready._wallet_sync_stale_cycle = True
+    elif block == "no_price":
+        price = D("0")
+    elif block == "pending_cancel":
+        monkeypatch.setattr(
+            ready, "_pending_cancel_settle_counts", lambda *a: {"sell": 1}
+        )
+    elif block == "side_off":
+        monkeypatch.setattr(ready, "_config_enables_side", lambda side: False)
+    elif block == "risk":
+        ready.risk_manager.should_enable_side = lambda side, mid: False
+    elif block == "position":
+        ready.offer_manager.get_position_guard_pause = lambda: {"buy": {"x": 1}}
+    elif block == "market_cap":
+        monkeypatch.setattr(
+            bot_loop, "market_follow_offer_target", lambda count, _c: min(count, 10)
+        )
+    elif block == "unproven":
+        monkeypatch.setattr(
+            ready, "_wallet_mutations_wait_on_unresolved_operation", lambda: True
+        )
+    assert ready._cancel_first_allowed("buy", price, 50) is False
+
+
+def _cancel_only(taken):
+    return {
+        "offers": [],
+        "replaced_count": 0,
+        "target_count": 6,
+        "original_target_count": 50,
+        "pending_cancel_count": taken,
+        "failed_cancel_count": 0,
+        "cancel_first_count": taken,
+        "refresh_paused": True,
+        "leftover_trade_ids": ["a", "b"],
+    }
+
+
+@pytest.mark.parametrize("taken", [5, 0])
+def test_an_emergency_cancel_only_pass_is_not_a_failure(ready, monkeypatch, taken):
+    backoffs = []
+    monkeypatch.setattr(
+        ready, "_set_requote_failure_backoff", lambda *a, **k: backoffs.append(a)
+    )
+    out = ready._process_emergency_requote_result(
+        "buy", _cancel_only(taken), D("1.2"), D("1.2")
+    )
+
+    assert backoffs == []
+    assert out["waiting_for_cancel_settle"] is True
+    if taken:
+        assert ready._requote_leftovers["buy"] == {"a", "b"}
+        assert ready._staged_requote_baseline["buy"] == (D("1.2"), D("1.2"))
+
+
+def test_a_whole_side_is_repriced_with_no_spares_five_at_a_time(
+    side, ready, monkeypatch
+):
+    """Fifty offers, no spare coin: all reach the new price, none twice."""
+    backoffs = []
+    monkeypatch.setattr(
+        ready, "_set_requote_failure_backoff", lambda *a, **k: backoffs.append(a)
+    )
+    side.offers = [
+        {"trade_id": f"t{n}", "tier": tier, "price_xch": "1", "created_at": f"{n:03}"}
+        for n, tier in enumerate(TIERS)
+    ]
+    side.get_position_guard_pause = lambda: {}
+    side.should_requote_graduated = lambda _side, now, last: classify_drift(
+        abs(now - last) / last
+    )
+    ready.offer_manager = side
+    monkeypatch.setattr(bot_loop, "get_open_offers", lambda **_k: list(side.offers))
+
+    repriced, most_down = [], 0
+    for _cycle in range(60):
+        ready._apply_completed_requote_baselines({})
+        ready._requoted_this_cycle = set()
+        live = {o["trade_id"] for o in side.offers}
+        ready._handle_requoting(D("1.03"), live, set())
+        down = side.reprice_slots("buy")
+        most_down = max(most_down, len(down))
+        side.offers = [o for o in side.offers if int(o["trade_id"][1:]) not in down]
+        for slot in down:
+            repriced.append(slot)
+            side.offers.append(
+                {
+                    "trade_id": f"t{slot + 100}",
+                    "tier": TIERS[slot],
+                    "price_xch": "1.03",
+                    "created_at": f"{slot + 100}",
+                }
+            )
+            side._forget_reprice_slot("buy", slot)
+
+    assert sorted(repriced) == list(range(50))
+    assert most_down == 5
+    assert backoffs == []

@@ -1458,6 +1458,42 @@ class ProbeAnchorTests(unittest.TestCase):
         waits = [c for c in logged.call_args_list if c.args[1] == "create_no_free_slot"]
         self.assertEqual(len(waits), 2)  # once per side, not once per cycle
 
+    def _sell_refill(self, taken_down, mid):
+        """Refill three free sell slots on a ladder priced at 1.00."""
+        loop = bot_loop.BotLoop()
+        om = loop.offer_manager
+        om.get_replenishment_slots = lambda *_a, **_k: [3, 7, 9]
+        om.reprice_slots = lambda side: set(taken_down) if side == "sell" else set()
+        for name in ("_ladder_grid_mid", "_ladder_anchor_plain_mid"):
+            setattr(loop, name, {"buy": Decimal("1"), "sell": Decimal("1")})
+        live = {"s1"}
+        loop._create_offers_if_needed(
+            Decimal(mid), 1, 1, current_buy_ids=live, current_sell_ids=live
+        )
+        return [c for c in om.create_calls if c[0] == "sell"]
+
+    def test_slots_taken_down_for_repricing_refill_at_the_current_price(self):
+        # Also when the price has moved so far that ordinary refills are held:
+        # waiting for a requote that itself waits for these slots would leave
+        # them empty for good.
+        calls = self._sell_refill({7, 9}, "1.50")
+
+        self.assertEqual(len(calls), 1)
+        _side, price, kwargs = calls[0]
+        self.assertEqual(price, Decimal("1.50"))
+        self.assertTrue(set(kwargs["slot_sequence"]) <= {7, 9})
+        self.assertTrue(kwargs["slot_sequence"])
+        self.assertFalse(kwargs["interpolate_refill_prices"])
+
+    def test_an_ordinary_refill_is_still_held_after_a_big_move(self):
+        self.assertEqual(self._sell_refill(set(), "1.50"), [])
+
+    def test_an_ordinary_refill_keeps_its_grid_price(self):
+        ((_side, price, kwargs),) = self._sell_refill(set(), "1.001")
+
+        self.assertEqual(price, Decimal("1"))
+        self.assertTrue(kwargs["interpolate_refill_prices"])
+
     def test_create_offers_if_needed_passes_probe_boundaries(self):
         loop = bot_loop.BotLoop()
         loop._probe_state.update(

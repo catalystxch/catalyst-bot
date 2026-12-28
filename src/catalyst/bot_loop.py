@@ -2231,6 +2231,36 @@ class BotLoop:
         store = self.__dict__.setdefault("_requote_leftovers", {})
         store[side] = set(scope) | (store.get(side, set()) - set(considered))
 
+    def _cancel_first_allowed(
+        self, side: str, mid_price: Decimal, live_count: int
+    ) -> bool:
+        """May an offer on this side come down before its replacement exists?
+
+        Only when the refill could put it straight back: otherwise a price
+        move would shrink the ladder instead of moving it.
+        """
+        ladder_size = int(
+            getattr(
+                cfg,
+                "MAX_ACTIVE_BUY_OFFERS" if side == "buy" else "MAX_ACTIVE_SELL_OFFERS",
+                0,
+            )
+            or 0
+        )
+        return bool(
+            self._running
+            and mid_price > 0
+            and not self._recovery_is_active()
+            and not getattr(self, "_wallet_sync_stale_cycle", False)
+            and self._config_enables_side(side)
+            and self.risk_manager.should_enable_side(side, mid_price)
+            and side not in self._position_guard_pauses()
+            and self._apply_market_follow_capacity({side: ladder_size})[side]
+            >= live_count
+            and not self._pending_cancel_settle_counts()
+            and not self._wallet_mutations_wait_on_unresolved_operation()
+        )
+
     def _leftover_requote_must_wait(self, side: str, live_count: int) -> bool:
         """Should a pass that only finishes an earlier price move wait?
 
@@ -2378,6 +2408,18 @@ class BotLoop:
                 )
                 # Do not advance _last_quoted_price; drift will re-fire next
                 # cycle to finish the job.
+            elif "cancel_first_count" in requote_result and requote_result.get(
+                "refresh_paused"
+            ):
+                # Offers came down to be reposted, or earlier ones still are.
+                # The refill puts them back; a failure backoff would block it.
+                waiting_for_cancel_settle = True
+                if requote_result["cancel_first_count"]:
+                    self._remember_requote_scope(side_norm, requote_result, set())
+                    self._note_requoted_tiers(side_norm, None, None)
+                    self.__dict__.setdefault("_staged_requote_baseline", {})[
+                        side_norm
+                    ] = (requote_mid, plain_mid)
             elif pending_cancel_count > 0 and failed_cancel_count == 0:
                 waiting_for_cancel_settle = True
                 log_event(
@@ -4938,6 +4980,11 @@ class BotLoop:
                 allowed_tiers={"inner"},
                 force_cancel_storm=False,
                 market_confidence=self._market_confidence_result,
+                cancel_first_allowed=self._cancel_first_allowed(
+                    side,
+                    mid_price,
+                    len(current_buy_ids if side == "buy" else current_sell_ids),
+                ),
             )
             new_offers = []
             if isinstance(requote_result, dict):
@@ -13446,6 +13493,9 @@ class BotLoop:
                         live_offer_ids=_live_ids,
                         force_cancel_storm=True,
                         market_confidence=self._market_confidence_result,
+                        cancel_first_allowed=self._cancel_first_allowed(
+                            eq_side, mid_price, len(_live_ids or ())
+                        ),
                     )
                     # Note: do NOT add to _requoted_this_cycle until we
                     # know progress was made. Previously we stamped this
@@ -14870,6 +14920,9 @@ class BotLoop:
                     market_confidence=self._market_confidence_result,
                     leftover_trade_ids=_leftovers,
                     leftovers_only=not _allowed_tiers,
+                    cancel_first_allowed=self._cancel_first_allowed(
+                        side, mid_price, len(_live_ids_req or ())
+                    ),
                 )
                 # Track whether the requote actually made progress so we can
                 # decide whether to advance baselines and clear the force
@@ -14897,6 +14950,9 @@ class BotLoop:
                     lineage_pending_count = int(
                         requote_result.get("lineage_pending_count", 0) or 0
                     )
+                    cancel_first_count = int(
+                        requote_result.get("cancel_first_count", 0) or 0
+                    )
                     # A staged child is intentionally overlapping its parent;
                     # it is not a replacement until registry visibility plus
                     # Task 8/9 resolution complete.  Do not hide the old
@@ -14920,6 +14976,7 @@ class BotLoop:
                         ] = time.time() + 300
                     if (
                         new_offers
+                        or cancel_first_count
                         or tier_filter_drained
                         or requote_result.get("fully_replaced")
                     ):
@@ -14971,12 +15028,15 @@ class BotLoop:
                         self._last_quoted_plain_mid[side] = mid_price  # F67
                         self._ladder_grid_mid[side] = requote_mid
                         self._ladder_anchor_plain_mid[side] = mid_price
-                    elif lineage_pending_count:
+                    elif lineage_pending_count or cancel_first_count:
                         log_event(
                             "info",
                             "requote_lineage_staged",
                             f"{side} staged {lineage_pending_count} child offer(s); "
-                            "parent cancellation remains proof-gated",
+                            "parent cancellation remains proof-gated"
+                            if lineage_pending_count
+                            else f"{side} took down {cancel_first_count} offer(s) "
+                            "to repost at the new price",
                         )
                         # Remember the new quote; it becomes the drift
                         # baseline once this side's lineage completes (see
@@ -16089,7 +16149,34 @@ class BotLoop:
             ) or Decimal("0")
             _is_full_rebuild = _current_count_on_side == 0
             ladder_mid_price = probe_anchored_mid
-            if _is_full_rebuild or _grid <= 0 or _plain_anchor <= 0:
+            # Slots taken down for a new price are filled first and on their
+            # own, at the current price. The surviving neighbours are still at
+            # the old one, so neither the old grid nor the drift hold applies.
+            _repricing_slots = []
+            _taken_down_reader = getattr(self.offer_manager, "reprice_slots", None)
+            if not _is_full_rebuild and callable(_taken_down_reader):
+                _taken_down = _taken_down_reader(side)
+                if _taken_down:
+                    _repricing_slots = [
+                        slot
+                        for slot in self.offer_manager.get_replenishment_slots(
+                            side,
+                            total_slots,
+                            cat_asset_id=cfg.CAT_ASSET_ID,
+                            live_offer_ids=(
+                                current_buy_ids if side == "buy" else current_sell_ids
+                            ),
+                        )
+                        if slot in _taken_down
+                    ]
+            if _repricing_slots:
+                log_event(
+                    "info",
+                    "reprice_refill",
+                    f"Reposting {len(_repricing_slots)} {side} offer(s) taken "
+                    f"down for a new price, at mid {probe_anchored_mid:.8f}",
+                )
+            elif _is_full_rebuild or _grid <= 0 or _plain_anchor <= 0:
                 # Stamp BOTH anchors at this build. grid_mid captures
                 # the exact value used to price this batch of offers;
                 # plain_mid is the baseline for drift checks.
@@ -16174,11 +16261,14 @@ class BotLoop:
             # expired tier slots appear "full" and new offers land in the wrong
             # tier position on Dexie.
             _live_ids = current_buy_ids if side == "buy" else current_sell_ids
-            slot_sequence = self.offer_manager.get_replenishment_slots(
-                side,
-                total_slots,
-                cat_asset_id=cfg.CAT_ASSET_ID,
-                live_offer_ids=_live_ids,
+            slot_sequence = (
+                _repricing_slots
+                or self.offer_manager.get_replenishment_slots(
+                    side,
+                    total_slots,
+                    cat_asset_id=cfg.CAT_ASSET_ID,
+                    live_offer_ids=_live_ids,
+                )
             )[:needed]
             if not slot_sequence:
                 # No slot is free, so there is nothing to create yet. Passing
@@ -16209,8 +16299,8 @@ class BotLoop:
                 slot_sequence=slot_sequence,
                 price_cap=price_cap,
                 price_floor=price_floor,
-                interpolate_refill_prices=side
-                not in _recovery_anchor_drift_refill_sides,
+                interpolate_refill_prices=not _repricing_slots
+                and side not in _recovery_anchor_drift_refill_sides,
                 market_confidence=self._market_confidence_result,
             )
             _parallel_results[side] = offers or []
