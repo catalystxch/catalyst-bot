@@ -196,11 +196,13 @@ def test_an_offer_already_being_cancelled_is_not_cancelled_again(side):
     assert side.cancelled[0][0] == ["t1", "t2", "t3", "t4", "t5"]
 
 
-@pytest.mark.parametrize("why", ["setting_off", "not_allowed"])
+@pytest.mark.parametrize("why", ["setting_off", "not_allowed", "dry_run"])
 def test_switched_off_it_behaves_exactly_as_before(side, monkeypatch, why):
     if why == "setting_off":
         monkeypatch.setattr(offer_manager.cfg, "REPRICE_CANCEL_FIRST", False)
-    result = _requote(side, cancel_first_allowed=why == "setting_off")
+    # Practice mode never reposts, so a cancel would just remove a live offer.
+    monkeypatch.setattr(offer_manager.cfg, "DRY_RUN", why == "dry_run", raising=False)
+    result = _requote(side, cancel_first_allowed=why != "not_allowed")
 
     assert side.cancelled == []
     assert result == {

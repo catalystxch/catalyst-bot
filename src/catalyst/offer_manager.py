@@ -6770,7 +6770,12 @@ class OfferManager:
                 )
                 return {int(spec["slot"]) for spec in planned}
 
-            if cancel_first_allowed and getattr(cfg, "REPRICE_CANCEL_FIRST", True):
+            # Practice mode never reposts, so a cancel would only lose the offer.
+            if (
+                cancel_first_allowed
+                and not cfg.DRY_RUN
+                and getattr(cfg, "REPRICE_CANCEL_FIRST", True)
+            ):
                 spares_by_tier = self._spare_coins_by_tier(side)
                 if spares_by_tier is not None:
                     # Coins back from earlier cancels belong to those slots.
