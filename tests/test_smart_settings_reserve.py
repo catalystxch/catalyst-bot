@@ -4,12 +4,14 @@ from decimal import Decimal as D
 
 import pytest
 
-import api_server  # noqa: F401  (must load before the blueprints)
+import api_server
 from blueprints import config_bp
 from coin_prep_economics import prepared_cat_sizes
 
 # The same copy of the module the shared helper drives.
 from test_smart_defaults_one_sided_budget import _recommend, smart_defaults
+
+assert api_server  # Must be loaded before the blueprints.
 
 TIERS = ("inner", "mid", "outer", "extreme")
 XCH = 118_800_000_000_000
