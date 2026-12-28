@@ -194,6 +194,37 @@ def test_half_the_batch_goes_to_the_longest_waiting_offers(side):
     assert side.cancelled[0][0] == ["t0", "t1", "t2", "t6", "t7"]
 
 
+def _plan_prices(m, price):
+    create = m.create_ladder
+    m.create_ladder = lambda *a, plan_only=False, **k: (
+        [{**s, "price": D(price)} for s in create(*a, plan_only=True, **k)]
+        if plan_only
+        else create(*a, **k)
+    )
+
+
+def test_an_offer_already_at_the_new_price_is_not_replaced(side):
+    for n in (0, 1, 6):
+        side.offers[n]["price_xch"] = "1.1"
+    _plan_prices(side, "1.1")
+    result = _requote(side)
+
+    assert side.cancelled[0][0] == ["t2", "t3", "t4", "t5", "t7"]
+    assert result["leftover_trade_ids"] == ["t2", "t3", "t4", "t5", "t7"]
+
+
+def test_a_side_already_at_the_new_price_is_finished(side):
+    for offer in side.offers:
+        offer["price_xch"] = "1.1"
+    _plan_prices(side, "1.1")
+    result = _requote(side)
+
+    assert side.cancelled == []
+    assert result["fully_replaced"] is True
+    assert result["tier_filter_drained"] is True
+    assert result["leftover_trade_ids"] == []
+
+
 # --- one cancel for both sides ----------------------------------------------
 
 

@@ -4590,9 +4590,15 @@ class BotLoop:
         for side, edge in (("buy", edges[0]), ("sell", edges[1])):
             if state.last_priced.get(side) is None:
                 continue
-            if not self._close_gap_moved_enough(
+            best = None
+            if live[side]:
+                best = max(live[side]) if side == "buy" else min(live[side])
+            # The record can miss a move made a few offers at a time, so the
+            # live offers are asked too.
+            tightened = self._close_gap_moved_enough(
                 state, side, edge, edge
-            ) or self._close_gap_live_at_target(live[side], edge, side):
+            ) or self._close_gap_live_off_target(best, edge)
+            if not tightened or self._close_gap_live_at_target(live[side], edge, side):
                 priced = dict(new.last_priced)
                 priced[side] = None
                 new = _dataclass_replace(new, last_priced=priced)
@@ -4684,6 +4690,7 @@ class BotLoop:
                 return previous.get(side)
 
         buy_edge, sell_edge = edges
+        self._close_gap_normal_edges = {"buy": buy_edge, "sell": sell_edge}
         buy, sell, rails = close_gap.inner_targets(
             bid_edge=buy_edge,
             ask_edge=sell_edge,
@@ -4831,6 +4838,16 @@ class BotLoop:
                     requoted = dict(state.last_requote_at)
                     requoted[side] = now
                     new = _dataclass_replace(state, last_requote_at=requoted)
+                    edge = (getattr(self, "_close_gap_normal_edges", None) or {}).get(
+                        side
+                    )
+                    if state.last_priced.get(side) is None and edge is not None:
+                        # Part of the tier may have moved. Without a price on
+                        # record a Stop would not return it. The normal one
+                        # keeps the rest of the tier due.
+                        priced_at = dict(state.last_priced)
+                        priced_at[side] = str(edge)
+                        new = _dataclass_replace(new, last_priced=priced_at)
             self._close_gap_store(new, loaded=state)
         except Exception as exc:
             log_event(
