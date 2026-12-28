@@ -21406,6 +21406,14 @@
             return Number(posted) > 0 ? posted : midPrice;
         }
 
+        const SELL_PRICE_STALE_MESSAGE = '⚠️ No recent sell price, so CATalyst cannot tell yet whether you have enough tokens. To check, press Smart Settings.';
+
+        function sellPriceIsStale() {
+            // Without a recent sell price the midpoint makes sells look far
+            // bigger than they are, which must not lock Save.
+            return bot_state?.pricing?.sell_price_stale === true;
+        }
+
         function coinPrepPreparedSellMid(midPrice) {
             // Coins that already exist are judged by the price they were
             // made for, or a rival offer would make good coins look wrong.
@@ -23559,8 +23567,13 @@
                 }
             }
 
+            const catShortfallIsGuess = sellPriceIsStale() && catAvailable > 0;
             if (catPerCoin > 0 && maxSell > 0 && catBalance > 0) {
-                if (minCatForOffers > catBalance) {
+                if (catShortfallIsGuess) {
+                    if (Math.max(minCatForOffers, totalCatForCoinPrep - Number(plan.reserveCat || 0)) > catAvailable) {
+                        showInputWarning(maxSellWarn, 'warning', SELL_PRICE_STALE_MESSAGE);
+                    }
+                } else if (minCatForOffers > catBalance) {
                     showInputWarning(maxSellWarn, 'critical',
                         `? ${maxSell} sell offers need ~${minCatForOffers.toLocaleString()} ${tokenName} in prepared coins, but you only have ${Math.floor(catBalance).toLocaleString()}`);
                     tradingSettingsImpossible = true;
@@ -23601,7 +23614,7 @@
                     `XCH: coin prep needs ${_botXchForCoinPrep.toFixed(4)} XCH across ${xchCoinsNeeded} prepared coins (+${getCoinPrepBuyHeadroomPct(prepHeadroomPct)}% headroom), but only ${xchAvailable.toFixed(4)} XCH is available after reserve.`
                 );
             }
-            if (_botCatForCoinPrep > catAvailable && catPerCoin > 0 && maxSell > 0) {
+            if (_botCatForCoinPrep > catAvailable && catPerCoin > 0 && maxSell > 0 && !catShortfallIsGuess) {
                 coinPrepImpossible = true;
                 coinPrepImpossibleReasons.push(
                     `${tokenName}: coin prep needs ~${_botCatForCoinPrep.toLocaleString()} tokens across ${catCoinsNeeded} prepared coins (+${prepHeadroomPct}% headroom), but only ${Math.floor(catAvailable).toLocaleString()} is available after reserve.`
@@ -24147,7 +24160,9 @@
 
             if (catWarningEl && catNeededForOffers > 0 && maxSell > 0) {
                 const tokenName = settingsCAT?.name || currentCAT?.name || 'tokens';
-                if (catTotalNeeded > catBalance * 1.0) {
+                if (sellPriceIsStale() && catBalance > catReserve && catTotalNeeded > catBalance * 0.9) {
+                    showInputWarning(catWarningEl, 'warning', SELL_PRICE_STALE_MESSAGE);
+                } else if (catTotalNeeded > catBalance * 1.0) {
                     catWarningEl.style.display = 'block';
                     catWarningEl.style.background = 'rgba(239,68,68,0.15)';
                     catWarningEl.style.border = '1px solid rgba(239,68,68,0.4)';
