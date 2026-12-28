@@ -2425,6 +2425,12 @@ class BotLoop:
                 )
                 # Do not advance _last_quoted_price; drift will re-fire next
                 # cycle to finish the job.
+                if requote_result.get("cancel_first_count"):
+                    # The refill reposts the rest at this price and leaves the
+                    # baseline alone, so it has to move once they settle.
+                    self.__dict__.setdefault("_staged_requote_baseline", {})[
+                        side_norm
+                    ] = (requote_mid, plain_mid)
             elif "cancel_first_count" in requote_result and requote_result.get(
                 "refresh_paused"
             ):

@@ -335,6 +335,51 @@ def test_a_small_ladder_never_loses_most_of_itself(side, live, down):
     assert len(side.cancelled[0][0]) == down
 
 
+def _put_back(side, slots):
+    for slot in slots:
+        side._forget_reprice_slot("sell", slot)
+        side.offers.append({"trade_id": f"t{slot}", "tier": "inner"})
+
+
+def test_one_stuck_slot_does_not_hold_up_the_rest_of_the_side(side):
+    """Its coin may never be usable; the others still need the new price."""
+    _requote(side)
+    side.offers = side.offers[5:]
+    _put_back(side, [1, 2, 3, 4])
+    _requote(side)
+
+    assert len(side.cancelled[1][0]) == 4
+    assert len(side.reprice_slots("sell")) == 5
+
+
+def test_a_full_side_has_no_slots_left_to_fill(side, monkeypatch):
+    """The operator lowered the ladder while five were down."""
+    _requote(side)
+    side.offers = [
+        {"trade_id": f"t{n}", "tier": "inner", "price_xch": "1", "created_at": str(n)}
+        for n in range(5, 13)
+    ]
+    monkeypatch.setattr(offer_manager.cfg, "MAX_ACTIVE_SELL_OFFERS", 8)
+    _requote(side)
+
+    assert len(side.cancelled) == 2
+
+
+def test_slots_of_another_token_are_forgotten(side, monkeypatch):
+    _requote(side)
+    monkeypatch.setattr(offer_manager.cfg, "CAT_ASSET_ID", "b" * 64)
+
+    assert side.reprice_slots("sell") == set()
+
+
+def test_taking_an_offer_down_lifts_its_slot_suspension(side):
+    """Its own coin is about to come back, which is what the slot lacked."""
+    side._suspended_slots.add("sell_0")
+    _requote(side)
+
+    assert not side.is_slot_suspended("sell", 0)
+
+
 # --- the bot loop: when it may cancel first, and how that counts ------------
 
 
@@ -501,6 +546,7 @@ def test_planning_runs_the_real_checks_and_creates_nothing(monkeypatch):
         return len(too_close) != 1  # only the first slot sits too near the AMM
 
     m.amm_monitor = SimpleNamespace(check_amm_buffer=buffer_ok)
+    m._suspended_slots.add("sell_3")  # must not keep a live offer at a stale price
     planned = m.create_ladder(
         D("0.0001"),
         "sell",
@@ -514,3 +560,15 @@ def test_planning_runs_the_real_checks_and_creates_nothing(monkeypatch):
     assert [spec["slot"] for spec in planned] == [3, 7]
     assert all(spec["price"] > D("0.0001") for spec in planned)
     assert m.get_position_guard_pause() == {}
+
+
+def test_a_mixed_emergency_pass_stages_the_new_baseline(ready):
+    """Otherwise the same move fires again on offers just reposted."""
+    result = {
+        **_cancel_only(5),
+        "offers": [{"trade_id": "new"}],
+        "lineage_pending_count": 1,
+    }
+    ready._process_emergency_requote_result("buy", result, D("1.2"), D("1.2"))
+
+    assert ready._staged_requote_baseline["buy"] == (D("1.2"), D("1.2"))

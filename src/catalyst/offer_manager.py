@@ -4925,7 +4925,8 @@ class OfferManager:
             slot = slot_sequence[i] if slot_sequence is not None else (slot_start + i)
 
             # Fix F: skip suspended slots (coin exhaustion self-heal)
-            if self.is_slot_suspended(side, slot):
+            # A plan is about live offers, whose own coins fund the refill.
+            if not plan_only and self.is_slot_suspended(side, slot):
                 continue
 
             # Pricing path: every slot gets its current grid price
@@ -6276,12 +6277,17 @@ class OfferManager:
         """Slots taken down for a new price that are not filled again yet.
 
         An empty slot is remembered however long it takes to fill: forgetting
-        it would let another batch come down and drain the ladder.
+        it would let another batch come down and drain the ladder. Slots of
+        another token, or past the end of a shortened ladder, are dropped.
         """
+        asset_id = str(cfg.CAT_ASSET_ID or "")
         ladder_size = int(
             cfg.MAX_ACTIVE_BUY_OFFERS if side == "buy" else cfg.MAX_ACTIVE_SELL_OFFERS
         )
         with self._lock:
+            if self.__dict__.setdefault("_reprice_slots_asset", asset_id) != asset_id:
+                self._reprice_slots_asset = asset_id
+                self._reprice_slots = {}
             down = self.__dict__.setdefault("_reprice_slots", {}).get(side) or {}
             for slot in [s for s in down if s >= ladder_size]:
                 del down[slot]
@@ -6293,7 +6299,11 @@ class OfferManager:
             slots.get(side, {}).pop(slot, None)
 
     def _forget_uncancelled_reprice_slots(self, side: str, offers: List[Dict]) -> None:
-        """Drop slots whose offer is still up because its cancel did not take."""
+        """Drop slots that no longer need filling.
+
+        Either the cancel did not take and the offer is still up, or the side
+        already has all the offers it should have.
+        """
         if not self.__dict__.get("_reprice_slots", {}).get(side):
             return
         still_up = {
@@ -6301,16 +6311,21 @@ class OfferManager:
             for offer in offers
             if offer.get("lifecycle_state") not in ("cancel_requested", "cancel_sent")
         } - set(self.__dict__.get("_pending_cancel_retries") or ())
+        ladder_size = int(
+            cfg.MAX_ACTIVE_BUY_OFFERS if side == "buy" else cfg.MAX_ACTIVE_SELL_OFFERS
+        )
         with self._lock:
             slots = self.__dict__.setdefault("_reprice_slots", {})
             down = slots.get(side) or {}
+            if len(still_up) >= ladder_size:
+                down.clear()
             for slot in [s for s, (tid, _size) in down.items() if tid in still_up]:
                 del down[slot]
 
     def _cancel_first_reprice(
         self, side: str, unfunded: Dict[str, tuple], *, live_count: int, plan
     ) -> tuple:
-        """Take down up to five offers so the refill can repost them.
+        """Take down offers, five at most with those already down, for a refill.
 
         ``plan`` returns the slots, of those given, that would be accepted at
         the new price. An offer whose replacement would be refused stays up.
@@ -6321,7 +6336,15 @@ class OfferManager:
         """
         from coin_manager import coin_size_tier_for_slot_position
 
-        if self.reprice_slots(side) or getattr(self, "_stop_requested", False):
+        if getattr(self, "_stop_requested", False):
+            return 0, True
+        limit = CANCEL_FIRST_MAX_DOWN
+        if live_count <= CANCEL_FIRST_MAX_DOWN + 1:
+            limit = max(1, live_count // 2)
+        # Slots still empty use up the allowance. One whose coin turned out
+        # unusable then slows the rest of the side down but cannot stop it.
+        limit -= len(self.reprice_slots(side))
+        if limit <= 0:
             return 0, True
         candidates = [
             (str(offer.get("trade_id")), slot, str(offer.get("tier") or "mid").lower())
@@ -6329,9 +6352,6 @@ class OfferManager:
             if offer.get("lifecycle_state") not in ("cancel_requested", "cancel_sent")
         ]
         accepted = plan([slot for _tid, slot, _tier in candidates])
-        limit = CANCEL_FIRST_MAX_DOWN
-        if live_count <= CANCEL_FIRST_MAX_DOWN + 1:
-            limit = max(1, live_count // 2)
         batch = [entry for entry in candidates if entry[1] in accepted][:limit]
         if not batch:
             return 0, True
@@ -6376,6 +6396,9 @@ class OfferManager:
             slots.setdefault(side, {}).update(taken)
             if taken:
                 self._last_requote_time[side] = time.time()
+        for slot in taken:
+            # Its own coin is coming back, which is what it was waiting for.
+            self.clear_slot_failure(side, slot)
         return len(taken), False
 
     def requote_side(
