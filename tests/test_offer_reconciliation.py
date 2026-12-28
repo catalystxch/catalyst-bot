@@ -10285,6 +10285,102 @@ def test_exact_expiry_proof_persists_terminal_and_releases_selected_coin(
     )
 
 
+@pytest.mark.parametrize("proven_expiry", [False, True])
+@pytest.mark.parametrize("live_lease", [False, True])
+@pytest.mark.parametrize("claim_effect", [False, True])
+def test_prepared_cancel_can_be_superseded_only_by_durable_expiry(
+    isolated_database, proven_expiry, live_lease, claim_effect
+):
+    _persist_created_offer()
+    _persist_cancel_prepared(claim_effect=claim_effect)
+    if proven_expiry:
+        evidence = _evidence(
+            offers=[_offer(status=5, transaction_id="")],
+            transactions=[],
+            coins={COIN: _coin(COIN, asset_id="xch", amount=1000, offer_id=TRADE)},
+        )
+        result = reconcile_offer("intent-task9", evidence=evidence, now=AFTER)
+        assert result["classification"] == EXPIRED_PROVEN
+        assert result["applied"] is True
+
+    if live_lease:
+        conn = database.get_connection()
+        conn.execute(
+            "UPDATE runtime_mutation_lease SET active=1, "
+            "expires_at='2999-01-01T00:00:00.000000Z' WHERE singleton_id=1"
+        )
+        conn.commit()
+
+    recovered = database.resolve_cancel_superseded_by_terminal(f"cancel:{TRADE}")
+    expected = proven_expiry and not live_lease
+    assert recovered["resolved"] is expected
+    blockers = database.get_unresolved_offer_operation_blockers()
+    assert bool(blockers) is not expected
+    if proven_expiry:
+        assert database.get_offer(TRADE)["status"] == "expired"
+        assert database.get_coin_state(COIN)["status"] == "free"
+    if expected:
+        events = database.get_offer_operation_events(f"cancel:{TRADE}")
+        assert [row["phase"] for row in events] == ["PREPARED", "RECONCILED"]
+        assert events[-1]["outcome"] == CANCEL_FAILED
+
+
+def test_prepared_cancel_without_claim_protocol_stays_blocked(isolated_database):
+    _persist_created_offer()
+    database.prepare_offer_cancel(
+        operation_id=f"cancel:{TRADE}",
+        event_id=PREPARED_EVENT_ID,
+        trade_id=TRADE,
+        intent_id="intent-task9",
+        attempt=1,
+        wallet_identity_json={"wallet_fingerprint_hash": WALLET, "network": NETWORK},
+        evidence_json={"trade_id": TRADE},
+        prepared_at=AT,
+    )
+    evidence = _evidence(
+        offers=[_offer(status=5, transaction_id="")],
+        transactions=[],
+        coins={COIN: _coin(COIN, asset_id="xch", amount=1000, offer_id=TRADE)},
+    )
+    assert reconcile_offer("intent-task9", evidence=evidence, now=AFTER)["applied"]
+    assert (
+        database.resolve_cancel_superseded_by_terminal(f"cancel:{TRADE}")["resolved"]
+        is False
+    )
+    assert len(database.get_unresolved_offer_operation_blockers()) == 1
+
+
+@pytest.mark.parametrize("claim_effect", [False, True])
+def test_startup_finishes_prepared_cancel_after_terminal_commit_crash(
+    isolated_database,
+    claim_effect,
+):
+    import legacy_startup_recovery
+
+    _persist_created_offer()
+    _persist_cancel_prepared(claim_effect=claim_effect)
+    evidence = _evidence(
+        offers=[_offer(status=5, transaction_id="")],
+        transactions=[],
+        coins={COIN: _coin(COIN, asset_id="xch", amount=1000, offer_id=TRADE)},
+    )
+    assert reconcile_offer("intent-task9", evidence=evidence, now=AFTER)["applied"]
+
+    # Model a crash after the terminal offer commit but before its PREPARED
+    # cancellation is reconciled. No new wallet read is needed for that step.
+    result = legacy_startup_recovery.recover_legacy_sage_reservations(
+        wallet_fingerprint_hash=WALLET,
+        network=NETWORK,
+        wallet_facade=SimpleNamespace(),
+        config=SimpleNamespace(CAT_DECIMALS=3),
+    )
+    assert result == {"examined": 1, "recovered": 1, "remaining": 0}
+    assert database.get_unresolved_offer_operation_blockers() == []
+    assert (
+        database.get_authoritative_terminal_record(TRADE)["outcome"] == EXPIRED_PROVEN
+    )
+
+
 def test_released_expiry_coin_reappears_from_authoritative_wallet_snapshot(
     isolated_database,
 ):

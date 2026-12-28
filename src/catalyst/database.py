@@ -25116,8 +25116,8 @@ def finalize_unsent_claimed_cancel_at_startup(
     The normal completion fence refuses a claimed cancel while the latch is
     tripped so a stale runtime cannot race recovery. This recovery-only
     boundary instead requires, in one transaction: no live mutation lease
-    (no runtime exists to race), the latch tripped and naming this exact
-    operation, exactly one PREPARED journal event, an effect claim, and a
+    (no runtime exists to race), a resolved latch or a tripped latch naming
+    this exact operation, exactly one PREPARED journal event, an effect claim, and a
     non-blocking CANCEL_FAILED result. Wallet proof (offer still active,
     nothing pending) is the caller's; see
     offer_manager.recover_unsent_claimed_cancels_at_startup.
@@ -25155,12 +25155,14 @@ def finalize_unsent_claimed_cancel_at_startup(
             "SELECT state, blocking_operation_ids_json FROM runtime_safety_latch "
             "WHERE singleton_id=1"
         ).fetchone()
-        if (
-            latch is None
-            or latch["state"] != "tripped"
-            or operation_id not in json.loads(latch["blocking_operation_ids_json"])
+        if latch is None or not (
+            latch["state"] == "resolved"
+            or (
+                latch["state"] == "tripped"
+                and operation_id in json.loads(latch["blocking_operation_ids_json"])
+            )
         ):
-            raise ValueError("unsent cancel recovery requires its tripped latch")
+            raise ValueError("unsent cancel recovery requires a compatible latch")
         events = conn.execute(
             "SELECT phase FROM offer_operation_journal WHERE operation_id=?",
             (operation_id,),
@@ -25459,17 +25461,53 @@ def resolve_cancel_superseded_by_terminal(operation_id: str) -> Dict[str, Any]:
             (op,),
         ).fetchall()
         events = [validate_offer_operation_event(dict(row)) for row in rows]
-        if (
-            len(events) != 2
-            or events[0]["phase"] != "PREPARED"
-            or events[1]["phase"] != "FINALIZED"
-            or events[1]["outcome"]
-            not in {"CANCEL_SUBMITTED_UNCONFIRMED", "CANCEL_UNKNOWN"}
-            or events[1]["blocks_mutation"] != 1
-        ):
+        prepared_only = (
+            len(events) == 1
+            and events[0]["phase"] == "PREPARED"
+            and events[0]["outcome"] == "PREPARED"
+            and events[0]["blocks_mutation"] == 1
+        )
+        submitted = (
+            len(events) == 2
+            and events[0]["phase"] == "PREPARED"
+            and events[1]["phase"] == "FINALIZED"
+            and events[1]["outcome"]
+            in {"CANCEL_SUBMITTED_UNCONFIRMED", "CANCEL_UNKNOWN"}
+            and events[1]["blocks_mutation"] == 1
+        )
+        if not prepared_only and not submitted:
             conn.commit()
             return {"resolved": False, "reason": "cancel_not_submitted_unconfirmed"}
-        finalized = events[1]
+        effect_attempted = True
+        if prepared_only:
+            lease = conn.execute(
+                "SELECT active,expires_at FROM runtime_mutation_lease WHERE singleton_id=1"
+            ).fetchone()
+            if (
+                lease
+                and lease["active"]
+                and str(lease["expires_at"] or "") > _stability_wall_clock()
+            ):
+                conn.commit()
+                return {"resolved": False, "reason": "live_runtime_lease"}
+            claim = conn.execute(
+                "SELECT prepared_event_id FROM offer_cancel_effect_claims "
+                "WHERE operation_id=? AND attempt=?",
+                (op, events[0]["attempt"]),
+            ).fetchone()
+            prepared_evidence = json.loads(events[0]["evidence_json"])
+            if (
+                claim is not None
+                and claim["prepared_event_id"] != events[0]["event_id"]
+            ) or (
+                claim is None
+                and prepared_evidence.get("effect_claim_protocol")
+                != "durable_cohort_claim_v1"
+            ):
+                conn.commit()
+                return {"resolved": False, "reason": "prepared_cancel_claim_unproven"}
+            effect_attempted = claim is not None
+        finalized = events[-1]
         intent_id = finalized["intent_id"]
         intent_row = conn.execute(
             "SELECT * FROM offer_intents WHERE intent_id=?", (intent_id,)
@@ -25489,7 +25527,7 @@ def resolve_cancel_superseded_by_terminal(operation_id: str) -> Dict[str, Any]:
         ):
             conn.commit()
             return {"resolved": False, "reason": "offer_not_terminal"}
-        terminal = dict(terminal_row)
+        terminal = validate_offer_operation_event(dict(terminal_row))
         finalized_evidence = json.loads(finalized["evidence_json"])
         from cancel_outcomes import cancellation_result
 
@@ -25504,7 +25542,7 @@ def resolve_cancel_superseded_by_terminal(operation_id: str) -> Dict[str, Any]:
             "attempt": finalized["attempt"],
             "cohort_id": finalized_evidence.get("cohort_id"),
             "member_id": finalized_evidence.get("member_id"),
-            "effect_attempted": True,
+            "effect_attempted": effect_attempted,
             "cancel_result": cancel_result,
             "superseded_by": {
                 "terminal_event_id": terminal["event_id"],
