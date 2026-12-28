@@ -114,7 +114,6 @@ def test_wide_final_spread_does_not_strand_cat_in_topup():
     )
 
     assert plan["base_spread_bps"] >= 2000
-    assert any("Sell sizes refitted" in m for m in plan["_data_sources"]["messages"])
 
     prepared = Decimal(str(_sell_prep_cat(plan)))
     topup = Decimal(str(plan["topup_pool_cat"]))

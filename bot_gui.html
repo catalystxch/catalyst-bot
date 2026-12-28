@@ -11016,6 +11016,16 @@
                             <input type="hidden" id="configCatReservePct" value="">
                             <div id="catReserveWarning" style="display: none; margin-top: 6px; padding: 6px 10px; border-radius: 5px; font-size: 0.85em;"></div>
                         </div>
+
+                        <!-- Share of what is left that Smart Settings keeps off the market -->
+                        <div class="form-group" style="margin-top: 15px;">
+                            <label for="configKeepInReservePct">Keep in reserve</label>
+                            <div style="display: flex; gap: 10px; align-items: center;">
+                                <input type="number" id="configKeepInReservePct" value="12" min="5" max="50" step="1" oninput="scheduleSettingsUpdate()" style="width: 80px;">
+                                <span style="font-size: 0.85em; opacity: 0.7;">% of each side (5 to 50)</span>
+                            </div>
+                            <div class="v4-settings-hint">Smart Settings puts everything else on offer. The reserve pays for spare coins, fees and top-ups, and comes out of what is left after the two reserves above.</div>
+                        </div>
                     </div>
 
                     <!-- ══ Smart Defaults ══ -->
@@ -11028,7 +11038,7 @@
                             <div style="font-size: 0.8em; color: var(--slate-400); margin-bottom: 6px; display:flex; align-items:center; justify-content:center; gap:5px;">
                                 Risk Profile
                                 <span class="cc-help">?<span class="cc-tooltip" style="text-align:left; min-width:240px;">
-                                    <strong>Conservative:</strong> Smaller offers near mid, wider spread, more spare coins held back. Fewer fills but each is safer. Good for volatile markets or new users.<br><br>
+                                    <strong>Conservative:</strong> Fewer offers, wider spread. Fewer fills but each is safer. Good for volatile markets or new users.<br><br>
                                     <strong>Balanced:</strong> Default. Smart Settings picks sizes based on your wallet and market data.<br><br>
                                     <strong>Aggressive:</strong> Larger inner offers, tighter spread, more capital working at once. More fills but more exposure if price moves fast.<br><br>
                                     You can fine-tune any value after running Smart Settings — these are starting points, not locked settings.
@@ -11553,7 +11563,7 @@
                                 </div>
                                 <div class="form-group" style="margin-bottom: 0;">
                                     <label style="font-size: 0.85em;">Max Position (XCH) <span class="cc-help">?<span class="cc-tooltip">Risk limit for net position. Inventory skew and the circuit breaker both rely on this. If it is too low, the bot can clamp or stop taking risk very quickly.</span></span></label>
-                                    <input type="number" id="configMaxPositionXch" value="5.0" step="0.5" min="0" max="100" oninput="checkRiskWarnings()">
+                                    <input type="number" id="configMaxPositionXch" value="5.0" step="0.1" min="0" oninput="checkRiskWarnings()">
                                     <div id="maxPositionWarning" style="display: none; margin-top: 4px; padding: 4px 8px; border-radius: 4px; font-size: 0.82em;"></div>
                                 </div>
                             </div>
@@ -13753,6 +13763,8 @@
                         if (!blankFreshTemplates && xr !== null && xr !== undefined) document.getElementById('configXchReserve').value = xr;
                         const cr = g('CAT_RESERVE');
                         if (!blankFreshTemplates && cr !== null && cr !== undefined) document.getElementById('configCatReserve').value = cr;
+                        document.getElementById('configKeepInReservePct').value =
+                            clampKeepInReservePct(blankFreshTemplates ? null : g('KEEP_IN_RESERVE_PCT'));
                         setRememberedReservePct('xch', blankFreshTemplates ? null : g('XCH_RESERVE_PCT'));
                         setRememberedReservePct('cat', blankFreshTemplates ? null : g('CAT_RESERVE_PCT'));
 
@@ -20264,6 +20276,41 @@
             }
         }
 
+        function clampKeepInReservePct(value) {
+            const pct = parseFloat(value);
+            return Number.isFinite(pct) ? Math.max(5, Math.min(50, pct)) : 12;
+        }
+
+        function getKeepInReservePct() {
+            return clampKeepInReservePct(document.getElementById('configKeepInReservePct')?.value);
+        }
+
+        function keepInReserveSettings() {
+            const saved = { keep_in_reserve_pct: getKeepInReservePct() };
+            if (window._coinPrepBuyHeadroomPct != null) {
+                saved.coin_prep_buy_headroom_pct = window._coinPrepBuyHeadroomPct;
+            }
+            return saved;
+        }
+
+        // A limit Smart Settings filled in itself is not the operator's choice,
+        // so a second run must not treat it as a cap. 5 means "not chosen".
+        function getChosenPositionLimitParam() {
+            const limit = parseFloat(document.getElementById('configMaxPositionXch')?.value);
+            return !(limit > 0) || limit === window._autoPositionLimitXch ? 5 : limit;
+        }
+
+        function smartSettingsShareText(data) {
+            const sides = [['buys', data.expected_share_buy_pct], ['sells', data.expected_share_sell_pct]]
+                .filter(([, share]) => share != null)
+                .map(([name, share]) => `${name} ${Number(share).toFixed(1)}%`);
+            if (!sides.length) return '';
+            const limit = data.position_limited === true
+                ? ` Your position limit of ${Number(data.max_position_xch)} XCH is what stops the offers growing. To use more, raise Max Position and run Smart Settings again.`
+                : '';
+            return `On offer: ${sides.join(', ')} of the balance left after your reserves.${limit}`;
+        }
+
         async function getSmartDefaults() {
             if (SMART_DEFAULTS_IN_FLIGHT) {
                 const sdStatus = document.getElementById('smartDefaultsStatus');
@@ -20361,6 +20408,8 @@
                     cat_ticker_id: selectedCAT.ticker_id || '',
                     cat_name: selectedCAT.name || '',
                     risk_profile: getSelectedRiskProfile(),
+                    keep_in_reserve_pct: getKeepInReservePct(),
+                    position_limit_xch: getChosenPositionLimitParam(),
                     // Scope the plan to the selected Liquidity Mode so the
                     // backend zeroes the disabled side's fields before we
                     // load them into the form. Defaults to two_sided if the
@@ -20466,6 +20515,14 @@
                 document.getElementById('configInventoryEnabled').checked = data.inventory_enabled;
                 document.getElementById('configSkewIntensity').value = data.skew_intensity;
                 document.getElementById('configMaxPositionXch').value = data.max_position_xch;
+                window._autoPositionLimitXch = data.position_limit_chosen === false
+                    ? Number(data.max_position_xch) : null;
+                if (data.keep_in_reserve_pct != null) {
+                    document.getElementById('configKeepInReservePct').value = clampKeepInReservePct(data.keep_in_reserve_pct);
+                }
+                if (data.coin_prep_buy_headroom_pct != null) {
+                    window._coinPrepBuyHeadroomPct = Number(data.coin_prep_buy_headroom_pct);
+                }
 
                 // Smart Pricing — Fallback
                 document.getElementById('configSpreadBps').value = _bps2pct(data.spread_bps);
@@ -20993,6 +21050,7 @@
                         cp.available_xch > 0
                             ? `Capital: ${(cp.total_xch || cp.available_xch).toFixed(3)} XCH total; ${cp.n_final || 0} offers/side`
                             : 'Capital: insufficient after reserve',
+                        smartSettingsShareText(data),
                         spreadBps > 0
                             ? `Spread: ${spreadPct}; requote ${requotePct}`
                             : 'Spread: unavailable',
@@ -21058,7 +21116,7 @@
         // Edits silently invalidate the recommended sizes/counts/spares — Tim
         // explicitly asked for either dynamic recompute OR a re-run prompt.
         const SMART_SETTINGS_WATCHED_INPUTS = [
-            'configXchReserve', 'configCatReserve',
+            'configXchReserve', 'configCatReserve', 'configKeepInReservePct',
             'configDynamicSpreadEnabled', 'configBaseSpreadBps',
             'configVolatilityWindow', 'configMinEdgeBps',
             'configMinSpreadBps', 'configMaxSpreadBps',
@@ -34861,7 +34919,7 @@
         const SETTINGS_FIELD_IDS = [
             'configLoopSeconds','configSpreadBps','configTradeXch',
             'configMaxBuy','configMaxSell',
-            'configXchReserve','configCatReserve','configXchReservePct','configCatReservePct',
+            'configXchReserve','configCatReserve','configXchReservePct','configCatReservePct','configKeepInReservePct',
             // User-facing trading-control toggles
             'configEnableBuy','configEnableSell',
             'configAutoRequote','configRequoteBps','configRequoteCooldown','configRequoteBatchSize',
@@ -35150,6 +35208,7 @@
                 ['CAT_RESERVE', document.getElementById('configCatReserve')?.value],
                 ['XCH_RESERVE_PCT', String(getRememberedReservePct('xch') ?? '')],
                 ['CAT_RESERVE_PCT', String(getRememberedReservePct('cat') ?? '')],
+                ['KEEP_IN_RESERVE_PCT', String(getKeepInReservePct())],
                 ['', null],
                 ['# Auto-Requote', null],
                 ['AUTO_REQUOTE', document.getElementById('configAutoRequote')?.checked ? 'true' : 'false'],
@@ -35628,6 +35687,7 @@
                 cat_reserve: parseFloat(document.getElementById('configCatReserve').value),
                 xch_reserve_pct: getRememberedReservePct('xch') ?? '',
                 cat_reserve_pct: getRememberedReservePct('cat') ?? '',
+                ...keepInReserveSettings(),
                 // F49 (2026-04-09): two-tier reserve system — topup pool values
                 // come from Smart Settings (readonly fields above); persist them
                 // so the topup worker knows its budget next cycle.

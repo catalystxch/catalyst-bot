@@ -135,5 +135,10 @@ def test_thin_market_sells_are_costed_at_the_outside_ask():
     assert 70 < after["expected_share_sell_pct"] <= 88
 
 
+def test_notes_do_not_quote_sizes_that_were_replaced():
+    notes = _plan()["_data_sources"]["messages"]
+    assert not [n for n in notes if n.startswith(smart_defaults._REPLACED_SIZE_NOTES)]
+
+
 def test_the_reserve_setting_is_saved():
     assert config_bp._KEY_MAP["keep_in_reserve_pct"] == "KEEP_IN_RESERVE_PCT"

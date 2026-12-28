@@ -1212,6 +1212,21 @@ def api_smart_defaults():
 
 _FILL_TIERS = ("inner", "mid", "outer", "extreme")
 _BUY_PADDING_PCT = Decimal("2")
+# Notes from the earlier sizing passes, quoting sizes the final pass replaces.
+_REPLACED_SIZE_NOTES = (
+    "Sell offer sizes scaled",
+    "Topup buffer",
+    "Tiers: inner",
+    "CAT balance (",
+    "Buy ladder sizes scaled",
+    "Tier sizes scaled",
+    "F62 asymmetric sizing",
+    "F66 buy-side",
+    "F64 sell sizing",
+    "CAT topup budget capped",
+    "F65 sell-side",
+    "Sell sizes refitted",
+)
 # The value a new install starts with, so it says nothing about what the
 # operator is willing to hold.
 _UNSET_POSITION_LIMIT_XCH = Decimal("5")
@@ -1264,6 +1279,7 @@ def _put_balance_on_offer(
     result["coin_prep_buy_headroom_pct"] = float(_BUY_PADDING_PCT)
     result["position_limited"] = False
     average_sizes = []
+    kept_old_sizes = False
     for side in ("buy", "sell"):
         result[f"expected_share_{side}_pct"] = None
         counts = {
@@ -1290,6 +1306,7 @@ def _put_balance_on_offer(
                 min_edge_bps=Decimal(str(result["min_edge_bps"])),
             )
             if costs is None:
+                kept_old_sizes = True
                 continue
         fill = fill_side(
             balance=available[side],
@@ -1303,6 +1320,7 @@ def _put_balance_on_offer(
             min_offer_xch=min_offer_xch,
         )
         if fill is None:
+            kept_old_sizes = True
             messages.append(
                 f"The {side} side is too small to size around the reserve, so its "
                 "offers keep the smallest workable plan."
@@ -1331,11 +1349,8 @@ def _put_balance_on_offer(
             )
         if fill.limited_by == "position_limit":
             result["position_limited"] = True
-            messages.append(
-                f"Your position limit of {limit_xch:f} XCH is what stops the {side} "
-                f"side growing: {share:.0f}% of its balance would be on offer. "
-                "Raise the limit and run Smart Settings again to use more."
-            )
+    if average_sizes and not kept_old_sizes:
+        messages[:] = [m for m in messages if not m.startswith(_REPLACED_SIZE_NOTES)]
     if average_sizes:
         result["default_trade_xch"] = float(
             min(average_sizes).quantize(Decimal("0.0001"), ROUND_DOWN)
@@ -5194,6 +5209,7 @@ def _calculate_smart_defaults(
         print("[SMART_DEFAULTS] liquidity_mode=sell_only — zeroed buy-side fields")
 
     _position_limit = _chosen_position_limit(position_limit_xch)
+    result["position_limit_chosen"] = _position_limit is not None
     _put_balance_on_offer(
         result,
         messages,
