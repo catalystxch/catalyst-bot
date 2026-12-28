@@ -118,8 +118,13 @@ def test_wide_final_spread_does_not_strand_cat_in_topup():
     prepared = Decimal(str(_sell_prep_cat(plan)))
     topup = Decimal(str(plan["topup_pool_cat"]))
     spendable = cat_total - Decimal("201590")
-    # Ladder plus topup never exceed the spendable CAT ...
-    assert prepared + topup <= spendable
+    # Ladder plus topup never exceed the spendable CAT (the helper rounds each
+    # coin up to a whole token; real coins round to 0.001) ...
+    coins = sum(
+        (plan[f"sell_{t}_tier_count"] or 0) + (plan[f"sell_{t}_tier_spare_count"] or 0)
+        for t in ("inner", "mid", "outer", "extreme")
+    )
+    assert prepared + topup <= spendable + coins
     # ... and the ladder, not the topup coin, holds most of it.
     assert prepared > topup
     assert prepared >= spendable * Decimal("0.6")

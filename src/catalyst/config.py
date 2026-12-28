@@ -790,6 +790,9 @@ class Config:
         self.INVENTORY_ENABLED = _bool("INVENTORY_ENABLED", True)
         self.SKEW_INTENSITY = _decimal("SKEW_INTENSITY", "0.3")
         self.MAX_POSITION_XCH = _decimal("MAX_POSITION_XCH", "5.0")
+        # The limit Smart Settings last worked out itself. While the two match,
+        # the operator has not chosen a limit; 5 is what a new install has.
+        self.MAX_POSITION_AUTO_XCH = _decimal("MAX_POSITION_AUTO_XCH", "5.0")
 
         # ----- Dynamic Spreads (V2) -----
         # Default flipped from False → True on 2026-04-08: with this off,
@@ -1327,6 +1330,7 @@ class Config:
         "INVENTORY_ENABLED",
         "SKEW_INTENSITY",
         "MAX_POSITION_XCH",
+        "MAX_POSITION_AUTO_XCH",
         # Dynamic spreads
         "DYNAMIC_SPREAD_ENABLED",
         "BASE_SPREAD_BPS",

@@ -1226,10 +1226,10 @@ _REPLACED_SIZE_NOTES = (
     "CAT topup budget capped",
     "F65 sell-side",
     "Sell sizes refitted",
+    "Strategy:",
 )
-# The value a new install starts with, so it says nothing about what the
-# operator is willing to hold.
-_UNSET_POSITION_LIMIT_XCH = Decimal("5")
+# Sell coins are sized from a price that can slip before Coin Prep runs.
+_SELL_PRICE_ROOM_PCT = Decimal("5")
 
 
 def _decimal_or_none(value) -> Decimal | None:
@@ -1248,13 +1248,32 @@ def _keep_in_reserve_pct(requested) -> Decimal:
 
 
 def _chosen_position_limit(requested) -> Decimal | None:
-    """The operator's own position limit, or None if they never set one."""
+    """The operator's own position limit, or None if they never set one.
+
+    The page sends "auto" for a limit Smart Settings filled in itself.
+    """
+    if str(requested or "").strip().lower() == "auto":
+        return None
     limit = _decimal_or_none(requested)
     if limit is None:
         limit = _decimal_or_none(getattr(cfg, "MAX_POSITION_XCH", None))
-    if limit is None or limit <= 0 or limit == _UNSET_POSITION_LIMIT_XCH:
+        if limit == _decimal_or_none(getattr(cfg, "MAX_POSITION_AUTO_XCH", None)):
+            return None
+    return limit if limit is not None and limit > 0 else None
+
+
+def _position_limit_refusal(limit: Decimal | None, on_offer: Decimal, side: str):
+    """The error for a ladder that breaks the limit and cannot be shrunk."""
+    if limit is None or on_offer <= limit:
         return None
-    return limit
+    return {
+        "error": (
+            f"Your position limit of {limit.normalize():f} XCH is too low for this "
+            f"many {side} offers. Raise Max Position or ask for fewer offers, then "
+            "run Smart Settings again."
+        ),
+        "code": "POSITION_LIMIT_TOO_LOW",
+    }
 
 
 def _put_balance_on_offer(
@@ -1269,11 +1288,12 @@ def _put_balance_on_offer(
     reserve_pct: Decimal,
     limit_xch: Decimal | None,
     min_offer_xch: Decimal,
-) -> None:
+) -> dict | None:
     """Resize both ladders so only the reserve stays off the market.
 
     Keeps the counts, tier shape, spread and sell padding already chosen. A
-    side too small to resize keeps the sizes it has.
+    side too small to resize keeps the sizes it has, unless they break the
+    operator's position limit: then the error to answer with is returned.
     """
     result["keep_in_reserve_pct"] = float(reserve_pct)
     result["coin_prep_buy_headroom_pct"] = float(_BUY_PADDING_PCT)
@@ -1289,8 +1309,17 @@ def _put_balance_on_offer(
             t: Decimal(str(result.get(f"{side}_{t}_size_xch") or 0))
             for t in _FILL_TIERS
         }
+        plan = result.get("_capital_plan")
         if not int(result.get(f"max_active_{side}") or 0) or not any(counts.values()):
+            if side == "buy" and isinstance(plan, dict):
+                plan.update(
+                    trading_xch=0.0,
+                    trading_pct=0.0,
+                    topup_buffer_xch=float(result.get("topup_pool_xch") or 0),
+                )
             continue
+        old_on_offer = sum(weights[t] * counts[t] for t in _FILL_TIERS)
+        refusal = _position_limit_refusal(limit_xch, old_on_offer, side)
         costs = None
         padding = _BUY_PADDING_PCT
         fees = fees_xch
@@ -1306,6 +1335,8 @@ def _put_balance_on_offer(
                 min_edge_bps=Decimal(str(result["min_edge_bps"])),
             )
             if costs is None:
+                if refusal:
+                    return refusal
                 kept_old_sizes = True
                 continue
         fill = fill_side(
@@ -1318,8 +1349,11 @@ def _put_balance_on_offer(
             slot_costs=costs,
             limit_xch=limit_xch,
             min_offer_xch=min_offer_xch,
+            price_room_pct=_SELL_PRICE_ROOM_PCT if side == "sell" else Decimal("0"),
         )
         if fill is None:
+            if refusal:
+                return refusal
             kept_old_sizes = True
             messages.append(
                 f"The {side} side is too small to size around the reserve, so its "
@@ -1340,8 +1374,8 @@ def _put_balance_on_offer(
         result[f"expected_share_{side}_pct"] = share
         on_offer = sum(fill.sizes[t] * counts[t] for t in _FILL_TIERS)
         average_sizes.append(on_offer / sum(counts.values()))
-        if side == "buy" and isinstance(result.get("_capital_plan"), dict):
-            result["_capital_plan"].update(
+        if side == "buy" and isinstance(plan, dict):
+            plan.update(
                 trading_xch=float(round(on_offer, 4)),
                 trading_pct=share,
                 topup_buffer_xch=topup,
@@ -1360,6 +1394,7 @@ def _put_balance_on_offer(
             for side in ("buy", "sell")
             for tier in _FILL_TIERS
         )
+    return None
 
 
 def _independent_depth_decision(
@@ -5210,7 +5245,7 @@ def _calculate_smart_defaults(
 
     _position_limit = _chosen_position_limit(position_limit_xch)
     result["position_limit_chosen"] = _position_limit is not None
-    _put_balance_on_offer(
+    _limit_refusal = _put_balance_on_offer(
         result,
         messages,
         asset_id=asset_id,
@@ -5225,6 +5260,18 @@ def _calculate_smart_defaults(
         limit_xch=_position_limit,
         min_offer_xch=Decimal(str(_MIN_OFFER_XCH)),
     )
+    if _limit_refusal is not None:
+        return jsonify(_limit_refusal), 409
+    _asked_offers = int(target_offers or 0)
+    for _side in ("buy", "sell"):
+        _got = int(result.get(f"max_active_{_side}") or 0)
+        if 0 < _got < _asked_offers:
+            messages.append(
+                f"The plan has {_got} {_side} offers, fewer than the {_asked_offers} "
+                "you asked for, usually because one side of your wallet cannot fund "
+                "more. Each one is larger as a result, so check the sizes before "
+                "starting."
+            )
     if _position_limit is not None:
         # The operator chose how much they are willing to hold. The ladders
         # were sized to fit it, so it is never raised for them.

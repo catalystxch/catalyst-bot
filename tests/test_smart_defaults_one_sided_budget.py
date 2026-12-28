@@ -133,6 +133,8 @@ def _recommend(mode, *, xch_mojos, cat_mojos, sell_edge=None, **extra):
                 cat_name="TestCAT",
                 **extra,
             )
+    if isinstance(response, tuple):  # a refusal: (response, status)
+        return response[0].get_json(), response[1]
     assert response.status_code == 200
     return response.get_json()
 

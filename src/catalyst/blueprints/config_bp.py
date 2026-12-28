@@ -225,6 +225,7 @@ _KEY_MAP = {
     "inventory_enabled": "INVENTORY_ENABLED",
     "skew_intensity": "SKEW_INTENSITY",
     "max_position_xch": "MAX_POSITION_XCH",
+    "max_position_auto_xch": "MAX_POSITION_AUTO_XCH",
     "liquidity_mode": "LIQUIDITY_MODE",
     "tier_enabled": "TIER_ENABLED",
     "buy_ladder_reversed": "BUY_LADDER_REVERSED",

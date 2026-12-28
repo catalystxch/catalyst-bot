@@ -19,6 +19,7 @@ CAT = 1_482_000_000
 @pytest.fixture(autouse=True)
 def _default_limit(monkeypatch):
     monkeypatch.setattr(smart_defaults.cfg, "MAX_POSITION_XCH", D("5.0"))
+    monkeypatch.setattr(smart_defaults.cfg, "MAX_POSITION_AUTO_XCH", D("5.0"))
     monkeypatch.setattr(smart_defaults.cfg, "KEEP_IN_RESERVE_PCT", D("12"))
 
 
@@ -112,8 +113,43 @@ def test_the_saved_position_limit_is_used_when_the_page_sends_none(monkeypatch):
     assert _plan()["max_position_xch"] == 60
 
 
+@pytest.mark.parametrize("limit,offers", [("0.3", 50), ("1", 50), ("2", 100)])
+def test_a_limit_too_low_for_the_ladder_is_refused(limit, offers):
+    reply, status = _plan(position_limit_xch=limit, target_offers=offers)
+    assert status == 409
+    assert reply["code"] == "POSITION_LIMIT_TOO_LOW"
+    assert f"{limit} XCH" in reply["error"]
+
+
+def test_a_limit_of_five_is_kept_when_it_was_chosen():
+    plan = _plan(position_limit_xch="5", target_offers=10)
+    assert plan["max_position_xch"] == 5
+    assert _live_xch(plan, "buy") <= 5 and _live_xch(plan, "sell") <= 5
+
+
+def test_a_limit_smart_settings_picked_is_worked_out_again(monkeypatch):
+    monkeypatch.setattr(smart_defaults.cfg, "MAX_POSITION_XCH", D("60"))
+    monkeypatch.setattr(smart_defaults.cfg, "MAX_POSITION_AUTO_XCH", D("60"))
+    assert _plan()["max_position_xch"] > 80
+
+
+def test_sell_coins_leave_room_for_the_price_to_slip():
+    assert _prepared_cat(_plan()) <= D("1482000") * D("0.95")
+
+
+def test_fewer_offers_than_asked_for_is_explained():
+    plan = _recommend("two_sided", xch_mojos=XCH, cat_mojos=1_500_000, target_offers=50)
+    assert plan["max_active_buy"] < 50
+    notes = plan["_data_sources"]["messages"]
+    assert any("fewer than the 50 you asked for" in n for n in notes)
+
+
+def test_sell_only_reports_no_buy_ladder():
+    assert _plan("sell_only")["_capital_plan"]["trading_xch"] == 0
+
+
 def test_the_default_limit_counts_as_not_chosen():
-    plan = _plan(position_limit_xch="5")
+    plan = _plan(position_limit_xch="auto")
     assert plan["position_limited"] is False
     assert plan["max_position_xch"] > _live_xch(plan, "buy") > 80
 
@@ -141,4 +177,5 @@ def test_notes_do_not_quote_sizes_that_were_replaced():
 
 
 def test_the_reserve_setting_is_saved():
+    assert config_bp._KEY_MAP["max_position_auto_xch"] == "MAX_POSITION_AUTO_XCH"
     assert config_bp._KEY_MAP["keep_in_reserve_pct"] == "KEEP_IN_RESERVE_PCT"

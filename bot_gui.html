@@ -11563,7 +11563,7 @@
                                 </div>
                                 <div class="form-group" style="margin-bottom: 0;">
                                     <label style="font-size: 0.85em;">Max Position (XCH) <span class="cc-help">?<span class="cc-tooltip">Risk limit for net position. Inventory skew and the circuit breaker both rely on this. If it is too low, the bot can clamp or stop taking risk very quickly.</span></span></label>
-                                    <input type="number" id="configMaxPositionXch" value="5.0" step="0.1" min="0" oninput="checkRiskWarnings()">
+                                    <input type="number" id="configMaxPositionXch" value="5.0" step="0.1" min="0" oninput="window._autoPositionLimitXch = null; checkRiskWarnings()">
                                     <div id="maxPositionWarning" style="display: none; margin-top: 4px; padding: 4px 8px; border-radius: 4px; font-size: 0.82em;"></div>
                                 </div>
                             </div>
@@ -13882,6 +13882,7 @@
                         if (!blankFreshTemplates) {
                             const si = g('SKEW_INTENSITY'); if (si !== null) document.getElementById('configSkewIntensity').value = si;
                             const mp = g('MAX_POSITION_XCH'); if (mp !== null) document.getElementById('configMaxPositionXch').value = mp;
+                            window._autoPositionLimitXch = Number(g('MAX_POSITION_AUTO_XCH') ?? 5) || null;
                         }
 
                         // Liquidity mode — load before tier-related sections so
@@ -20286,7 +20287,10 @@
         }
 
         function keepInReserveSettings() {
-            const saved = { keep_in_reserve_pct: getKeepInReservePct() };
+            const saved = {
+                keep_in_reserve_pct: getKeepInReservePct(),
+                max_position_auto_xch: window._autoPositionLimitXch || 0,
+            };
             if (window._coinPrepBuyHeadroomPct != null) {
                 saved.coin_prep_buy_headroom_pct = window._coinPrepBuyHeadroomPct;
             }
@@ -20294,10 +20298,12 @@
         }
 
         // A limit Smart Settings filled in itself is not the operator's choice,
-        // so a second run must not treat it as a cap. 5 means "not chosen".
+        // so a second run must not treat it as a cap. Typing in the box clears
+        // the remembered value, which makes any number a choice.
+        window._autoPositionLimitXch = 5;
         function getChosenPositionLimitParam() {
             const limit = parseFloat(document.getElementById('configMaxPositionXch')?.value);
-            return !(limit > 0) || limit === window._autoPositionLimitXch ? 5 : limit;
+            return !(limit > 0) || limit === window._autoPositionLimitXch ? 'auto' : limit;
         }
 
         function smartSettingsShareText(data) {
@@ -20559,13 +20565,10 @@
                         _poolPctEl.value = String(_pctInt);
                     }
                     if (_poolStatus) {
-                        const pctLabel = data.topup_pool_pct != null
-                            ? (Number(data.topup_pool_pct) * 100).toFixed(0) + '% setting'
-                            : '';
                         _poolStatus.textContent =
                             `Topup budget ${Number(data.topup_pool_xch || 0).toFixed(4)} XCH / `
                             + `${Number(data.topup_pool_cat || 0).toLocaleString()} `
-                            + `${currentCAT?.name || 'tokens'} ${pctLabel ? '(' + pctLabel + ')' : ''}.`;
+                            + `${currentCAT?.name || 'tokens'}.`;
                     }
                 } catch (_e) { /* non-fatal */ }
 
@@ -35209,6 +35212,7 @@
                 ['XCH_RESERVE_PCT', String(getRememberedReservePct('xch') ?? '')],
                 ['CAT_RESERVE_PCT', String(getRememberedReservePct('cat') ?? '')],
                 ['KEEP_IN_RESERVE_PCT', String(getKeepInReservePct())],
+                ['MAX_POSITION_AUTO_XCH', String(window._autoPositionLimitXch || 0)],
                 ['', null],
                 ['# Auto-Requote', null],
                 ['AUTO_REQUOTE', document.getElementById('configAutoRequote')?.checked ? 'true' : 'false'],

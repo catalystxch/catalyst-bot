@@ -90,6 +90,16 @@ def _sell_edge(asset_id: str) -> Optional[Decimal]:
         )
     except (ArithmeticError, KeyError, TypeError, ValueError):
         return None
+    except sqlite3.Error as exc:
+        # The midpoint only makes sell coins a little larger than they need to
+        # be. A failed lookup must not take the status page or Coin Prep down.
+        slog(
+            "COIN_SIZING",
+            "Could not read the saved market price; sizing from the midpoint",
+            {"error": str(exc)},
+            level="warning",
+        )
+        return None
     return edges[1] if edges else None
 
 
@@ -160,16 +170,6 @@ def current_sell_sizing_mid(asset_id: str, mid) -> Optional[Decimal]:
                 tier_counts=tier_counts,
             )
     except (ArithmeticError, KeyError, TypeError, ValueError):
-        return fallback
-    except sqlite3.Error as exc:
-        # The midpoint only makes sell coins a little larger than they need to
-        # be. A failed lookup must not take the status page or Coin Prep down.
-        slog(
-            "COIN_SIZING",
-            "Could not read the saved market price; sizing from the midpoint",
-            {"error": str(exc)},
-            level="warning",
-        )
         return fallback
     return _positive(price) or fallback
 
