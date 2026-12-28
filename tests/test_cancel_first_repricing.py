@@ -6,6 +6,7 @@ every offer at its old price, so most of the balance had to be kept as spares.
 
 from __future__ import annotations
 
+import importlib
 from decimal import Decimal as D
 from types import SimpleNamespace
 
@@ -16,10 +17,14 @@ import database
 import mutation_gate
 import offer_manager
 from cancel_outcomes import CANCEL_CONFIRMED, CANCEL_FAILED, CANCEL_UNKNOWN
-from reaction_strategy import classify_drift
 from test_requote_whole_ladder import TIERS, loop, _cycle as _whole_ladder_cycle  # noqa: F401 - fixture
 
 ASSET = "cd" * 32
+
+
+def _reaction():
+    """The copy the bot uses now: other test files reload the module."""
+    return importlib.import_module("reaction_strategy")
 
 
 def _coin(tier, *, designation="tier_spare", purpose="replacement"):
@@ -482,7 +487,7 @@ def test_a_whole_side_is_repriced_with_no_spares_five_at_a_time(
         for n, tier in enumerate(TIERS)
     ]
     side.get_position_guard_pause = lambda: {}
-    side.should_requote_graduated = lambda _side, now, last: classify_drift(
+    side.should_requote_graduated = lambda _side, now, last: _reaction().classify_drift(
         abs(now - last) / last
     )
     ready.offer_manager = side
