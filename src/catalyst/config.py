@@ -604,6 +604,10 @@ class Config:
         # the rest to subsequent cycles. This prevents costly full-ladder
         # rebuilds from a single price move.
         self.CYCLE_MAX_CANCELS = _int("CYCLE_MAX_CANCELS", 6)
+        # When no spare coin fits an offer that needs a new price, cancel it
+        # first and repost it (at most 5 per side at once). Off: such offers
+        # keep their old price until a spare coin is free.
+        self.REPRICE_CANCEL_FIRST = _bool("REPRICE_CANCEL_FIRST", True)
         # CYCLE_MAX_CREATES removed 2026-04-17 (F77) — was never read by any
         # trading code. The equivalent clamping happens via MAX_POSTS_PER_LOOP
         # and the per-side slot limits (MAX_ACTIVE_BUY/SELL_OFFERS).

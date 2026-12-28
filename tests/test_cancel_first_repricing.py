@@ -1,0 +1,249 @@
+"""Repricing must keep going when no spare coin fits: cancel first, repost.
+
+Before this, a side with no spare coin logged ``requote_no_spares`` and left
+every offer at its old price, so most of the balance had to be kept as spares.
+"""
+
+from __future__ import annotations
+
+from decimal import Decimal as D
+
+import pytest
+
+import database
+import mutation_gate
+import offer_manager
+from cancel_outcomes import CANCEL_CONFIRMED, CANCEL_FAILED, CANCEL_UNKNOWN
+
+ASSET = "cd" * 32
+
+
+def _coin(tier, *, designation="tier_spare", purpose="replacement"):
+    return {
+        "coin_id": f"0x{tier}",
+        "designation": designation,
+        "assigned_tier": tier,
+        "purpose": purpose,
+    }
+
+
+@pytest.fixture
+def side(monkeypatch):
+    """A manager with eight inner sells and no spare coins."""
+    for key, value in {
+        "CAT_ASSET_ID": ASSET,
+        "REPRICE_CANCEL_FIRST": True,
+        "BUY_LADDER_REVERSED": True,
+        "THIN_MARKET_MODE": False,
+        "MAX_ACTIVE_BUY_OFFERS": 50,
+        "MAX_ACTIVE_SELL_OFFERS": 50,
+        "COIN_IDS_ENABLED": True,
+    }.items():
+        monkeypatch.setattr(offer_manager.cfg, key, value, raising=False)
+
+    m = offer_manager.OfferManager()
+    m.offers = [
+        {"trade_id": f"t{n}", "tier": "inner", "price_xch": "1", "created_at": str(n)}
+        for n in range(8)
+    ]
+    m.coins = []
+    m.cancelled = []
+    m.staged_slots = []
+    m.outcome = CANCEL_CONFIRMED
+    monkeypatch.setattr(offer_manager, "get_open_offers", lambda **_k: list(m.offers))
+    monkeypatch.setattr(database, "get_free_coins", lambda _w: list(m.coins))
+    monkeypatch.setattr(offer_manager, "log_event", lambda *a, **k: None)
+    m._advance_pending_refresh_lineage = lambda *_a: None
+    m._sort_open_offers_for_requote = lambda offers, *_a, **_k: list(offers)
+    m._drop_close_gap_slots_at_target = lambda parents, *_a: (parents, 0)
+
+    def parents(offers, _side):
+        return (
+            {
+                f"i-{o['trade_id']}": (
+                    o,
+                    {
+                        "intent_id": f"i-{o['trade_id']}",
+                        "slot_key": f"ladder:{ASSET}:sell:{o['trade_id'][1:]}",
+                        "generation": 0,
+                    },
+                    int(o["trade_id"][1:]),
+                )
+                for o in offers
+            },
+            None,
+        )
+
+    m._collect_staged_refresh_parents = parents
+
+    def cancel(ids, reason="", **_k):
+        m.cancelled.append((list(ids), reason))
+        return {
+            tid: {
+                "success": m.outcome == CANCEL_CONFIRMED,
+                "outcome": m.outcome,
+            }
+            for tid in ids
+        }
+
+    m.cancel_offers = cancel
+
+    def create(_price, _side, *, slot_sequence, **_k):
+        m.staged_slots.extend(slot_sequence)
+        return [{"trade_id": f"new{s}", "slot": s} for s in slot_sequence]
+
+    m.create_ladder = create
+    return m
+
+
+def _requote(m, **kwargs):
+    kwargs.setdefault("cancel_first_allowed", True)
+    return m.requote_side("sell", D("1.1"), **kwargs)
+
+
+# --- matching spares by size ------------------------------------------------
+
+
+def test_only_usable_trading_coins_count_as_spares(side):
+    side.coins = [
+        _coin("inner"),
+        _coin("inner", designation="tier_active"),
+        _coin("mid"),
+        _coin("fee"),
+        _coin("sniper"),
+        _coin("none"),
+        _coin("inner", designation="reserve"),
+        _coin("inner", purpose=None),
+    ]
+    assert side._spare_coins_by_tier("sell") == {"inner": 2, "mid": 1}
+
+
+def test_a_buy_is_matched_to_the_coin_size_it_really_spends(side):
+    parents, _ = side._collect_staged_refresh_parents(side.offers[:1], "buy")
+
+    funded, unfunded = side._split_by_matching_spare(parents, "buy", {"extreme": 1})
+    assert (len(funded), len(unfunded)) == (1, 0)
+    funded, unfunded = side._split_by_matching_spare(parents, "buy", {"inner": 1})
+    assert (len(funded), len(unfunded)) == (0, 1)
+
+
+# --- cancelling first -------------------------------------------------------
+
+
+def test_no_spare_cancels_at_most_five_most_at_risk_first(side):
+    result = _requote(side)
+
+    assert side.cancelled == [(["t0", "t1", "t2", "t3", "t4"], "reprice_cancel_first")]
+    assert side.staged_slots == []
+    assert result["cancel_first_count"] == 5
+    assert result["refresh_paused"] is True
+    assert result["leftover_trade_ids"] == [f"t{n}" for n in range(8)]
+    assert side.reprice_slots("sell") == {0, 1, 2, 3, 4}
+
+
+def test_a_spare_of_the_wrong_size_does_not_leave_the_offer_stale(side):
+    side.coins = [_coin("extreme")]
+    _requote(side)
+
+    assert side.staged_slots == []
+    assert len(side.cancelled[0][0]) == 5
+
+
+def test_a_matching_spare_is_used_and_the_rest_are_cancelled(side):
+    side.coins = [_coin("inner")]
+    result = _requote(side)
+
+    assert side.staged_slots == [0]
+    assert side.cancelled[0][0] == ["t1", "t2", "t3", "t4", "t5"]
+    assert len(result["offers"]) == 1
+    assert result["cancel_first_count"] == 5
+
+
+def test_the_next_batch_waits_until_the_slots_are_filled(side):
+    _requote(side)
+    side.offers = side.offers[5:]
+    result = _requote(side)
+
+    assert len(side.cancelled) == 1
+    assert result["refresh_paused"] is True
+
+    for slot in range(5):
+        side._forget_reprice_slot("sell", slot)
+    _requote(side)
+    assert side.cancelled[1][0] == ["t5", "t6", "t7"]
+
+
+def test_an_offer_already_being_cancelled_is_not_cancelled_again(side):
+    side.offers[0]["lifecycle_state"] = "cancel_sent"
+    _requote(side)
+
+    assert side.cancelled[0][0] == ["t1", "t2", "t3", "t4", "t5"]
+
+
+@pytest.mark.parametrize("why", ["setting_off", "not_allowed"])
+def test_switched_off_it_behaves_exactly_as_before(side, monkeypatch, why):
+    if why == "setting_off":
+        monkeypatch.setattr(offer_manager.cfg, "REPRICE_CANCEL_FIRST", False)
+    result = _requote(side, cancel_first_allowed=why == "setting_off")
+
+    assert side.cancelled == []
+    assert result == {
+        "offers": [],
+        "fully_replaced": False,
+        "replaced_count": 0,
+        "target_count": 8,
+        "original_target_count": 8,
+        "pending_cancel_count": 0,
+        "failed_cancel_count": 0,
+        "tier_filter_drained": False,
+    }
+
+
+def test_nothing_is_cancelled_when_the_spares_cannot_be_read(side, monkeypatch):
+    def broken(_wallet):
+        raise RuntimeError("locked")
+
+    monkeypatch.setattr(database, "get_free_coins", broken)
+    _requote(side)
+
+    assert side._spare_coins_by_tier("sell") is None
+    assert side.cancelled == []
+
+
+@pytest.mark.parametrize("outcome,down", [(CANCEL_FAILED, 0), (CANCEL_UNKNOWN, 5)])
+def test_only_a_cancel_that_may_have_landed_counts_as_down(side, outcome, down):
+    side.outcome = outcome
+    result = _requote(side)
+
+    assert len(side.reprice_slots("sell")) == down
+    assert result["cancel_first_count"] == down
+
+
+def test_a_refused_cancel_leaves_everything_up(side):
+    def refuse(*_a, **_k):
+        raise mutation_gate.MutationBlocked("UNRESOLVED_OPERATIONS")
+
+    side.cancel_offers = refuse
+    result = _requote(side)
+
+    assert side.reprice_slots("sell") == set()
+    assert result["cancel_first_count"] == 0
+    assert result["refresh_paused"] is True
+
+
+def test_an_offer_whose_cancel_did_not_take_is_tried_again(side):
+    _requote(side)
+    _requote(side)  # all eight are still plainly open
+
+    assert [ids for ids, _reason in side.cancelled] == [
+        ["t0", "t1", "t2", "t3", "t4"],
+        ["t0", "t1", "t2", "t3", "t4"],
+    ]
+
+
+def test_a_slot_does_not_block_later_batches_for_ever(side, monkeypatch):
+    _requote(side)
+    later = offer_manager.time.time() + 1801
+    monkeypatch.setattr(offer_manager.time, "time", lambda: later)
+
+    assert side.reprice_slots("sell") == set()

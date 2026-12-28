@@ -483,6 +483,13 @@ def _wallet_mutation_count(result) -> int:
     return result if type(result) is int and result >= 0 else 0
 
 
+# Repricing with no fitting spare takes the old offer down before the new one
+# goes up. These bound how much of a side is missing, and for how long an
+# unfilled slot may hold back the next batch.
+CANCEL_FIRST_MAX_DOWN = 5
+CANCEL_FIRST_SLOT_TTL_SECS = 1800
+
+
 def _has_authoritative_coin_purpose(coin: dict) -> bool:
     """Return whether a tracked coin is bound to one exact policy purpose."""
 
@@ -1107,6 +1114,8 @@ class OfferManager:
         self._slot_fail_counts: Dict[str, int] = {}
         # Set of f"{side}_{slot}" keys that are currently suspended
         self._suspended_slots: set = set()
+        # side -> {slot: (trade_id, taken_down_at)} for cancel-first repricing
+        self._reprice_slots: Dict[str, Dict[int, tuple]] = {}
         self._slot_suspend_threshold: int = 3  # consecutive failures before suspension
         # Per-slot warn cooldown: only emit slot_suspended log once every 10 min
         # per slot to prevent repeated log entries when the suspend/unsuspend
@@ -5746,6 +5755,7 @@ class OfferManager:
 
             self._offer_details_cache[trade_id] = offer_detail
             self._recently_created[trade_id] = time.time()
+            self._forget_reprice_slot(side, slot)
             created.append(offer_detail)
 
         return created
@@ -6210,6 +6220,136 @@ class OfferManager:
             ),
         )
 
+    # -------------------------------------------------------------------
+    # Cancel-first repricing (no spare coin fits)
+    # -------------------------------------------------------------------
+
+    @staticmethod
+    def _spare_coins_by_tier(side: str) -> Optional[Dict[str, int]]:
+        """Count free trading coins by coin size, or None if unreadable."""
+        try:
+            free = database.get_free_coins("cat" if side == "sell" else "xch")
+        except Exception as exc:
+            log_event(
+                "warning",
+                "requote_spare_query_blocked",
+                f"Requote {side}: durable spare query failed closed: {exc}",
+            )
+            return None
+        counts: Dict[str, int] = {}
+        for coin in free:
+            tier = str(coin.get("assigned_tier") or "none").lower()
+            if (
+                coin.get("designation") in ("tier_spare", "tier_active")
+                and tier in ("inner", "mid", "outer", "extreme")
+                and _has_authoritative_coin_purpose(coin)
+            ):
+                counts[tier] = counts.get(tier, 0) + 1
+        return counts
+
+    @staticmethod
+    def _split_by_matching_spare(
+        parents: Dict[str, tuple], side: str, spares: Dict[str, int]
+    ) -> tuple[Dict[str, tuple], Dict[str, tuple]]:
+        """Split a batch into offers a spare fits and offers none fits."""
+        from coin_manager import coin_size_tier_for_slot_position
+
+        left = dict(spares)
+        funded: Dict[str, tuple] = {}
+        unfunded: Dict[str, tuple] = {}
+        for intent_id, entry in parents.items():
+            size = coin_size_tier_for_slot_position(
+                str(entry[0].get("tier") or "mid").lower(), side=side
+            )
+            if left.get(size, 0) > 0:
+                left[size] -= 1
+                funded[intent_id] = entry
+            else:
+                unfunded[intent_id] = entry
+        return funded, unfunded
+
+    def reprice_slots(self, side: str) -> set:
+        """Slots taken down for a new price that are not filled again yet."""
+        cutoff = time.time() - CANCEL_FIRST_SLOT_TTL_SECS
+        with self._lock:
+            down = self.__dict__.setdefault("_reprice_slots", {}).get(side) or {}
+            for slot in [s for s, (_tid, at) in down.items() if at < cutoff]:
+                del down[slot]
+            return set(down)
+
+    def _forget_reprice_slot(self, side: str, slot: int) -> None:
+        with self._lock:
+            slots = self.__dict__.setdefault("_reprice_slots", {})
+            slots.get(side, {}).pop(slot, None)
+
+    def _forget_uncancelled_reprice_slots(self, side: str, offers: List[Dict]) -> None:
+        """Drop slots whose offer is still up because its cancel did not take."""
+        if not self.__dict__.get("_reprice_slots", {}).get(side):
+            return
+        still_up = {
+            str(offer.get("trade_id"))
+            for offer in offers
+            if offer.get("lifecycle_state") not in ("cancel_requested", "cancel_sent")
+        }
+        with self._lock:
+            slots = self.__dict__.setdefault("_reprice_slots", {})
+            down = slots.get(side) or {}
+            for slot in [s for s, (tid, _at) in down.items() if tid in still_up]:
+                del down[slot]
+
+    def _cancel_first_reprice(self, side: str, unfunded: Dict[str, tuple]) -> tuple:
+        """Take down up to five offers so the refill can repost them.
+
+        Returns ``(taken_down, waiting)``. ``waiting`` means nothing was tried
+        because earlier slots are still empty or another cancel is unproven.
+        """
+        if self.reprice_slots(side):
+            return 0, True
+        batch = [
+            (str(offer.get("trade_id")), slot)
+            for offer, _parent, slot in unfunded.values()
+            if offer.get("lifecycle_state") not in ("cancel_requested", "cancel_sent")
+        ][:CANCEL_FIRST_MAX_DOWN]
+        if not batch or getattr(self, "_stop_requested", False):
+            return 0, True
+        log_event(
+            "info",
+            "requote_cancel_first",
+            f"Requote {side}: no spare coin fits {len(unfunded)} offer(s); "
+            f"cancelling {len(batch)} now and reposting them at the new price",
+            data={"side": side, "slots": [slot for _tid, slot in batch]},
+        )
+        try:
+            results = self.cancel_offers(
+                [trade_id for trade_id, _slot in batch],
+                reason="reprice_cancel_first",
+                skip_confirmation=True,
+            )
+        except mutation_gate.MutationBlocked as exc:
+            log_event(
+                "info",
+                "requote_cancel_first_deferred",
+                f"Requote {side}: cancel deferred by the safety gate: "
+                + mutation_gate.describe_reason(exc.reason_code),
+                data={"side": side, "reason_code": exc.reason_code},
+            )
+            return 0, True
+        now = time.time()
+        taken = {}
+        for trade_id, slot in batch:
+            result = (results or {}).get(trade_id)
+            # An unknown outcome may still land, so it counts as down.
+            if result and (
+                result.get("success") or result.get("outcome") != CANCEL_FAILED
+            ):
+                taken[slot] = (trade_id, now)
+        with self._lock:
+            slots = self.__dict__.setdefault("_reprice_slots", {})
+            slots.setdefault(side, {}).update(taken)
+            if taken:
+                self._last_requote_time[side] = now
+        return len(taken), False
+
     def requote_side(
         self,
         side: str,
@@ -6226,6 +6366,7 @@ class OfferManager:
         market_confidence: Any = None,
         leftover_trade_ids: set = None,
         leftovers_only: bool = False,
+        cancel_first_allowed: bool = False,
     ) -> List[Dict]:
         """Single-pass requote: cancel old offers, then create replacements.
 
@@ -6245,6 +6386,9 @@ class OfferManager:
             leftover_trade_ids: Offers an earlier capped pass still owes a new
                            price. They are in scope whatever their tier.
             leftovers_only: Target nothing except ``leftover_trade_ids``.
+            cancel_first_allowed: Offers no spare coin fits may be cancelled
+                           now and reposted by the refill. The caller vouches
+                           that new offers on this side are allowed.
 
         Returns dict with offers, fully_replaced, replaced_count, target_count.
         ``leftover_trade_ids``, when present, lists every offer this pass had
@@ -6294,6 +6438,7 @@ class OfferManager:
                     "tier_filter_drained": False,
                     "refresh_paused": True,
                 }
+            self._forget_uncancelled_reprice_slots(side, open_offers)
             # Wallet omission is diagnostic only.  Durable nonterminal rows remain
             # capacity-owning until Task 9 commits exact terminal proof.
             # Sort most-at-risk first so cancels prioritise the stale-est offers.
@@ -6548,6 +6693,31 @@ class OfferManager:
                         "leftover_trade_ids": scope_trade_ids,
                     }
 
+            # ── No spare fits: take the offer down first ──
+            unfunded = {}
+            if cancel_first_allowed and getattr(cfg, "REPRICE_CANCEL_FIRST", True):
+                spares_by_tier = self._spare_coins_by_tier(side)
+                if spares_by_tier is not None:
+                    funded, unfunded = self._split_by_matching_spare(
+                        refresh_by_parent, side, spares_by_tier
+                    )
+                    if not funded:
+                        taken, waiting = self._cancel_first_reprice(side, unfunded)
+                        return {
+                            "offers": [],
+                            "fully_replaced": False,
+                            "replaced_count": 0,
+                            "target_count": target_count,
+                            "original_target_count": original_target_count,
+                            "pending_cancel_count": taken,
+                            "failed_cancel_count": 0,
+                            "tier_filter_drained": False,
+                            "cancel_first_count": taken,
+                            "refresh_paused": waiting or taken > 0,
+                            "leftover_trade_ids": scope_trade_ids,
+                        }
+                    refresh_by_parent = funded
+
             # ── Count spare coins ──
             # Use DB coin tracking (which knows tier designations) rather than the
             # raw wallet RPC so that fee/sniper/reserve coins are not counted as
@@ -6679,8 +6849,12 @@ class OfferManager:
             if new_offers:
                 with self._lock:
                     self._last_requote_time[side] = time.time()
+            taken_down = (
+                self._cancel_first_reprice(side, unfunded)[0] if unfunded else 0
+            )
             return {
                 "offers": new_offers,
+                "cancel_first_count": taken_down,
                 "fully_replaced": False,
                 "replaced_count": len(new_offers),
                 "target_count": target_count,
