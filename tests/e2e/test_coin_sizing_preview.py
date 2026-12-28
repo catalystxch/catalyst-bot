@@ -100,6 +100,74 @@ def test_readiness_check_judges_coins_by_the_price_they_were_made_for(
     assert Decimal(query[cat]) == pytest.approx(expected, abs=Decimal("0.001"))
 
 
+@pytest.mark.parametrize("prepared", [None, "0.0001", "0.000145", "0.0002"])
+def test_a_plan_that_fits_the_wallet_is_not_called_too_low(app, prepared):
+    """Cost new coins at today's price, whatever price the old ones were made at.
+
+    The first Coin Prep after an update has no recorded price at all.
+    """
+    query = app.evaluate(
+        """async (prepared) => {
+            bot_state = {pricing: {mid: 0.0001045, sell_sizing_mid: '%s',
+                prepared_sell_sizing_mid: prepared},
+                balances: {xch: {total: 118.797}, cat: {total: 1482692.123}}};
+            window._coinPrepBuyHeadroomPct = 2;
+            getWalletBalance = side => side === 'cat' ? 1482692.123 : 118.797;
+            let url = '';
+            apiFetch = async u => { if (String(u).includes('coin-prep')) url = url || String(u);
+                throw new Error('stop'); };
+            const config = {tier_enabled: true, liquidity_mode: 'two_sided',
+                default_trade_xch: 2.082, max_active_buy: 50, max_active_sell: 50,
+                coin_prep_headroom_pct: 15, coin_prep_multiplier: 1,
+                spread_bps: 2350, min_edge_bps: 940, topup_pool_cat: 74155.795};
+            const buy = {inner: 1.0718, mid: 2.0097, outer: 2.6796, extreme: 3.2155};
+            const sell = {inner: 4.9925, mid: 4.1602, outer: 3.1201, extreme: 1.6641};
+            const count = {inner: 15, mid: 15, outer: 12, extreme: 8};
+            for (const t of Object.keys(buy)) {
+                config[`buy_${t}_size_xch`] = buy[t];
+                config[`sell_${t}_size_xch`] = config[`${t}_size_xch`] = sell[t];
+                for (const side of ['buy', 'sell']) {
+                    config[`${side}_${t}_tier_count`] = count[t];
+                    config[`${side}_${t}_tier_spare_count`] = 1;
+                }
+            }
+            await checkIfCoinPrepNeeded(config);
+            return Object.fromEntries(new URL(url, 'http://x').searchParams);
+        }"""
+        % SELL_MID,
+        prepared,
+    )
+    tiers = ("inner", "mid", "outer", "extreme")
+    needed = sum(
+        Decimal(query[f"new_{t}_cat"]) * int(query[f"{t}_cat_count"]) for t in tiers
+    )
+    assert needed > Decimal("1300000")
+    topup = Decimal(query.get("topup_pool_cat", "0"))
+    assert needed + topup <= Decimal("1482692.123")
+    # Good existing coins must not be called too low either.
+    existing = sum(
+        Decimal(query[f"{t}_cat"]) * int(query[f"{t}_cat_count"]) for t in tiers
+    )
+    if existing <= Decimal("1482692.123"):
+        assert existing + topup <= Decimal("1482692.123")
+
+
+def test_flat_readiness_check_also_sends_the_size_of_new_coins(app):
+    query = app.evaluate(
+        """async () => {
+            bot_state = {pricing: {mid: 0.0001045, sell_sizing_mid: '0.0002'}, balances: {}};
+            let url = '';
+            apiFetch = async u => { if (String(u).includes('coin-prep')) url = url || String(u);
+                throw new Error('stop'); };
+            await checkIfCoinPrepNeeded({tier_enabled: false, liquidity_mode: 'two_sided',
+                default_trade_xch: 2, max_active_buy: 5, max_active_sell: 5,
+                coin_prep_headroom_pct: 15});
+            return Object.fromEntries(new URL(url, 'http://x').searchParams);
+        }"""
+    )
+    assert Decimal(query["new_prepared_cat_size"]) == Decimal("11500")
+
+
 @pytest.mark.parametrize("fresh_start", [False, True])
 def test_buy_padding_is_loaded_with_the_settings(app, fresh_start):
     app.evaluate(

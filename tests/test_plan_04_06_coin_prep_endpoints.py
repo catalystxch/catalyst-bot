@@ -998,6 +998,78 @@ class TestCoinPrepVerify(_FlaskBase):
         ):
             self.assertIn(key, body)
 
+    def _verify_with_tokens(self, query, *, tokens, coins=(), drift=()):
+        balance = {
+            "wallet_balance": {
+                "confirmed_wallet_balance": tokens,
+                "spendable_balance": tokens,
+            }
+        }
+        records = {
+            "success": True,
+            "records": [{"coin": {"amount": amount}} for amount in coins],
+        }
+        with (
+            patch("wallet.get_spendable_coins_rpc", return_value=records),
+            patch("wallet.get_wallet_balance", return_value=balance),
+            patch("wallet.WALLET_ID_XCH", 1),
+            patch.object(
+                coin_prep_blueprint,
+                "_tier_size_drift_findings",
+                return_value=list(drift),
+            ),
+        ):
+            resp = self._get(
+                "/api/coin-prep/verify?" + query, environ_base=self._LOOPBACK
+            )
+        return resp.get_json()
+
+    def test_balance_check_costs_new_coins_at_the_size_they_will_be_made(self):
+        """Old coins are judged at 15 tokens, but new ones will only take 10."""
+        body = self._verify_with_tokens(
+            "tier_enabled=true&inner_cat=15&new_inner_cat=10&inner_cat_count=2",
+            tokens=20_000,
+        )
+        self.assertFalse(body["all_sufficient"])
+        self.assertEqual(body["cat_needed_mojos"], 20_000)
+        self.assertTrue(body["balance_sufficient"])
+
+    def test_balance_check_still_refuses_new_coins_the_wallet_cannot_cover(self):
+        body = self._verify_with_tokens(
+            "tier_enabled=true&inner_cat=5&new_inner_cat=10&inner_cat_count=2",
+            tokens=19_999,
+        )
+        self.assertFalse(body["balance_sufficient"])
+        self.assertEqual(body["balance_warnings"], ["cat_balance_too_low"])
+
+    def test_good_coins_stay_ready_when_new_ones_would_cost_more(self):
+        body = self._verify_with_tokens(
+            "tier_enabled=true&inner_cat=5&new_inner_cat=10&inner_cat_count=2",
+            tokens=10_000,
+            coins=(5_000, 5_000),
+        )
+        self.assertTrue(body["all_sufficient"])
+        self.assertTrue(body["balance_sufficient"])
+
+    def test_drifted_coins_are_costed_as_new_ones(self):
+        drift = [{"side": "cat", "tier": "inner", "ratio": "0.4", "coin_count": 2}]
+        body = self._verify_with_tokens(
+            "tier_enabled=true&inner_cat=5&new_inner_cat=10&inner_cat_count=2",
+            tokens=10_000,
+            coins=(5_000, 5_000),
+            drift=drift,
+        )
+        self.assertFalse(body["all_sufficient"])
+        self.assertFalse(body["balance_sufficient"])
+
+    def test_flat_balance_check_costs_new_coins_at_the_size_they_will_be_made(self):
+        body = self._verify_with_tokens(
+            "tier_enabled=false&prepared_cat_size=15&new_prepared_cat_size=10&max_sell=2",
+            tokens=20_000,
+        )
+        self.assertFalse(body["all_sufficient"])
+        self.assertTrue(body["balance_sufficient"])
+
     def test_flat_mode_balance_check_funds_both_side_requote_pools(self):
         six_xch = {
             "wallet_balance": {

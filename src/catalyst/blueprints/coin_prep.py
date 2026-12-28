@@ -2346,6 +2346,12 @@ def api_coin_prep_verify(_args=None):
 
                 xch_mojos = int(xch_amount * Decimal(10**12))
                 cat_mojos = int(cat_amount * Decimal(10**cat_decimals))
+                # Existing coins are judged at the price they were made for.
+                # New ones are made at today's, so that is what they cost.
+                new_cat_amount = _safe_non_negative_decimal(
+                    args.get(f"new_{tier}_cat", "0")
+                )
+                new_cat_mojos = int(new_cat_amount * Decimal(10**cat_decimals))
                 tier_specs[tier] = {
                     "xch_size": float(xch_amount),
                     "cat_size": float(cat_amount),
@@ -2354,6 +2360,7 @@ def api_coin_prep_verify(_args=None):
                     "cat_needed": cat_needed,
                     "xch_mojos": xch_mojos,
                     "cat_mojos": cat_mojos,
+                    "new_cat_mojos": new_cat_mojos or cat_mojos,
                     "xch_only": is_xch_only_tier,
                 }
                 if xch_mojos > 0 and xch_needed > 0:
@@ -2427,8 +2434,18 @@ def api_coin_prep_verify(_args=None):
                     "sufficient": sufficient,
                 }
 
+            tier_drift = []
+            if bootstrap_context is None:
+                try:
+                    tier_drift = _tier_size_drift_findings()
+                except Exception:
+                    tier_drift = []
+            if tier_drift:
+                all_sufficient = False
+
             # --- Balance sufficiency check ---
             # Calculate total XCH and CAT needed if coin prep were to run
+            cat_cost_key = "cat_mojos" if all_sufficient else "new_cat_mojos"
             total_xch_needed_mojos = 0
             total_cat_needed_mojos = 0
             for tier in tiers:
@@ -2440,7 +2457,7 @@ def api_coin_prep_verify(_args=None):
                     and tier != "fees"
                     and spec["cat_mojos"] > 0
                 ):
-                    total_cat_needed_mojos += spec["cat_mojos"] * spec["cat_needed"]
+                    total_cat_needed_mojos += spec[cat_cost_key] * spec["cat_needed"]
 
             if liquidity_mode != "sell_only":
                 total_xch_needed_mojos += topup_pool_xch_mojos
@@ -2456,15 +2473,6 @@ def api_coin_prep_verify(_args=None):
                 total_xch_needed_mojos,
                 total_cat_needed_mojos,
             )
-
-            tier_drift = []
-            if bootstrap_context is None:
-                try:
-                    tier_drift = _tier_size_drift_findings()
-                except Exception:
-                    tier_drift = []
-            if tier_drift:
-                all_sufficient = False
 
             response = {
                 "success": True,
@@ -2526,7 +2534,18 @@ def api_coin_prep_verify(_args=None):
             xch_needed_count = combined_count if max_buy > 0 else 0
             cat_needed_count = combined_count if max_sell > 0 else 0
             total_xch_needed_mojos = xch_mojos * xch_needed_count
-            total_cat_needed_mojos = cat_mojos * cat_needed_count
+            all_sufficient = (
+                xch_right_size >= xch_needed_count
+                and cat_right_size >= cat_needed_count
+            )
+            new_cat_size = _safe_non_negative_decimal(
+                args.get("new_prepared_cat_size", "0")
+            )
+            new_cat_mojos = int(new_cat_size * Decimal(10**cat_decimals))
+            cat_cost_mojos = (
+                cat_mojos if all_sufficient else (new_cat_mojos or cat_mojos)
+            )
+            total_cat_needed_mojos = cat_cost_mojos * cat_needed_count
             if max_buy > 0:
                 total_xch_needed_mojos += topup_pool_xch_mojos
             if max_sell > 0:
@@ -2551,10 +2570,7 @@ def api_coin_prep_verify(_args=None):
                 "cat_coins_right_size": _safe_non_negative_int(cat_right_size),
                 "xch_needed": _safe_non_negative_int(xch_needed_count),
                 "cat_needed": _safe_non_negative_int(cat_needed_count),
-                "all_sufficient": (
-                    xch_right_size >= xch_needed_count
-                    and cat_right_size >= cat_needed_count
-                ),
+                "all_sufficient": all_sufficient,
                 "xch_total": _safe_non_negative_int(len(xch_coins)),
                 "cat_total": _safe_non_negative_int(len(cat_coins)),
                 "xch_balance_mojos": _safe_non_negative_int(xch_balance_mojos),
