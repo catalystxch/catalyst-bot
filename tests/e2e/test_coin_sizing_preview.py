@@ -152,6 +152,47 @@ def test_a_plan_that_fits_the_wallet_is_not_called_too_low(app, prepared):
         assert existing + topup <= Decimal("1482692.123")
 
 
+@pytest.mark.parametrize(
+    "stale,xch_short,cat_short,title",
+    [
+        (True, False, True, "Sell Price Out Of Date"),
+        (False, False, True, "Insufficient Balance"),
+        (True, True, True, "Insufficient Balance"),
+        (True, True, False, "Insufficient Balance"),
+    ],
+)
+def test_an_out_of_date_sell_price_is_not_called_a_low_balance(
+    app, stale, xch_short, cat_short, title
+):
+    """After a break the sell price is a guess, so it cannot prove a shortfall."""
+    shown = app.evaluate(
+        """({stale, xchShort, catShort}) => {
+            bot_state = {pricing: {mid: 0.0001045, sell_price_stale: stale}, balances: {}};
+            showCoinPrepConfirm({tier_enabled: false, liquidity_mode: 'two_sided',
+                default_trade_xch: 2, max_active_buy: 5, max_active_sell: 5,
+                coin_prep_headroom_pct: 15}, 'must_resize', 'Your coins need splitting.', {
+                balance_sufficient: false,
+                xch_available_mojos: 10, xch_needed_mojos: xchShort ? 11 : 10,
+                cat_available_mojos: 10, cat_needed_mojos: catShort ? 11 : 10,
+            });
+            const at = id => document.getElementById(id);
+            return {banner: at('cpReasonBanner').textContent,
+                button: at('cpConfirmBtn').textContent,
+                disabled: at('cpConfirmBtn').disabled,
+                fee: at('coinPrepConfirmOverlay').textContent};
+        }""",
+        {"stale": stale, "xchShort": xch_short, "catShort": cat_short},
+    )
+    guess = title == "Sell Price Out Of Date"
+    assert title in shown["banner"]
+    assert ("press Smart Settings" in shown["banner"]) is guess
+    assert shown["button"] == (
+        "Update Sell Price First" if guess else "Balance Too Low"
+    )
+    assert shown["disabled"] is True
+    assert ("wallet balance is insufficient" in shown["fee"]) is not guess
+
+
 def test_flat_readiness_check_also_sends_the_size_of_new_coins(app):
     query = app.evaluate(
         """async () => {

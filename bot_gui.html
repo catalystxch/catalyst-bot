@@ -37124,13 +37124,19 @@ function closeCtgErrorModal() {
 
             const reasonEl = document.getElementById('cpReasonBanner');
             const isError = reason === 'error' || verification?.balance_sufficient === false;
+            // Without a recent sell price the token cost is a guess, so it
+            // cannot prove that the wallet holds too few tokens.
+            const isPriceGuess = isError && reason !== 'error' && !bootstrapRender
+                && sellPriceIsStale()
+                && Number(verification.xch_available_mojos) >= Number(verification.xch_needed_mojos);
+            if (isPriceGuess) reasonMessage = SELL_PRICE_STALE_MESSAGE;
             if (reasonEl) {
                 if (reason && reasonMessage) {
                     const isMust = reason.startsWith('must');
                     reasonEl.style.display = 'block';
                     reasonEl.style.background = isError ? 'rgba(239,68,68,0.2)' : (isMust ? 'rgba(239,68,68,0.12)' : 'rgba(59,130,246,0.1)');
                     reasonEl.style.border = isError ? '2px solid rgba(239,68,68,0.6)' : (isMust ? '1px solid rgba(239,68,68,0.3)' : '1px solid rgba(59,130,246,0.3)');
-                    const title = isError ? 'Insufficient Balance' : (isMust ? 'Re-preparation Required' : 'Re-preparation Recommended');
+                    const title = isPriceGuess ? 'Sell Price Out Of Date' : isError ? 'Insufficient Balance' : (isMust ? 'Re-preparation Required' : 'Re-preparation Recommended');
                     const titleColor = isError ? 'var(--status-danger)' : (isMust ? 'var(--sell-color)' : 'var(--info-300)');
                     reasonEl.innerHTML = `<strong style="color: ${escapeHtml(titleColor)};">${escapeHtml(title)}</strong><br>
                         <span style="font-size: 0.92em;">${escapeHtml(reasonMessage)}</span>`;
@@ -37146,8 +37152,10 @@ function closeCtgErrorModal() {
                     cpConfirmBtn.disabled = true;
                     cpConfirmBtn.style.opacity = '0.4';
                     cpConfirmBtn.style.cursor = 'not-allowed';
-                    cpConfirmBtn.title = 'Wallet balance too low for these settings';
-                    cpConfirmBtn.textContent = 'Balance Too Low';
+                    cpConfirmBtn.title = isPriceGuess
+                        ? 'Press Smart Settings to get a recent sell price'
+                        : 'Wallet balance too low for these settings';
+                    cpConfirmBtn.textContent = isPriceGuess ? 'Update Sell Price First' : 'Balance Too Low';
                 } else {
                     cpConfirmBtn.disabled = true;
                     cpConfirmBtn.style.opacity = '0.5';
@@ -37168,7 +37176,8 @@ function closeCtgErrorModal() {
             if (!isError) {
                 void refreshCoinPrepFeePreview(buildCoinPrepFeePreviewOptions(config));
             } else {
-                showCoinPrepFeeUnavailable('wallet balance is insufficient');
+                showCoinPrepFeeUnavailable(isPriceGuess
+                    ? 'sell price is out of date' : 'wallet balance is insufficient');
             }
         }
 
@@ -37259,7 +37268,7 @@ function closeCtgErrorModal() {
             document.getElementById('skipCoinPrepModal').classList.remove('active');
             setCoinPrepStatus('skipped-unsafe');
             closeCoinPrepConfirm();
-            showToast('⚠️ Coin prep skipped. Bot will only create 1 offer per side until coins are split.', 'warning');
+            showToast('⚠️ Coin prep skipped. The bot will use the coins you already have, so it may post fewer offers.', 'warning');
         }
         
         function backToSettings() {

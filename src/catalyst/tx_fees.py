@@ -393,6 +393,12 @@ def get_fee_pool_count() -> int:
         return 0
 
 
+def fee_pool_urgent_floor(target: int) -> int:
+    """Fewest fee coins the bot can run on before a refill is urgent."""
+
+    return max(5, target // 4)
+
+
 def get_fee_coin_size_xch() -> Decimal:
     return _decimal_or_zero(getattr(cfg, "FEE_COIN_SIZE_XCH", Decimal("0")))
 
