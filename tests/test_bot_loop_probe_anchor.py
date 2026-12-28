@@ -1,3 +1,4 @@
+import importlib
 import sys
 import types
 import unittest
@@ -8,7 +9,11 @@ import threading
 from datetime import datetime, timezone
 from decimal import Decimal
 from unittest.mock import patch
-from reaction_strategy import RequoteSeverity
+
+
+def _reaction():
+    """The copy the bot uses now: other test files reload the module."""
+    return importlib.import_module("reaction_strategy")
 
 
 class _FakeCfg:
@@ -124,7 +129,7 @@ class _DummyOfferManager:
         return True
 
     def should_requote_graduated(self, side, current_price, last_price):
-        return RequoteSeverity.FULL
+        return _reaction().RequoteSeverity.FULL
 
     def requote_side(self, side, current_price, **kwargs):
         self.requote_calls.append((side, current_price, kwargs))
