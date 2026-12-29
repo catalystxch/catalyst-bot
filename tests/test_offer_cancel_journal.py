@@ -8045,6 +8045,36 @@ def test_taken_offer_does_not_freeze_the_rest_of_its_joint_cancel(
     assert len(case.cohort.batch_effects) == 1  # settling never sends a cancel
 
 
+def test_taken_offer_is_settled_after_peers_reject_the_joint_cancel(
+    isolated_database, monkeypatch
+):
+    """Peers refuse the cancel as DOUBLE_SPEND once a taker has the coin."""
+    case = _submit_cancel_then_take_one(monkeypatch, seed="taken-relay", expired=False)
+    coins = case.evidence["coin_records"]["records"]
+    monkeypatch.setattr(
+        wallet,
+        "get_transaction_relay_outcome",
+        lambda txid: {
+            "status": "rejected",
+            "transaction_id": txid,
+            "reason_code": "DOUBLE_SPEND",
+        },
+    )
+    monkeypatch.setattr(
+        wallet,
+        "get_coins_by_ids",
+        lambda ids: {
+            "0x" + coin_id: coins.get(coin_id, {"spent_height": None})
+            for coin_id in ids
+        },
+    )
+
+    assert case.settle() == 0
+
+    assert len(database.get_fills()) == 1
+    assert database.get_unresolved_offer_operation_blockers() == []
+
+
 def test_joint_cancel_closes_when_reading_the_wallet_is_slow(
     isolated_database, monkeypatch
 ):
