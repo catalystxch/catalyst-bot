@@ -2614,6 +2614,7 @@ class BotLoop:
         coinset = getattr(self, "coinset_client", None)
         lookup = getattr(coinset, "get_coin_by_name", None)
         if not callable(lookup):
+            self._warn_if_cancel_is_overdue(now)
             return
         try:
             finding = stale_cancel_guard.chain_confirmed_stale_cancel(
@@ -2629,8 +2630,10 @@ class BotLoop:
                 f"Could not compare the pending cancel with the chain: "
                 f"{type(exc).__name__}",
             )
+            self._warn_if_cancel_is_overdue(now)
             return
         if finding is None:
+            self._warn_if_cancel_is_overdue(now)
             return
         minutes = max(1, finding["waiting_seconds"] // 60)
         heights = ", ".join(str(height) for height in finding["spent_heights"])
@@ -2691,7 +2694,36 @@ class BotLoop:
         )
         return False
 
+    def _warn_if_cancel_is_overdue(self, now: float) -> None:
+        """Say on screen that one unfinished cancel is holding up trading.
+
+        Live 2026-12-28 the bot paused for seven hours showing "Running".
+        """
+
+        if getattr(self, "_cancel_overdue_alerted", False):
+            return
+        try:
+            waited = stale_cancel_guard.longest_cancel_wait_seconds(
+                database.get_unresolved_offer_operation_blockers(), now=now
+            )
+        except Exception:
+            return
+        if waited < stale_cancel_guard.OVERDUE_AFTER_SECONDS:
+            return
+        message = (
+            f"A cancel has been waiting {waited // 60} minutes for the blockchain. "
+            "Until it finishes, offers are not repriced or replaced; the offers "
+            "already posted stay live. The bot keeps checking and carries on by "
+            "itself once it is settled."
+        )
+        log_event("warning", "cancel_confirmation_overdue", message)
+        self._emit_alert("cancel_overdue", "warning", "Trading is paused", message)
+        self._cancel_overdue_alerted = True
+
     def _clear_sage_missed_cancel_alert(self) -> None:
+        if getattr(self, "_cancel_overdue_alerted", False):
+            self._clear_alert("cancel_overdue")
+            self._cancel_overdue_alerted = False
         if getattr(self, "_sage_missed_cancel_alerted", False):
             self._clear_alert("sage_missed_cancel")
             self._sage_missed_cancel_alerted = False

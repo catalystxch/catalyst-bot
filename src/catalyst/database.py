@@ -25635,11 +25635,38 @@ def _has_coin_prep_cancellation_fee(conn: sqlite3.Connection, cohort_id: Any) ->
     )
 
 
+def _cancel_peer_was_filled(
+    conn: sqlite3.Connection, peer_operation_id: str, finalized: Dict[str, Any]
+) -> bool:
+    """Was this other member of the same submitted cancel proven filled?"""
+
+    rows = conn.execute(
+        "SELECT * FROM offer_operation_journal WHERE operation_id=? "
+        "ORDER BY sequence DESC LIMIT 2",
+        (peer_operation_id,),
+    ).fetchall()
+    if len(rows) != 2 or peer_operation_id == finalized["operation_id"]:
+        return False
+    closed, submitted = (validate_offer_operation_event(dict(row)) for row in rows)
+    closed_evidence = json.loads(closed["evidence_json"])
+    cohort_id = json.loads(finalized["evidence_json"]).get("cohort_id")
+    return bool(
+        cohort_id
+        and closed_evidence.get("cohort_id") == cohort_id
+        and closed["reason_code"] == "CANCEL_SUPERSEDED_BY_TERMINAL"
+        and closed_evidence["superseded_by"]["terminal_outcome"] == "FILLED_PROVEN"
+        and submitted["phase"] == "FINALIZED"
+        and finalized["transaction_id"]
+        and submitted["transaction_id"] == finalized["transaction_id"]
+    )
+
+
 def resolve_cancel_transaction_expired(
     operation_id: str,
     *,
     observed_at_unix: int,
     active_proof: Any,
+    filled_peer_operation_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Close a submitted cancel whose transaction expired unconfirmed.
 
@@ -25655,7 +25682,10 @@ def resolve_cancel_transaction_expired(
     cancel again, and resolve only this cancel's latch blocker.
 
     A bulk member closes on the same proof: its bundle is atomic, so this
-    member's unspent coin shows the whole bundle never confirmed.  Coin Prep's
+    member's unspent coin shows the whole bundle never confirmed.  For the same
+    reason ``filled_peer_operation_id``, a member of the same submission whose
+    offer is recorded FILLED_PROVEN, stands in for the elapsed expiry: the
+    taker spent a coin the bundle needs, so it can never confirm.  Coin Prep's
     protected cancels stay blocked, because their fee hold can only be released
     by a relay rejection.  Database proof only, in one transaction.
     """
@@ -25693,10 +25723,17 @@ def resolve_cancel_transaction_expired(
             conn.commit()
             return {"resolved": False, "reason": "coin_prep_cancel_not_supported"}
         expires_at = finalized_evidence.get("transaction_expires_at")
-        if type(expires_at) is not int or expires_at <= 0:
+        bundle_is_dead = (
+            filled_peer_operation_id is not None
+            and _cancel_peer_was_filled(conn, filled_peer_operation_id, finalized)
+        )
+        if not bundle_is_dead and (type(expires_at) is not int or expires_at <= 0):
             conn.commit()
             return {"resolved": False, "reason": "no_transaction_expiry"}
-        if observed < expires_at + CANCEL_TRANSACTION_EXPIRY_MARGIN_SECONDS:
+        if (
+            not bundle_is_dead
+            and observed < expires_at + CANCEL_TRANSACTION_EXPIRY_MARGIN_SECONDS
+        ):
             conn.commit()
             return {"resolved": False, "reason": "transaction_not_expired"}
         intent_id = finalized["intent_id"]
@@ -25742,6 +25779,11 @@ def resolve_cancel_transaction_expired(
                 "inputs_unspent_on_chain": True,
                 "active_reason_code": (
                     reason_code if type(reason_code) is str else None
+                ),
+                **(
+                    {"filled_peer_operation_id": filled_peer_operation_id}
+                    if bundle_is_dead
+                    else {}
                 ),
             },
         }

@@ -11076,7 +11076,19 @@ class OfferManager:
         )
 
     @staticmethod
-    def _cancel_inputs_unspent_on_chain(operation_id: str, intent_id: str) -> bool:
+    def _cancel_age_seconds(operation_id: str) -> float:
+        """Seconds since this cancel was last handed to the wallet."""
+
+        events = database.get_offer_operation_events(operation_id)
+        submitted = datetime.fromisoformat(
+            str(events[-1]["created_at"]).strip().replace("Z", "+00:00")
+        )
+        return (datetime.now(timezone.utc) - submitted).total_seconds()
+
+    @staticmethod
+    def _cancel_inputs_unspent_on_chain(
+        operation_id: str, intent_id: str, *, bundle_is_dead: bool = False
+    ) -> bool:
         """Ask a full node whether every coin of this offer is still unspent.
 
         Sage can miss a confirmed cancel and keep calling the offer active
@@ -11084,72 +11096,201 @@ class OfferManager:
         blocking where stale_cancel_guard can resync Sage. Neither does the
         answer of a node whose own chain has not passed the expiry yet: it
         calls a coin unspent whose cancel it has not seen confirm (live
-        2026-12-17, Coinset about ten minutes behind).
+        2026-12-17, Coinset about ten minutes behind). ``bundle_is_dead``
+        means a taker already spent one of the bundle's coins, so there is no
+        confirmation left to miss and the node's clock does not matter.
         """
 
-        node_time = _full_node_block_time()
-        if type(node_time) is not int or not OfferManager._cancel_expiry_elapsed(
-            operation_id, datetime.fromtimestamp(node_time, timezone.utc)
-        ):
+        if not bundle_is_dead:
+            node_time = _full_node_block_time()
+            if type(node_time) is not int or not OfferManager._cancel_expiry_elapsed(
+                operation_id, datetime.fromtimestamp(node_time, timezone.utc)
+            ):
+                return False
+        return OfferManager._offer_coins_spent_on_chain(intent_id) == {False}
+
+    @staticmethod
+    def _offer_coins_spent_on_chain(intent_id: str) -> set:
+        """The distinct full-node answers (True/False/None) for its coins."""
+
+        return {
+            _coin_spent_on_chain(coin_id)
+            for coin_id in json.loads(
+                database.get_offer_intent(intent_id)["selected_coin_ids_json"]
+            )
+        }
+
+    @staticmethod
+    def _filled_peer_operation_id(manifest: dict) -> Optional[str]:
+        """A member of this bundle whose offer is already recorded as taken."""
+
+        for member in manifest["members"]:
+            event = database.get_offer_operation_events(member["operation_id"])[-1]
+            evidence = json.loads(event["evidence_json"])
+            if (
+                event["reason_code"] == "CANCEL_SUPERSEDED_BY_TERMINAL"
+                and evidence.get("cohort_id") == manifest["cohort_id"]
+                and evidence["superseded_by"]["terminal_outcome"] == "FILLED_PROVEN"
+            ):
+                return member["operation_id"]
+        return None
+
+    # A joint cancel normally confirms in about three minutes.  Only look for
+    # a taken member after that, so a healthy cancel costs no extra lookups.
+    _TAKEN_MEMBER_CHECK_AFTER_SECONDS = 300
+
+    @staticmethod
+    def _settle_terminal_bulk_member(
+        intent_row: dict, operation_id: str, evidence: dict, observed_at: Any
+    ) -> bool:
+        """Record one member's own fill or expiry, then close its cancel."""
+
+        import offer_reconciliation
+
+        if intent_row["lifecycle_state"] != "terminal":
+            reconciled = offer_reconciliation.reconcile_offer(
+                intent_row["intent_id"], evidence=evidence, now=observed_at
+            )
+            if reconciled.get("applied") is not True:
+                return False
+        resolved = database.resolve_cancel_superseded_by_terminal(operation_id)
+        if resolved.get("resolved") is not True:
             return False
-        coin_ids = json.loads(
-            database.get_offer_intent(intent_id)["selected_coin_ids_json"]
+        log_event(
+            "info",
+            "cancel_superseded_by_fill",
+            "A pending cancel was overtaken: the offer was already filled or "
+            "expired, so the cancel is closed",
+            data={"operation_id": operation_id},
         )
-        return bool(coin_ids) and all(
-            _coin_spent_on_chain(coin_id) is False for coin_id in coin_ids
-        )
+        return True
 
     @staticmethod
     def _close_expired_bulk_cancel(manifest: dict, operation_ids: list[str]) -> bool:
-        """Close a bulk cancel whose shared Sage 0.14 transaction expired.
+        """Close a bulk cancel whose shared transaction can never confirm.
 
-        Checks every blocking member before closing any: the bundle is atomic,
-        so one spent coin or one offer that is not active puts the expiry in
-        doubt and leaves them all to the ordinary proof path.
+        That is so once its Sage 0.14 expiry has passed, or as soon as a taker
+        has bought one of its offers: the bundle is atomic, and it needs the
+        coin the taker spent.  Live 2026-12-28 one taken offer kept the other
+        nine, and all trading, blocked overnight.
+
+        Each taken or expired member is settled by its own proof.  The rest
+        must all be active with unspent coins before any of them closes;
+        anything less leaves them to the ordinary proof path.
         """
 
         import offer_reconciliation
 
         try:
             observed_at = offer_reconciliation._clock_utc()
-            if not all(
+            expired = all(
                 OfferManager._cancel_expiry_elapsed(operation_id, observed_at)
                 for operation_id in operation_ids
+            )
+            if (
+                not expired
+                and min(map(OfferManager._cancel_age_seconds, operation_ids))
+                < OfferManager._TAKEN_MEMBER_CHECK_AFTER_SECONDS
             ):
                 return False
             members = {row["operation_id"]: row for row in manifest["members"]}
-            proven = []
+            chain = {
+                operation_id: OfferManager._offer_coins_spent_on_chain(
+                    members[operation_id]["intent_id"]
+                )
+                for operation_id in operation_ids
+            }
+            filled_peer = OfferManager._filled_peer_operation_id(manifest)
+            if (
+                not expired
+                and filled_peer is None
+                and not any(True in answers for answers in chain.values())
+            ):
+                return False
+            # A confirmed cancel spends every coin, so one unspent coin shows
+            # that a spent one went to a taker and not to the cancel.
+            bundle_unconfirmed = any(answers == {False} for answers in chain.values())
+            active, all_settled = [], True
             for operation_id in operation_ids:
                 member = members[operation_id]
                 intent_row = database.get_offer_intent(member["intent_id"])
+                if intent_row["lifecycle_state"] == "terminal":
+                    if not OfferManager._settle_terminal_bulk_member(
+                        intent_row, operation_id, None, observed_at
+                    ):
+                        all_settled = False
+                    continue
+                evidence = offer_reconciliation.load_authoritative_evidence(intent_row)
+                # Read the clock per member: evidence more than 30 seconds
+                # newer than ``now`` is refused, and ten reads take longer.
+                observed_at = offer_reconciliation._clock_utc()
                 classification = offer_reconciliation.classify_terminal_evidence(
-                    intent_row,
-                    offer_reconciliation.load_authoritative_evidence(intent_row),
-                    cancel_context=None,
-                    now=observed_at,
+                    intent_row, evidence, cancel_context=None, now=observed_at
                 )
-                if classification.get(
-                    "classification"
-                ) != offer_reconciliation.ACTIVE_PROVEN or not (
-                    OfferManager._cancel_inputs_unspent_on_chain(
-                        operation_id, member["intent_id"]
+                outcome = classification.get("classification")
+                if (
+                    outcome == offer_reconciliation.FILLED_PROVEN
+                    and True in chain[operation_id]
+                    and (
+                        bundle_unconfirmed
+                        or classification.get("reason_code") == "EXACT_FILL_PROOF"
                     )
+                ) or (
+                    outcome == offer_reconciliation.EXPIRED_PROVEN
+                    and chain[operation_id] == {False}
                 ):
-                    return False
-                intent = _CanonicalOfferCancelIntent(
-                    trade_id=member["trade_id"],
-                    intent_id=member["intent_id"],
-                    operation_id=operation_id,
+                    if not OfferManager._settle_terminal_bulk_member(
+                        intent_row, operation_id, evidence, observed_at
+                    ):
+                        all_settled = False
+                elif outcome == offer_reconciliation.ACTIVE_PROVEN and chain[
+                    operation_id
+                ] == {False}:
+                    active.append((member, operation_id, classification))
+                else:
+                    all_settled = False
+            if not all_settled:
+                return False
+            filled_peer = OfferManager._filled_peer_operation_id(manifest)
+            if not expired and filled_peer is None:
+                return False
+            intents = [
+                (
+                    _CanonicalOfferCancelIntent(
+                        trade_id=member["trade_id"],
+                        intent_id=member["intent_id"],
+                        operation_id=operation_id,
+                    ),
+                    classification,
                 )
-                proven.append((intent, classification))
-        except Exception:
+                for member, operation_id, classification in active
+            ]
+            if not all(
+                OfferManager._cancel_inputs_unspent_on_chain(
+                    intent.operation_id,
+                    intent.intent_id,
+                    bundle_is_dead=filled_peer is not None,
+                )
+                for intent, _classification in intents
+            ):
+                return False
+        except Exception as exc:
+            log_event(
+                "warning",
+                "joint_cancel_check_failed",
+                "Could not check a joint cancel for a taken or expired offer: "
+                f"{type(exc).__name__}: {str(exc)[:200]}",
+            )
             return False
         return all(
             [
                 OfferManager._close_expired_cancel_transaction(
-                    intent, classification, observed_at
+                    intent,
+                    classification,
+                    observed_at,
+                    filled_peer_operation_id=filled_peer,
                 )
-                for intent, classification in proven
+                for intent, classification in intents
             ]
         )
 
@@ -11158,23 +11299,28 @@ class OfferManager:
         intent: _CanonicalOfferCancelIntent,
         classification: dict,
         observed_at: Any,
+        *,
+        filled_peer_operation_id: Optional[str] = None,
     ) -> bool:
         """Close a submitted cancel whose Sage 0.14 transaction expired.
 
         Only an ACTIVE_PROVEN offer observed at least the database margin past
         the journalled ASSERT_BEFORE_SECONDS_ABSOLUTE bound qualifies; the
         database re-proves everything.  Afterwards the cancel is an ordinary
-        retryable CANCEL_FAILED, so retry_failed_cancels cancels again.
+        retryable CANCEL_FAILED, so retry_failed_cancels cancels again.  A
+        filled peer of the same bundle proves the same without the expiry.
         """
 
         try:
             observed = datetime.fromisoformat(
                 str(observed_at).strip().replace("Z", "+00:00")
             )
-            if not OfferManager._cancel_expiry_elapsed(
-                intent.operation_id, observed_at
+            bundle_is_dead = filled_peer_operation_id is not None
+            if not (
+                bundle_is_dead
+                or OfferManager._cancel_expiry_elapsed(intent.operation_id, observed_at)
             ) or not OfferManager._cancel_inputs_unspent_on_chain(
-                intent.operation_id, intent.intent_id
+                intent.operation_id, intent.intent_id, bundle_is_dead=bundle_is_dead
             ):
                 return False
             resolved = database.resolve_cancel_transaction_expired(
@@ -11187,6 +11333,7 @@ class OfferManager:
                     "trade_id": intent.trade_id,
                     "inputs_unspent_on_chain": True,
                 },
+                filled_peer_operation_id=filled_peer_operation_id,
             )
         except Exception:
             return False
@@ -11195,8 +11342,13 @@ class OfferManager:
         log_event(
             "warning",
             "cancel_transaction_expired",
-            f"Cancel for offer {intent.trade_id[:16]}... expired unconfirmed "
-            "(Sage 0.14 transaction expiry); offer is still live, cancelling again",
+            f"Cancel for offer {intent.trade_id[:16]}... "
+            + (
+                "can no longer confirm (another offer in it was taken first"
+                if bundle_is_dead
+                else "expired unconfirmed (Sage 0.14 transaction expiry"
+            )
+            + "); offer is still live, cancelling again",
             data={
                 "trade_id": intent.trade_id,
                 "operation_id": intent.operation_id,
