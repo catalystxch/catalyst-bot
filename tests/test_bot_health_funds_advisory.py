@@ -10,6 +10,7 @@ import sys
 import sqlite3
 import types
 import unittest
+import pytest
 from contextlib import ExitStack
 from decimal import Decimal
 from unittest.mock import patch
@@ -405,6 +406,50 @@ class FundsAdvisoryTests(unittest.TestCase):
         finally:
             conn.close()
             self._uninstall_fake_bus()
+
+
+@pytest.mark.parametrize(
+    "buy_size,sell_size,spendable,expected_low",
+    [
+        ("1.8244", "12.5574", "21", False),
+        ("2", "0.1", "1", True),
+        ("0", "100", "1", False),
+    ],
+)
+def test_xch_funds_floor_uses_buy_size_and_legacy_fallback(
+    monkeypatch, buy_size, sell_size, spendable, expected_low
+):
+    """A sell's XCH proceeds are not the capital needed for a buy refill."""
+    bus = _FakeEventBus()
+    monkeypatch.setitem(sys.modules, "api_server", types.SimpleNamespace(events=bus))
+    for key, value in {
+        "BUY_INNER_SIZE_XCH": Decimal(buy_size),
+        "SELL_INNER_SIZE_XCH": Decimal(sell_size),
+        "INNER_SIZE_XCH": Decimal("0.1"),
+        "XCH_RESERVE": Decimal("0"),
+        "CAT_RESERVE": Decimal("0"),
+        "WALLET_ID_XCH": 1,
+        "CAT_WALLET_ID": 2,
+        "LAST_QUOTED_MID": Decimal("0.0001"),
+    }.items():
+        monkeypatch.setattr(bot_health.cfg, key, value, raising=False)
+    monkeypatch.setattr(bot_health, "_cat_tier_reserve_shortage", lambda: None)
+    with (
+        patch("wallet.get_wallet_type", return_value="sage"),
+        patch(
+            "wallet.get_wallet_balance",
+            side_effect=lambda wallet_id: {
+                "wallet_balance": {
+                    "spendable_balance": (
+                        int(Decimal(spendable) * 10**12) if wallet_id == 1 else 10**15
+                    )
+                }
+            },
+        ),
+    ):
+        result = bot_health.check_funds_advisory(auto_repair=True)
+    assert ("funds_advisory_xch" in bus.alerts) is expected_low
+    assert ("XCH_OPERATING_FLOOR_LOW" in result.reason_codes) is expected_low
 
 
 if __name__ == "__main__":

@@ -5,6 +5,8 @@ from __future__ import annotations
 from decimal import Decimal as D
 from types import SimpleNamespace
 
+import pytest
+
 import bot_loop
 import close_gap
 import database
@@ -1473,41 +1475,43 @@ def test_without_a_prep_coin_size_offers_are_left_unchanged(monkeypatch):
 # the edge made every tier-correct inner sell look ~37% too big.
 
 
-def test_inner_sells_are_judged_against_the_coin_size_prep_makes(monkeypatch):
+@pytest.mark.parametrize("tier", ["inner", "mid", "outer", "extreme"])
+def test_sells_are_judged_against_their_own_prep_tier_size(monkeypatch, tier):
     from ladder_watchdog import audit_ladder_shape
 
     prep_cat_mojos = 21596396  # what coin prep splits for an inner sell coin
     monkeypatch.setattr(
         bot_loop,
         "_cat_prep_tier_sizes_mojos",
-        lambda: {"inner": prep_cat_mojos},
+        lambda: {tier: prep_cat_mojos},
         raising=False,
     )
     monkeypatch.setattr(bot_loop.cfg, "CAT_DECIMALS", 3, raising=False)
     loop = _sizing_loop(D("0.0001947"))
     offers = [
-        _sell("inner", "0.0001210", "21596.396"),
-        _sell("inner", "0.0001242", "21596.396"),
+        _sell(tier, "0.0001210", "21596.396"),
+        _sell(tier, "0.0001242", "21596.396"),
     ]
 
-    adjusted = loop._close_gap_sell_sizes_by_prep_coin(offers, {"inner": D("3.0717")})
+    adjusted = loop._close_gap_sell_sizes_by_prep_coin(offers, {tier: D("3.0717")})
     result = audit_ladder_shape(
         side="sell",
         offers=adjusted,
-        tier_sizes_xch={"inner": D("3.0717")},
-        tier_counts={"inner": 2, "mid": 0, "outer": 0, "extreme": 0},
+        tier_sizes_xch={tier: D("3.0717")},
+        tier_counts={tier: 2},
     )
 
     assert not [i for i in result.issues if i.code == "ladder_size_taper_violated"]
 
 
-def test_an_inner_sell_coin_far_from_the_prep_size_is_still_flagged(monkeypatch):
+@pytest.mark.parametrize("tier", ["inner", "mid", "outer", "extreme"])
+def test_a_sell_coin_far_from_its_prep_tier_size_is_still_flagged(monkeypatch, tier):
     from ladder_watchdog import audit_ladder_shape
 
     monkeypatch.setattr(
         bot_loop,
         "_cat_prep_tier_sizes_mojos",
-        lambda: {"inner": 21596396},
+        lambda: {tier: 21596396},
         raising=False,
     )
     monkeypatch.setattr(bot_loop.cfg, "CAT_DECIMALS", 3, raising=False)
@@ -1516,10 +1520,10 @@ def test_an_inner_sell_coin_far_from_the_prep_size_is_still_flagged(monkeypatch)
     result = audit_ladder_shape(
         side="sell",
         offers=loop._close_gap_sell_sizes_by_prep_coin(
-            [_sell("inner", "0.0001210", "14000")], {"inner": D("3.0717")}
+            [_sell(tier, "0.0001210", "14000")], {tier: D("3.0717")}
         ),
-        tier_sizes_xch={"inner": D("3.0717")},
-        tier_counts={"inner": 1, "mid": 0, "outer": 0, "extreme": 0},
+        tier_sizes_xch={tier: D("3.0717")},
+        tier_counts={tier: 1},
     )
 
     assert [i for i in result.issues if i.code == "ladder_size_taper_violated"]

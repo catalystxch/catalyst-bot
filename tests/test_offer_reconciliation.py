@@ -2248,6 +2248,85 @@ def test_sage_exact_coin_heights_prove_fill_after_transaction_archive_cap(
     assert _classify(evidence)["classification"] == FILLED_PROVEN
 
 
+@pytest.mark.parametrize("receipt_kind", ["own", "external"])
+@pytest.mark.parametrize("external_asset", [ASSET, None])
+def test_sage_sweep_external_outputs_do_not_hide_exact_owned_receipts(
+    monkeypatch, receipt_kind, external_asset
+):
+    """External sweep outputs are not wallet coin queries or fill receipts."""
+    monkeypatch.setattr(database, "get_offer_operation_events", lambda _id: [])
+    external = "e" * 64
+    transaction = _transaction()
+    transaction["created"][0]["address_kind"] = receipt_kind
+    transaction["created"].append(
+        {
+            "coin_id": external,
+            "asset": {"asset_id": external_asset},
+            "amount": 2000,
+            "address_kind": "external",
+        }
+    )
+    coin_rows = {
+        COIN: _coin(
+            COIN,
+            asset_id="xch",
+            amount=1000,
+            spent_height=42,
+            transaction_id=TX,
+            offer_id=TRADE,
+        ),
+        RECEIVE: _coin(
+            RECEIVE, asset_id=ASSET, amount=2000, created_height=42, transaction_id=TX
+        ),
+    }
+
+    def read_coins(ids):
+        # Sage's targeted endpoint only knows wallet-owned coins. Asking it
+        # for the taker's external outputs must not make evidence incomplete.
+        assert external not in ids
+        if receipt_kind == "external":
+            assert RECEIVE not in ids
+        return {coin_id: coin_rows[coin_id] for coin_id in ids}
+
+    facade = SimpleNamespace(
+        get_wallet_backend_authority=lambda: "sage",
+        get_wallet_identity=lambda: {
+            "success": True,
+            "wallet_fingerprint_hash": WALLET,
+            "network_id": NETWORK,
+            "observed_at_utc": AT,
+        },
+        get_authoritative_offers_by_ids=lambda ids: {
+            "complete": True,
+            "requested_ids": list(ids),
+            "offers": [_offer()],
+        },
+        get_transaction_by_height=lambda _height: {
+            "success": True,
+            "transaction": transaction,
+        },
+        get_coins_by_ids=read_coins,
+    )
+
+    evidence = load_authoritative_evidence(
+        _intent(), wallet_facade=facade, clock=_clock_at(), page_size=10
+    )
+    assert evidence["coin_records"]["complete"] is True
+    assert evidence["coin_records"]["read_error"] is None
+    assert _classify(evidence)["classification"] == (
+        FILLED_PROVEN if receipt_kind == "own" else UNKNOWN
+    )
+
+
+@pytest.mark.parametrize("flow_name", ["spent", "created"])
+def test_external_flow_cannot_prove_fill_even_with_an_owned_coin_record(flow_name):
+    evidence = _evidence()
+    evidence["transaction_history"]["records"][0][flow_name][0]["address_kind"] = (
+        "external"
+    )
+    assert _classify(evidence)["classification"] == UNKNOWN
+
+
 def test_sage_exact_coin_height_read_failure_is_not_complete(monkeypatch):
     import database
 

@@ -4422,10 +4422,10 @@ class BotLoop:
     def _close_gap_sell_sizes_by_prep_coin(
         self, offers: list, tier_sizes_xch: Optional[dict] = None
     ) -> list:
-        """Value Close the Gap inner sells by the coin size prep made for them.
+        """Audit sell sizes by each tier's prepared CAT amount, not its quote.
 
         A sell offer carries its whole CAT coin, so when Close the Gap
-        reprices an inner sell its XCH value moves with the price while the
+        reprices a sell its XCH value moves with the price while the
         coin stays the size coin prep split it to. The watchdog compared
         that XCH value with the tier size and called tier-correct coins
         misfits (live 2026-11-24 22:18, and again 2026-11-25 18:05 when the
@@ -4433,29 +4433,21 @@ class BotLoop:
         the tier size by how the coin's CAT amount compares with the prep
         target instead, so only a coin that really is the wrong size drifts.
         """
-        inner_xch = (tier_sizes_xch or {}).get("inner")
         try:
-            inner_xch = Decimal(str(inner_xch)) if inner_xch is not None else None
-            target_mojos = (_cat_prep_tier_sizes_mojos() or {}).get("inner")
-            target_cat = (
-                Decimal(int(target_mojos))
-                / (Decimal(10) ** int(getattr(cfg, "CAT_DECIMALS", 3)))
-                if target_mojos
-                else None
-            )
+            targets = _cat_prep_tier_sizes_mojos() or {}
+            scale = Decimal(10) ** int(getattr(cfg, "CAT_DECIMALS", 3))
         except (ArithmeticError, TypeError, ValueError):
-            return offers
-        if (
-            inner_xch is None
-            or target_cat is None
-            or not inner_xch.is_finite()
-            or inner_xch <= 0
-            or target_cat <= 0
-        ):
             return offers
         out = []
         for offer in offers or []:
-            if str(offer.get("tier") or "").lower() == "inner":
+            tier = str(offer.get("tier") or "").lower()
+            try:
+                tier_xch = Decimal(str((tier_sizes_xch or {}).get(tier)))
+                target_cat = Decimal(int(targets.get(tier))) / scale
+            except (ArithmeticError, TypeError, ValueError):
+                out.append(offer)
+                continue
+            if tier_xch.is_finite() and tier_xch > 0 and target_cat > 0:
                 try:
                     size_cat = Decimal(str(offer.get("size_cat")))
                 except (ArithmeticError, TypeError, ValueError):
@@ -4465,7 +4457,7 @@ class BotLoop:
                     # one that spends only part of it (Sage returns change)
                     # carries exactly the tier size. Keep whichever reading
                     # fits, so only a coin wrong by both is flagged.
-                    by_coin = inner_xch * size_cat / target_cat
+                    by_coin = tier_xch * size_cat / target_cat
                     try:
                         raw = Decimal(str(offer.get("size_xch")))
                     except (ArithmeticError, TypeError, ValueError):
@@ -4473,7 +4465,7 @@ class BotLoop:
                     if (
                         raw is None
                         or not raw.is_finite()
-                        or abs(by_coin - inner_xch) < abs(raw - inner_xch)
+                        or abs(by_coin - tier_xch) < abs(raw - tier_xch)
                     ):
                         offer = {**offer, "size_xch": by_coin}
             out.append(offer)
@@ -6845,6 +6837,9 @@ class BotLoop:
 
         buy_sizes = _tier_sizes("buy")
         sell_sizes = _tier_sizes("sell")
+        # Every sell tier can carry its whole prepared coin at a changed
+        # quote, including normal reprices while Close the Gap is off.
+        offers_sell = self._close_gap_sell_sizes_by_prep_coin(offers_sell, sell_sizes)
         buy_counts = {
             "inner": int(getattr(cfg, "BUY_INNER_TIER_COUNT", 0) or 0),
             "mid": int(getattr(cfg, "BUY_MID_TIER_COUNT", 0) or 0),
@@ -6907,9 +6902,6 @@ class BotLoop:
                 )
                 sell_counts["inner"] = int(sell_counts.get("inner", 0) or 0) + max(
                     0, int(self._close_gap_overlapping_inner("sell") or 0)
-                )
-                offers_sell = self._close_gap_sell_sizes_by_prep_coin(
-                    offers_sell, sell_sizes
                 )
         except Exception:
             pass
