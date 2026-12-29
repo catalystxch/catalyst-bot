@@ -1192,6 +1192,12 @@ def api_bot_stop():
     server = _api_server()
     bot = server.bot
     slog("GUI_ACTION", ">>> BUTTON: Stop Bot")
+    if not bot and (
+        server.startup_settlement_active() or server.wallet_setup_bootstrap_active()
+    ):
+        # Startup recovery creates the bot only once it finishes, so there is
+        # nothing to stop. An error here made the app impossible to shut down.
+        return jsonify({"status": "stopped", "bot_created": False})
     if not bot:
         return jsonify({"error": "Bot not initialised"}), 500
 
