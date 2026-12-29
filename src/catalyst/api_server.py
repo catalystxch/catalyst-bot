@@ -4056,10 +4056,20 @@ def recover_legacy_startup_reservations() -> dict[str, int]:
     from legacy_startup_recovery import recover_legacy_sage_reservations
 
     wallet_hash, network = _configured_mutation_binding()
-    return recover_legacy_sage_reservations(
+    result = recover_legacy_sage_reservations(
         wallet_fingerprint_hash=wallet_hash,
         network=network,
     )
+    if result.get("remaining", 0) > 0:
+        # A joint cancel that can never confirm (one of its offers was taken,
+        # or it expired) has no cancellation proof for the pass above to find.
+        from offer_manager import OfferManager
+
+        closed = OfferManager.close_dead_bulk_cancel_at_startup()
+        if closed > 0:
+            result["recovered"] += closed
+            result["remaining"] = max(0, result["remaining"] - closed)
+    return result
 
 
 def promote_wallet_setup_bootstrap() -> dict:

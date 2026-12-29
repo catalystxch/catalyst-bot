@@ -7966,7 +7966,7 @@ def _submit_cancel_then_take_one(
             .replace("+00:00", "Z")
         )
 
-    def scoped(intent):
+    def scoped(intent, **_kwargs):
         clock["seconds"] += seconds_per_read
         # A later read carries later timestamps throughout.
         row = json.loads(
@@ -8073,6 +8073,77 @@ def test_taken_offer_is_settled_after_peers_reject_the_joint_cancel(
 
     assert len(database.get_fills()) == 1
     assert database.get_unresolved_offer_operation_blockers() == []
+
+
+def _run_startup_recovery(monkeypatch):
+    import api_server
+
+    # Startup recovery imports this lazily; see _fail_closed_network_guard.
+    monkeypatch.setitem(sys.modules, "offer_manager", offer_manager)
+    monkeypatch.setattr(mutation_gate, "current_runtime", lambda: None)
+    monkeypatch.setattr(
+        api_server,
+        "_configured_mutation_binding",
+        lambda: (
+            mutation_gate.wallet_fingerprint_hash(_binding().fingerprint),
+            "mainnet",
+        ),
+    )
+    return api_server.recover_legacy_startup_reservations()
+
+
+@pytest.mark.parametrize("expired", [True, False])
+def test_startup_frees_a_joint_cancel_with_a_taken_offer(
+    isolated_database, monkeypatch, expired
+):
+    """Live 2026-12-29: v1.4.40 held the fix only in the trading loop.
+
+    The lock stops that loop from being created at startup, so a restart
+    could never clear it.
+    """
+    case = _submit_cancel_then_take_one(
+        monkeypatch, seed=f"taken-startup-{expired}", expired=expired
+    )
+
+    result = _run_startup_recovery(monkeypatch)
+
+    assert (result["recovered"], result["remaining"]) == (3, 0)
+    assert database.get_unresolved_offer_operation_blockers() == []
+    assert database.get_runtime_safety_latch()["state"] == "resolved"
+    assert [row["trade_id"] for row in database.get_fills()] == [
+        case.cohort.trade_ids[0]
+    ]
+    assert len(case.cohort.batch_effects) == 1  # recovery never sends a cancel
+
+
+def test_startup_keeps_an_unproven_joint_cancel_locked(isolated_database, monkeypatch):
+    case = _submit_cancel_then_take_one(
+        monkeypatch, seed="taken-startup-unproven", expired=False, taken_status=0
+    )
+
+    result = _run_startup_recovery(monkeypatch)
+
+    assert (result["recovered"], result["remaining"]) == (0, 3)
+    assert _last_phases(case.operations) == ["FINALIZED"] * 3
+    assert database.get_runtime_safety_latch()["state"] == "tripped"
+
+
+def test_unclear_member_of_a_dead_joint_cancel_is_named_in_the_log(
+    isolated_database, monkeypatch
+):
+    case = _submit_cancel_then_take_one(monkeypatch, seed="taken-named")
+    case.evidence["offer_history"]["records"][2]["status"] = "unknown-to-us"
+    logged = []
+    monkeypatch.setattr(
+        offer_manager, "log_event", lambda *args, **_k: logged.append(args)
+    )
+
+    assert case.settle() == -1
+
+    unclear = [row for row in logged if row[1] == "joint_cancel_member_unclear"]
+    assert len(unclear) == 1
+    assert case.cohort.trade_ids[2][:16] in unclear[0][2]
+    assert "OFFER_STATUS_UNKNOWN" in unclear[0][2]
 
 
 def test_joint_cancel_closes_when_reading_the_wallet_is_slow(
