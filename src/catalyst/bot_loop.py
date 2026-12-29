@@ -3467,6 +3467,14 @@ class BotLoop:
         if not wallet_sync_fresh:
             return retired
         try:
+            latch_reader = getattr(database, "get_runtime_safety_latch", None)
+            latch = latch_reader() if callable(latch_reader) else None
+            proof_only_recovery = (
+                isinstance(latch, dict) and latch.get("state") == "tripped"
+            )
+        except Exception:
+            proof_only_recovery = False
+        try:
             from database import get_unresolved_offer_operation_blockers
 
             unresolved = get_unresolved_offer_operation_blockers()
@@ -3499,7 +3507,11 @@ class BotLoop:
                 age_secs = self._offer_age_seconds(offer, now)
                 if age_secs < grace:
                     continue
-                if self._offer_expiry_elapsed(offer, now):
+                # A safety latch ends this cycle before normal fill detection.
+                # New fills on either side must still get their exact proof
+                # checked; waiting for expiry can hide them for hours. This
+                # pass only records proven outcomes and never refills offers.
+                if self._offer_expiry_elapsed(offer, now) or proof_only_recovery:
                     if submitted_cancel_trade_ids is None or (
                         tid in submitted_cancel_trade_ids
                     ):

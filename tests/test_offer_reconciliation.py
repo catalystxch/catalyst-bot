@@ -11497,6 +11497,137 @@ def test_unlinked_coin_query_matches_offer_and_coin_id_prefix_forms(isolated_dat
     assert database.get_unlinked_open_offer_coins(limit=50) == []
 
 
+@pytest.mark.parametrize(
+    "fresh,receipt_complete,cancel_pending,latch_tripped,age,expected_retired",
+    [
+        (True, True, False, True, 180, True),
+        (True, False, False, True, 180, False),
+        (False, True, False, True, 180, False),
+        (True, True, True, True, 180, False),
+        (True, True, False, True, 20, False),
+        (True, True, False, False, 180, False),
+    ],
+)
+def test_latched_recovery_checks_new_unexpired_missing_offers_without_wallet_effects(
+    isolated_database,
+    monkeypatch,
+    fresh,
+    receipt_complete,
+    cancel_pending,
+    latch_tripped,
+    age,
+    expected_retired,
+):
+    """A blocked buy must not starve exact proof for a later missing sell."""
+    _persist_created_offer(side="sell")
+    if latch_tripped:
+        database.trip_runtime_safety_latch(
+            reason_code="FILL_PROOF_INCOMPLETE",
+            blocking_operation_ids=["reconcile:older-buy"],
+            wallet_fingerprint_hash=WALLET,
+            network=NETWORK,
+            tripped_at=AT,
+        )
+    evidence = _evidence(
+        offers=[_offer(side="sell")],
+        transactions=[
+            _transaction(
+                spent=[
+                    {
+                        "coin_id": COIN,
+                        "asset_id": ASSET,
+                        "amount": 1000,
+                        "address_kind": "offer",
+                    }
+                ],
+                created=[
+                    {
+                        "coin_id": RECEIVE,
+                        "asset_id": "xch",
+                        "amount": 2000,
+                        "address_kind": "own",
+                    }
+                ],
+            )
+        ],
+        coins={
+            COIN: _coin(
+                COIN,
+                asset_id=ASSET,
+                amount=1000,
+                spent_height=42,
+                transaction_id=TX,
+                offer_id=TRADE,
+            ),
+            RECEIVE: _coin(
+                RECEIVE,
+                asset_id="xch",
+                amount=2000,
+                created_height=42,
+                transaction_id=TX,
+            ),
+        },
+        coin_complete=receipt_complete,
+    )
+    reads = []
+    monkeypatch.setattr(
+        reconciliation,
+        "load_authoritative_evidence",
+        lambda *_a, **_kw: reads.append("read") or evidence,
+    )
+    monkeypatch.setattr(reconciliation, "_clock_utc", lambda *_a: AFTER)
+    if cancel_pending:
+        monkeypatch.setattr(
+            database,
+            "get_unresolved_offer_operation_blockers",
+            lambda: [{"operation_type": "CANCEL", "operation_id": f"cancel:{TRADE}"}],
+        )
+    now_ts = _clock_at(AFTER)().timestamp()
+    row = dict(database.get_offer(TRADE))
+    row["created_at"] = datetime.fromtimestamp(now_ts - age, timezone.utc).isoformat()
+    row["expires_at"] = datetime.fromtimestamp(now_ts + 3600, timezone.utc).isoformat()
+    loop = object.__new__(bot_loop.BotLoop)
+    loop.offer_manager = SimpleNamespace(
+        _recently_created={TRADE: now_ts - age},
+        _offer_details_cache={TRADE: {}},
+        _pending_cancel_retries={},
+    )
+
+    retired = loop._retire_wallet_missing_db_offers(
+        [],
+        [row],
+        set(),
+        set(),
+        wallet_sync_fresh=fresh,
+        now_ts=now_ts,
+    )
+
+    assert retired["sell"] == ({TRADE} if expected_retired else set())
+    assert database.get_offer(TRADE)["status"] == (
+        "filled" if expected_retired else "open"
+    )
+    assert len(database.get_fills(cat_asset_id=ASSET, limit=10)) == int(
+        expected_retired
+    )
+    if not expected_retired:
+        assert database.get_coin_state(COIN)["status"] == "locked"
+    if latch_tripped:
+        assert database.get_runtime_safety_latch()["state"] == "tripped"
+        assert "reconcile:older-buy" in json.loads(
+            database.get_runtime_safety_latch()["blocking_operation_ids_json"]
+        )
+    if fresh and not receipt_complete:
+        loop._retire_wallet_missing_db_offers(
+            [],
+            [row],
+            set(),
+            set(),
+            wallet_sync_fresh=True,
+            now_ts=now_ts + 1,
+        )
+        assert reads == ["read"]  # do not poll the same unknown offer every cycle
+
+
 def test_repeated_wallet_absence_cannot_retire_created_intent_or_release_coin(
     isolated_database,
 ):
