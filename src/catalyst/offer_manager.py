@@ -10689,8 +10689,13 @@ class OfferManager:
             blockers,
             generation=generation,
         )
-        if relay_resolution is not None:
-            return relay_resolution
+        if relay_resolution is True:
+            return True
+        # A relay rejection is not proof that the bundle never landed. Sage
+        # can retain DOUBLE_SPEND after the exact transaction confirmed. If
+        # no-effect recovery cannot prove every input unspent, continue to
+        # the normal exact wallet confirmation path below. Only its complete
+        # cohort proof may settle anything; this never authorizes a retry.
         if OfferManager._close_expired_bulk_cancel(
             exact_manifest, blocking_operation_ids
         ):

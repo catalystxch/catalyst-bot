@@ -2652,9 +2652,11 @@ def test_sage_bulk_cancel_proven_when_an_offer_fills_in_the_same_block(
         assert len(blockers) == len(trade_ids)
 
 
+@pytest.mark.parametrize("relay_rejected", [False, True])
 def test_retry_failed_cancels_settles_one_confirmed_sage_bulk_cohort(
     isolated_database,
     monkeypatch,
+    relay_rejected,
 ):
     """One shared Sage transaction must clear every manifest-bound blocker."""
 
@@ -2715,6 +2717,26 @@ def test_retry_failed_cancels_settles_one_confirmed_sage_bulk_cohort(
         transaction_id=transaction_id,
         spend_identity=spend_identity,
     )
+    if relay_rejected:
+        # Live 2026-12-29: a DOUBLE_SPEND relay rejection remained after the
+        # exact bundle confirmed. Spent inputs disprove no-effect recovery;
+        # they must not prevent ordinary authoritative confirmation either.
+        monkeypatch.setattr(
+            wallet,
+            "get_transaction_relay_outcome",
+            lambda _txid: {
+                "status": "rejected",
+                "transaction_id": transaction_id,
+                "reason_code": "DOUBLE_SPEND",
+            },
+        )
+        monkeypatch.setattr(
+            wallet,
+            "get_coins_by_ids",
+            lambda ids: {
+                "0x" + cid: evidence["coin_records"]["records"][cid] for cid in ids
+            },
+        )
     monkeypatch.setattr(
         offer_reconciliation,
         "load_authoritative_evidence",
@@ -7814,6 +7836,11 @@ def test_bulk_cancel_keeps_blocking_without_full_proof(
     )
     monkeypatch.setattr(
         offer_reconciliation, "_derive_sage_bulk_cancel_context", lambda *_a, **_k: None
+    )
+    monkeypatch.setattr(
+        OfferManager,
+        "_settle_sage_bulk_relay_rejection",
+        staticmethod(lambda *_a, **_k: False),
     )
     assert cohort.manager.reconcile_submitted_cancels_only(wait=False) == -1
     assert releases == []

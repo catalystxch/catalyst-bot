@@ -240,6 +240,61 @@ def _norm(ids):
     return {database.norm_coin_id(c) for c in ids}
 
 
+def test_large_confirmation_scans_global_coin_fences_once(db, monkeypatch):
+    """A 54-output final split must not rescan all claims under its writer lock."""
+    source = _cid("large-confirmation-source")
+    outputs = [(_cid(f"large-confirmation-output-{i}"), 1000) for i in range(54)]
+    _coin_row(db, source, "xch", 54000, "free")
+    operation_id, token = _operation(
+        db,
+        label="large-confirmation",
+        kind="split",
+        wallet_type="xch",
+        sources=[source],
+        outputs=outputs,
+        outcome="PREPARED",
+        finalized_at=NOW,
+    )
+    db.commit()
+    expected = [
+        {"coin_id": cid, "amount_mojos": amount, "purpose": "top_up"}
+        for cid, amount in outputs
+    ]
+    scans = []
+    original = database._active_wallet_effect_coin_ids
+
+    def observed_scan(conn):
+        scans.append(conn.in_transaction)
+        return original(conn)
+
+    monkeypatch.setattr(database, "_active_wallet_effect_coin_ids", observed_scan)
+    result = database.record_coin_prep_operation_outcome(
+        operation_id,
+        outcome="CONFIRMED",
+        finalized_at=NOW,
+        evidence_json={
+            "reason_code": "AUTHORITATIVE_POST_VIEW_CONFIRMED",
+            "effect_claim_token": token,
+            "effect_claim_generation": 1,
+            "source_coin_ids": [source],
+            "expected_outputs": expected,
+            "expected_wallet_identity": _identity(),
+            "authoritative_view": {
+                "coins": expected,
+                "complete": True,
+                "fresh": True,
+                "observed_at": _iso(NOW),
+                "expires_at": _iso(NOW + timedelta(seconds=10)),
+                "wallet_identity": _identity(),
+            },
+        },
+    )
+    assert result["operation"]["outcome"] == "CONFIRMED"
+    assert _status(db, source) == "spent"
+    assert {_status(db, cid) for cid, _ in outputs} == {"free"}
+    assert scans == [True]
+
+
 # ---------------------------------------------------------------- Rule B
 
 
