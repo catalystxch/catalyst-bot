@@ -11171,6 +11171,24 @@ class OfferManager:
         return True
 
     @staticmethod
+    def close_dead_bulk_cancel_at_startup() -> int:
+        """Run the same proof before the trading loop exists.
+
+        An unresolved joint cancel keeps the loop from being created, so its
+        own settlement never runs after a restart (live 2026-12-29).  Proof
+        only: nothing is sent.  Returns how many blockers were cleared.
+        """
+
+        blockers = database.get_unresolved_offer_operation_blockers()
+        manifest = OfferManager._sage_bulk_cancel_manifest_for_blockers(blockers)
+        if manifest is None or any(row["phase"] != "FINALIZED" for row in blockers):
+            return 0
+        OfferManager._close_expired_bulk_cancel(
+            manifest, [row["operation_id"] for row in blockers]
+        )
+        return len(blockers) - len(database.get_unresolved_offer_operation_blockers())
+
+    @staticmethod
     def _close_expired_bulk_cancel(manifest: dict, operation_ids: list[str]) -> bool:
         """Close a bulk cancel whose shared transaction can never confirm.
 
@@ -11254,6 +11272,14 @@ class OfferManager:
                     active.append((member, operation_id, classification))
                 else:
                     all_settled = False
+                    log_event(
+                        "info",
+                        "joint_cancel_member_unclear",
+                        f"Offer {member['trade_id'][:16]}... still holds up a joint "
+                        f"cancel: {outcome} ({classification.get('reason_code')}), "
+                        "coins spent on chain: "
+                        + "/".join(sorted(map(str, chain[operation_id]))),
+                    )
             if not all_settled:
                 return False
             filled_peer = OfferManager._filled_peer_operation_id(manifest)
