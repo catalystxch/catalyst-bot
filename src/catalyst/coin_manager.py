@@ -8186,6 +8186,7 @@ class CoinManager:
             soft_budget_bypass_reason=(
                 "fee pool below its urgent floor" if urgent else None
             ),
+            budget_exempt=True,
         )
 
     def _smart_topup_wallet(
@@ -8198,8 +8199,15 @@ class CoinManager:
         is_cat: bool = False,
         tier_is_empty: bool = False,
         soft_budget_bypass_reason: Optional[str] = None,
+        budget_exempt: bool = False,
     ) -> bool:
         """Smart topup for one wallet. Returns True if an action was taken.
+
+        ``budget_exempt`` keeps fee coins out of the trading top-up budget:
+        they are tiny and already capped by their own target. Live 30 Dec a
+        used-up budget refused every fee refill until 10 of 50 were left, and
+        each refusal paused all other refills for up to an hour. The hard
+        reserve guard still applies.
 
         Two-step process (mirrors coin_prep_worker):
           Step 1: Send-to-self to create an intermediate coin of exact size
@@ -8375,7 +8383,9 @@ class CoinManager:
                 # spares already on hand the spend is bounded by what
                 # we already hold (hard reserve still applies inside
                 # _check_topup_reserve_guards).
-                bypass_pre_clamp = tier_is_empty or bool(soft_budget_bypass_reason)
+                bypass_pre_clamp = (
+                    tier_is_empty or bool(soft_budget_bypass_reason) or budget_exempt
+                )
                 if not bypass_pre_clamp:
                     requested_pool_mojos = num_to_create * trading_size_mojos
                     excess_mojos_pre = self._unlocked_excess_spare_mojos(
@@ -8453,7 +8463,12 @@ class CoinManager:
                         is_cat=is_cat,
                         tier_is_empty=tier_is_empty,
                         inventory=inventory,
-                        soft_budget_bypass_reason=soft_budget_bypass_reason,
+                        soft_budget_bypass_reason=(
+                            soft_budget_bypass_reason
+                            or (
+                                "fee coins, capped by target" if budget_exempt else None
+                            )
+                        ),
                     )
 
                     if not guard_ok:
@@ -8485,10 +8500,11 @@ class CoinManager:
                             # F49: record successful spend against the topup
                             # pool budget so the next cycle knows what's left.
                             try:
-                                self._record_topup_pool_spend(
-                                    is_cat=is_cat,
-                                    amount_mojos=pool_amount_mojos,
-                                )
+                                if not budget_exempt:
+                                    self._record_topup_pool_spend(
+                                        is_cat=is_cat,
+                                        amount_mojos=pool_amount_mojos,
+                                    )
                             except Exception as _budget_err:
                                 log_event(
                                     "debug",

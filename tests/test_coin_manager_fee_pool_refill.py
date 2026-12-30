@@ -94,3 +94,77 @@ def test_worker_refills_an_urgent_fee_pool_before_the_trading_tiers():
         "_tier_order = (\n                    []\n                    if _fee_refilled_first"
         in (source)
     )
+
+
+def _split_with_spent_budget(name, **kwargs):
+    """Run a real refill with the trading budget used up (live 30 Dec)."""
+    manager = coin_manager.CoinManager()
+    reserve = {
+        "coin": {
+            "amount": 10**12,
+            "puzzle_hash": "0x" + "11" * 32,
+            "parent_coin_info": "0x" + "22" * 32,
+        },
+        "coin_id": "0x" + "33" * 32,
+    }
+    balance = {"wallet_balance": {"confirmed_wallet_balance": 10**14}}
+    keep = lambda records, **_kwargs: records  # noqa: E731
+    with (
+        patch.object(coin_manager.cfg, "TOPUP_POOL_XCH", "3.2821"),
+        patch.object(coin_manager.cfg, "XCH_RESERVE", "0"),
+        patch("database.get_setting", return_value=str(14_031_600_000_000)),
+        patch("wallet.get_wallet_balance", return_value=balance),
+        patch.object(
+            coin_manager,
+            "_get_free_coins_rpc",
+            return_value={"confirmed_records": [reserve]},
+        ),
+        patch.object(
+            coin_manager,
+            "_classify_coins",
+            return_value={"reserve": [reserve], "small": []},
+        ),
+        patch.object(
+            coin_manager,
+            "_filter_unallocated_deposit_sources",
+            side_effect=lambda records, **_kwargs: (records, 0),
+        ),
+        patch("database.get_all_coins_state", return_value={}),
+        patch.object(manager, "_filter_backed_off_topup_sources", side_effect=keep),
+        patch.object(manager, "_unlocked_excess_spare_mojos", return_value=0),
+        patch.object(manager, "_two_step_split", return_value=True) as split,
+        patch.object(manager, "_record_topup_pool_spend") as record,
+        patch.object(coin_manager, "log_event"),
+    ):
+        manager._smart_topup_wallet(
+            name,
+            wallet_id=1,
+            inventory={"reserve": [reserve], "small": []},
+            trading_size_mojos=FEE_COIN,
+            needed=10,
+            is_cat=False,
+            **kwargs,
+        )
+    return manager, split, record
+
+
+def test_low_fee_pool_is_not_held_back_by_the_trading_budget():
+    _result, smart_topup = _refill(13)
+
+    assert smart_topup.call_args.kwargs["budget_exempt"] is True
+
+
+def test_budget_exempt_refill_splits_and_leaves_the_budget_alone():
+    manager, split, record = _split_with_spent_budget("XCH-fees", budget_exempt=True)
+
+    split.assert_called_once()
+    assert split.call_args.kwargs["num_to_create"] == 10
+    record.assert_not_called()
+    assert manager._topup_budget_backoff_until == 0
+
+
+def test_trading_refill_still_stops_at_the_budget():
+    manager, split, _record = _split_with_spent_budget("XCH-inner")
+
+    split.assert_not_called()
+    assert manager._topup_budget_backoff_until > 0
