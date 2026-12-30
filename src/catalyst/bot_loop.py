@@ -362,7 +362,7 @@ def map_sage_terminal_offer_status(
             )
             if expiry_dt.tzinfo is None:
                 expiry_dt = expiry_dt.replace(tzinfo=timezone.utc)
-            if expiry_dt.timestamp() <= time.time():
+            if expiry_dt.timestamp() <= now_ts:
                 return "expired"
         except Exception:
             pass
