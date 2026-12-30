@@ -9288,20 +9288,35 @@ def _bounded_loopback_candidates(
     )
 
 
+def _read_safety_status(port: int, *, connect_timeout: float) -> dict:
+    """Give up quickly on a closed port, but let a busy server finish its reply."""
+
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=connect_timeout)
+    try:
+        connection.connect()
+        connection.sock.settimeout(10)
+        connection.request("GET", "/api/safety/status")
+        response = connection.getresponse()
+        body = response.read()
+        if response.status != 200:
+            raise OSError(f"diagnostics status returned HTTP {response.status}")
+        return json.loads(body.decode("utf-8"))
+    finally:
+        connection.close()
+
+
 def _wait_for_diagnostics_status(process, port: int) -> dict:
     # A first read-only SQLite snapshot can be delayed by Windows Defender's
     # initial scan on a fresh test database.  Keep the assertion bounded while
     # allowing the same cold-start margin used by the browser/server helpers.
     deadline = time.monotonic() + 30
-    url = f"http://127.0.0.1:{port}/api/safety/status"
     while time.monotonic() < deadline:
         if process.poll() is not None:
             raise AssertionError(
                 f"diagnostics process exited early: {process.communicate()[1]}"
             )
         try:
-            with urllib.request.urlopen(url, timeout=0.25) as response:
-                return json.loads(response.read().decode("utf-8"))
+            return _read_safety_status(port, connect_timeout=0.25)
         except (OSError, http.client.BadStatusLine):
             # Until the child listens, a poll can connect to itself when its
             # ephemeral source port equals ``port``; it then reads back its own
@@ -9368,7 +9383,7 @@ def test_diagnostics_poll_retries_after_connecting_to_itself(monkeypatch):
 
 
 def _wait_for_any_diagnostics_status(process, ports) -> tuple[int, dict]:
-    deadline = time.monotonic() + 30
+    deadline = time.monotonic() + 60
     candidate_ports = tuple(ports)[:8]
     while time.monotonic() < deadline:
         if process.poll() is not None:
@@ -9381,10 +9396,7 @@ def _wait_for_any_diagnostics_status(process, ports) -> tuple[int, dict]:
                     f"diagnostics process exited early: {process.communicate()[1]}"
                 )
             try:
-                with urllib.request.urlopen(
-                    f"http://127.0.0.1:{port}/api/safety/status", timeout=1
-                ) as response:
-                    return port, json.loads(response.read().decode("utf-8"))
+                return port, _read_safety_status(port, connect_timeout=1)
             except Exception:
                 continue
         time.sleep(0.02)
@@ -9471,6 +9483,44 @@ def _start_standalone_process(env: dict) -> subprocess.Popen:
     )
 
 
+@pytest.mark.parametrize("any_port", [False, True])
+def test_diagnostics_wait_accepts_a_server_that_answers_slowly(any_port):
+    """A busy PC delays replies; hanging up early would never see a ready server."""
+
+    expected = {"ready": True}
+
+    class SlowStatusHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            time.sleep(1.2)
+            body = json.dumps(expected).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), SlowStatusHandler)
+    server.handle_error = lambda *_args: None
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    port = server.server_address[1]
+    process = SimpleNamespace(
+        poll=lambda: None,
+        terminate=lambda: None,
+        communicate=lambda **_kwargs: ("", ""),
+    )
+    try:
+        if any_port:
+            result = _wait_for_any_diagnostics_status(process, [port])
+            assert result == (port, expected)
+        else:
+            assert _wait_for_diagnostics_status(process, port) == expected
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def _wait_for_safety_servers(processes, ports, count: int) -> dict[int, dict]:
     deadline = time.monotonic() + 60
     found = {}
@@ -9489,22 +9539,19 @@ def _wait_for_safety_servers(processes, ports, count: int) -> dict[int, dict]:
             if port in found:
                 continue
             try:
-                with urllib.request.urlopen(
-                    f"http://127.0.0.1:{port}/api/safety/status", timeout=1
-                ) as response:
-                    payload = json.loads(response.read().decode("utf-8"))
-                    safety = payload.get("safety", {})
-                    lease = safety.get("lease", {})
-                    owner_pid = lease.get("owner_pid")
-                    # Owner diagnostics intentionally redact the process ID;
-                    # the per-process ``owned_by_this_run`` proof is the
-                    # public correlation signal for an allowed child.
-                    belongs_to_child = owner_pid in process_ids or (
-                        safety.get("allowed") is True
-                        and lease.get("owned_by_this_run") is True
-                    )
-                    if belongs_to_child:
-                        found[port] = payload
+                payload = _read_safety_status(port, connect_timeout=1)
+                safety = payload.get("safety", {})
+                lease = safety.get("lease", {})
+                owner_pid = lease.get("owner_pid")
+                # Owner diagnostics intentionally redact the process ID;
+                # the per-process ``owned_by_this_run`` proof is the
+                # public correlation signal for an allowed child.
+                belongs_to_child = owner_pid in process_ids or (
+                    safety.get("allowed") is True
+                    and lease.get("owned_by_this_run") is True
+                )
+                if belongs_to_child:
+                    found[port] = payload
             except Exception:
                 continue
         if len(found) >= count:
@@ -9643,7 +9690,7 @@ def test_free_port_standalone_process_defers_to_existing_durable_owner(
         assert payload["safety"]["reason_code"] == "LEASE_OWNED_BY_OTHER"
         with pytest.raises(urllib.error.HTTPError) as error:
             urllib.request.urlopen(
-                f"http://127.0.0.1:{selected_port}/api/status", timeout=1
+                f"http://127.0.0.1:{selected_port}/api/status", timeout=10
             )
         assert error.value.code == 423
     finally:

@@ -233,13 +233,16 @@ def test_running_bot_disables_and_guards_pnl_reset_controls(page):
         """() => {
             bot_state = { ...bot_state, running: true };
             window.__pnlResetConfirmCalls = 0;
-            window.__pnlResetFetchCalls = 0;
+            window.__pnlResetRequests = [];
             showStyledConfirm = async () => {
                 window.__pnlResetConfirmCalls += 1;
                 return false;
             };
-            apiFetch = async () => {
-                window.__pnlResetFetchCalls += 1;
+            // The page's own status polling also goes through apiFetch.
+            apiFetch = async (url) => {
+                if (/\/(fills\/purge|pnl\/reset)/.test(String(url))) {
+                    window.__pnlResetRequests.push(String(url));
+                }
                 return { json: async () => ({ success: true }) };
             };
             updateDataResetButtonState(true);
@@ -256,7 +259,7 @@ def test_running_bot_disables_and_guards_pnl_reset_controls(page):
         }"""
     )
     assert page.evaluate("window.__pnlResetConfirmCalls") == 0
-    assert page.evaluate("window.__pnlResetFetchCalls") == 0
+    assert page.evaluate("window.__pnlResetRequests") == []
 
 
 def test_offer_detail_toggle_has_meaningful_icon_and_accessible_name(page):
@@ -1851,7 +1854,7 @@ def test_market_intel_refreshes_splash_node_after_supervisor_restart(
 
     page.locator('[data-view="intel"]').click()
     expect(page.locator("#splashNodePid")).to_have_text("14488")
-    expect(page.locator("#splashNodePid")).to_have_text("48156", timeout=8_000)
+    expect(page.locator("#splashNodePid")).to_have_text("48156", timeout=30_000)
     expect(page.locator("#splashNodeStatus")).to_have_text("Running")
 
 

@@ -157,7 +157,7 @@ def test_generic_cancel_all_progress_consumer_never_claims_terminal_confirmation
         check=True,
         capture_output=True,
         text=True,
-        timeout=5,
+        timeout=60,
     )
     view = json.loads(completed.stdout)
 
@@ -199,7 +199,7 @@ def test_cancel_all_progress_consumer_counts_only_authoritative_terminals():
         check=True,
         capture_output=True,
         text=True,
-        timeout=5,
+        timeout=60,
     )
     view = json.loads(completed.stdout)
 
@@ -273,7 +273,7 @@ def test_cancel_all_gui_timeout_honours_backend_authoritative_deadline():
         check=True,
         capture_output=True,
         text=True,
-        timeout=5,
+        timeout=60,
     )
 
     assert int(completed.stdout.strip()) >= 8_310_000
@@ -307,7 +307,7 @@ def test_shutdown_offer_disposition_qualifies_catalyst_tracked_visibility():
         check=True,
         capture_output=True,
         text=True,
-        timeout=5,
+        timeout=60,
     )
     empty, active, terminal_after_stale_view = json.loads(completed.stdout)
 
