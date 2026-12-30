@@ -8116,6 +8116,233 @@ def test_startup_frees_a_joint_cancel_with_a_taken_offer(
     assert len(case.cohort.batch_effects) == 1  # recovery never sends a cancel
 
 
+def _submit_joint_cancel_blocked_at(monkeypatch, *, blocked_step, seed):
+    """Three offers in one cancel; the safety check refuses ``blocked_step``."""
+
+    trade_ids = [f"{0x100 + index:064x}" for index in range(3)]
+    fingerprint = mutation_gate.wallet_fingerprint_hash(_binding().fingerprint)
+    for index, trade_id in enumerate(trade_ids):
+        _seed_task7_created_offer(
+            trade_id=trade_id,
+            coin_id=f"{0x1000 + index:064x}",
+            intent_seed=f"{seed}-{index}",
+            wallet_fingerprint_hash=fingerprint,
+        )
+
+    def batch_effect(*_args, _identity_recheck=None, **_kwargs):
+        for step in (
+            "cancel_offers",
+            "rpc:cancel_offers:send",
+            "cancel_offers:fee",
+            "rpc:create_transaction:send",
+            "cancel_offers:sign",
+            "rpc:sign_coin_spends:send",
+            "cancel_offers:submit",
+            "rpc:submit_transaction:send",
+            "rpc:submit_transaction:retry_send",
+        ):
+            _identity_recheck(step)
+        pytest.fail("the blocked step was allowed")
+
+    _stub_cancel_continuation_authority(
+        monkeypatch,
+        effect=lambda *_a, **_k: pytest.fail("serial cancel is forbidden"),
+        batch_effect=batch_effect,
+        identity_count=40,
+    )
+    allowed = mutation_gate.require_fresh_wallet_operation_continuation
+
+    def refuse_one_step(permit, snapshot, operation, blocker, intent):
+        if operation == f"wallet:cancel_offer:{blocked_step}:identity":
+            raise mutation_gate.MutationBlocked("WALLET_IDENTITY_MISMATCH", operation)
+        return allowed(permit, snapshot, operation, blocker, intent)
+
+    monkeypatch.setattr(
+        mutation_gate, "require_fresh_wallet_operation_continuation", refuse_one_step
+    )
+    monkeypatch.setattr(
+        offer_manager, "get_effective_transaction_fee_mojos", lambda: 13_079_100
+    )
+    pool = FeeCoinPool()
+    pool.refresh(
+        [
+            {"coin_id": f"{0x5000 + index:064x}", "coin": {"amount": 500_000_000}}
+            for index in range(3)
+        ]
+    )
+    manager = OfferManager()
+    manager._fee_pool = pool
+    results = manager.cancel_offers(trade_ids, force_storm=True)
+    return SimpleNamespace(
+        manager=manager,
+        trade_ids=trade_ids,
+        operations=[f"cancel:{trade_id}" for trade_id in trade_ids],
+        results=results,
+    )
+
+
+@pytest.mark.parametrize(
+    "blocked_step",
+    [
+        "cancel_offers",
+        "cancel_offers:fee",
+        "rpc:sign_coin_spends:send",
+        "cancel_offers:submit",
+        "rpc:submit_transaction:send",
+    ],
+)
+def test_joint_cancel_stopped_before_sending_does_not_lock_trading(
+    isolated_database, monkeypatch, blocked_step
+):
+    """Live 2026-12-30: building a 35-offer cancel was stopped part-way.
+
+    Nothing had been sent, yet it was filed as unknown and froze the bot.
+    """
+    logged = []
+    monkeypatch.setattr(
+        wallet, "slog", lambda *args, **_k: logged.append(args), raising=False
+    )
+
+    case = _submit_joint_cancel_blocked_at(
+        monkeypatch, blocked_step=blocked_step, seed=f"unsent-{blocked_step}"
+    )
+
+    assert {row["outcome"] for row in case.results.values()} == {CANCEL_FAILED}
+    assert database.get_unresolved_offer_operation_blockers() == []
+    assert database.get_runtime_safety_latch()["state"] == "resolved"
+    assert [row["trade_id"] for row in database.get_retryable_failed_offer_cancels()]
+    assert "WALLET_IDENTITY_MISMATCH" in str(logged)
+
+
+@pytest.mark.parametrize("blocked_step", ["rpc:submit_transaction:retry_send"])
+def test_joint_cancel_stopped_after_sending_began_stays_locked(
+    isolated_database, monkeypatch, blocked_step
+):
+    case = _submit_joint_cancel_blocked_at(
+        monkeypatch, blocked_step=blocked_step, seed="maybe-sent"
+    )
+
+    assert {row["outcome"] for row in case.results.values()} == {CANCEL_UNKNOWN}
+    assert len(database.get_unresolved_offer_operation_blockers()) == 3
+    assert database.get_runtime_safety_latch()["state"] == "tripped"
+
+
+def _unknown_joint_cancel(monkeypatch, *, seed, finalized_ago, pending=(), spent=()):
+    """A joint cancel recorded as unknown, with no transaction and no expiry."""
+
+    case = _submit_joint_cancel_blocked_at(
+        monkeypatch, blocked_step="rpc:submit_transaction:retry_send", seed=seed
+    )
+    finalized = max(
+        datetime.fromisoformat(
+            database.get_offer_operation_events(operation)[-1]["created_at"].replace(
+                "Z", "+00:00"
+            )
+        )
+        for operation in case.operations
+    )
+    now = int(finalized.timestamp()) + finalized_ago
+    _stub_active_evidence(monkeypatch, observed_at_unix=now)
+    monkeypatch.setattr(offer_manager, "_full_node_block_time", lambda: now)
+    monkeypatch.setattr(
+        offer_manager, "_coin_spent_on_chain", lambda coin: coin in spent
+    )
+    monkeypatch.setattr(wallet, "get_pending_transactions", lambda: pending)
+    return case
+
+
+def test_startup_frees_a_joint_cancel_that_was_never_sent(
+    isolated_database, monkeypatch
+):
+    case = _unknown_joint_cancel(
+        monkeypatch, seed="unknown-old", finalized_ago=4300, pending=[]
+    )
+
+    result = _run_startup_recovery(monkeypatch)
+
+    assert (result["recovered"], result["remaining"]) == (3, 0)
+    assert database.get_runtime_safety_latch()["state"] == "resolved"
+    for trade_id in case.trade_ids:
+        assert database.get_offer(trade_id)["lifecycle_state"] == "open"
+        existing = case.manager._existing_cancel_result(
+            case.manager._canonical_cancel_intent(trade_id)
+        )
+        assert existing["outcome"] == CANCEL_FAILED
+
+
+@pytest.mark.parametrize(
+    "finalized_ago,pending,spent",
+    [
+        (3700, [], ()),
+        (4300, [{"transaction_id": "3" * 64}], ()),
+        (4300, None, ()),
+        (4300, [], (f"{0x1000:064x}",)),
+    ],
+    ids=["too-recent", "something-pending", "pending-unknown", "coin-spent"],
+)
+def test_startup_keeps_an_unknown_joint_cancel_locked_without_proof(
+    isolated_database, monkeypatch, finalized_ago, pending, spent
+):
+    case = _unknown_joint_cancel(
+        monkeypatch,
+        seed="unknown-unproven",
+        finalized_ago=finalized_ago,
+        pending=pending,
+        spent=spent,
+    )
+
+    result = _run_startup_recovery(monkeypatch)
+
+    assert result["remaining"] == 3
+    assert _last_phases(case.operations) == ["FINALIZED"] * 3
+    assert database.get_runtime_safety_latch()["state"] == "tripped"
+
+
+def _identity_check_that_is_stale(monkeypatch, *, times):
+    allowed = mutation_gate.require_fresh_wallet_operation_continuation
+    stale = {"left": times}
+
+    def check(permit, snapshot, operation, blocker, intent):
+        if operation.endswith(":cancel_offers:identity") and stale["left"]:
+            stale["left"] -= 1
+            raise mutation_gate.MutationBlocked("WALLET_IDENTITY_STALE", operation)
+        return allowed(permit, snapshot, operation, blocker, intent)
+
+    monkeypatch.setattr(
+        mutation_gate, "require_fresh_wallet_operation_continuation", check
+    )
+
+
+@pytest.mark.parametrize("times,sent", [(1, 1), (5, 0)])
+def test_wallet_identity_read_too_long_ago_is_read_again(
+    isolated_database, monkeypatch, times, sent
+):
+    """A busy computer can take over ten seconds between reading and checking."""
+
+    stub = _stub_cancel_continuation_authority
+
+    def stub_then_go_stale(*args, **kwargs):
+        result = stub(*args, **{**kwargs, "identity_count": 60})
+        _identity_check_that_is_stale(monkeypatch, times=times)
+        return result
+
+    monkeypatch.setitem(
+        globals(), "_stub_cancel_continuation_authority", stub_then_go_stale
+    )
+    cohort = _submit_v2_sage_bulk_cohort(
+        monkeypatch,
+        member_count=3,
+        pool_coin_count=3,
+        pool_coin_amount=500_000_000,
+        submitted_transaction_id="1" * 64,
+        seed=f"stale-{times}",
+    )
+
+    assert len(cohort.batch_effects) == sent
+    if not sent:
+        assert database.get_unresolved_offer_operation_blockers() == []
+
+
 def test_startup_keeps_an_unproven_joint_cancel_locked(isolated_database, monkeypatch):
     case = _submit_cancel_then_take_one(
         monkeypatch, seed="taken-startup-unproven", expired=False, taken_status=0

@@ -25629,6 +25629,36 @@ def resolve_cancel_superseded_by_terminal(operation_id: str) -> Dict[str, Any]:
 # Wait this long past the bound before trusting "offer still active": blocks
 # confirmed just before the bound must have synced into Sage's coin state.
 CANCEL_TRANSACTION_EXPIRY_MARGIN_SECONDS = 600
+# Sage 0.14 lets every transaction it builds live this long by default.
+SAGE_TRANSACTION_LIFETIME_SECONDS = 3600
+
+
+def cancel_transaction_expiry(event: Any) -> tuple[Optional[int], bool]:
+    """When this finalized cancel's transaction expires, and is that assumed?
+
+    An unknown joint cancel without a transaction id may never have been built
+    (live 2026-12-30), so it has no expiry to journal.  Had it been sent after
+    all, Sage's own lifetime bounds it.  That default can be changed in Sage,
+    so an assumed expiry also needs proof that Sage has nothing pending.
+    """
+
+    evidence = json.loads(event["evidence_json"])
+    expires_at = evidence.get("transaction_expires_at")
+    if type(expires_at) is int and expires_at > 0:
+        return expires_at, False
+    if (
+        expires_at is not None
+        or event["phase"] != "FINALIZED"
+        or event["outcome"] != "CANCEL_UNKNOWN"
+        or event["transaction_id"]
+        or event["spend_identity"]
+        or not evidence.get("cohort_id")
+    ):
+        return None, False
+    finalized_at = datetime.fromisoformat(
+        str(event["created_at"]).strip().replace("Z", "+00:00")
+    )
+    return int(finalized_at.timestamp()) + SAGE_TRANSACTION_LIFETIME_SECONDS, True
 
 
 def _has_coin_prep_cancellation_fee(conn: sqlite3.Connection, cohort_id: Any) -> bool:
@@ -25728,7 +25758,7 @@ def resolve_cancel_transaction_expired(
         ):
             conn.commit()
             return {"resolved": False, "reason": "coin_prep_cancel_not_supported"}
-        expires_at = finalized_evidence.get("transaction_expires_at")
+        expires_at, expiry_is_assumed = cancel_transaction_expiry(finalized)
         bundle_is_dead = (
             filled_peer_operation_id is not None
             and _cancel_peer_was_filled(conn, filled_peer_operation_id, finalized)
@@ -25742,6 +25772,16 @@ def resolve_cancel_transaction_expired(
         ):
             conn.commit()
             return {"resolved": False, "reason": "transaction_not_expired"}
+        if (
+            not bundle_is_dead
+            and expiry_is_assumed
+            and not (
+                type(active_proof) is dict
+                and active_proof.get("nothing_pending_in_wallet") is True
+            )
+        ):
+            conn.commit()
+            return {"resolved": False, "reason": "wallet_may_have_it_pending"}
         intent_id = finalized["intent_id"]
         trade_id = finalized_evidence.get("trade_id")
         intent_row = conn.execute(
