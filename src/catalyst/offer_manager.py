@@ -11069,9 +11069,8 @@ class OfferManager:
         observed = datetime.fromisoformat(
             str(observed_at).strip().replace("Z", "+00:00")
         )
-        events = database.get_offer_operation_events(operation_id)
-        expires_at = json.loads(events[-1]["evidence_json"]).get(
-            "transaction_expires_at"
+        expires_at, _assumed = database.cancel_transaction_expiry(
+            database.get_offer_operation_events(operation_id)[-1]
         )
         return bool(
             observed.tzinfo is not None
@@ -11354,6 +11353,9 @@ class OfferManager:
                 intent.operation_id, intent.intent_id, bundle_is_dead=bundle_is_dead
             ):
                 return False
+            _expires_at, expiry_is_assumed = database.cancel_transaction_expiry(
+                database.get_offer_operation_events(intent.operation_id)[-1]
+            )
             resolved = database.resolve_cancel_transaction_expired(
                 intent.operation_id,
                 observed_at_unix=int(observed.timestamp()),
@@ -11363,6 +11365,11 @@ class OfferManager:
                     "intent_id": intent.intent_id,
                     "trade_id": intent.trade_id,
                     "inputs_unspent_on_chain": True,
+                    "nothing_pending_in_wallet": (
+                        expiry_is_assumed
+                        and not bundle_is_dead
+                        and wallet.get_pending_transactions() == []
+                    ),
                 },
                 filled_peer_operation_id=filled_peer_operation_id,
             )

@@ -27,11 +27,12 @@ import time
 from dotenv import load_dotenv
 from config import cfg
 import mutation_gate
-from cancel_outcomes import CANCEL_UNKNOWN, cancellation_result
+from cancel_outcomes import CANCEL_FAILED, CANCEL_UNKNOWN, cancellation_result
 from database import (
     _issue_wallet_effect_adapter_outcome_attestation,
     _take_wallet_effect_adapter_facade_authority,
 )
+from super_log import slog
 
 load_dotenv()
 
@@ -393,6 +394,31 @@ def _blocked_offer_creation_continuation(
     result = _blocked_mutation(reason)
     result["_catalyst_effect_attempted"] = effect_attempted
     return result
+
+
+# Every step of a Sage joint cancel before its signed bundle is handed over.
+# These only build and sign (``auto_submit`` is False), so a cancel stopped
+# after nothing but these steps was never sent.  A step not listed here counts
+# as possibly sent.
+_SAGE_JOINT_CANCEL_BUILD_STEPS = frozenset(
+    {
+        "cancel_offers",
+        "rpc:cancel_offers",
+        "rpc:cancel_offers:send",
+        "cancel_offers:fee",
+        "rpc:create_transaction",
+        "rpc:create_transaction:send",
+        "cancel_offers:sealed_submit",
+        "cancel_offers:sign",
+        "rpc:sign_coin_spends",
+        "rpc:sign_coin_spends:send",
+        "cancel_offers:submit",
+        "rpc:submit_transaction",
+    }
+)
+# A busy computer can take longer than the identity's maximum age between
+# reading it and checking it.  Read it again before giving up.
+_IDENTITY_RECHECK_ATTEMPTS = 3
 
 
 def _blocked_offer_cancel_continuation(
@@ -765,6 +791,31 @@ def _run_offer_operation_continuation(
     if state is None:
         return blocked_result()
     effect_attempted = False
+    passed_steps: set[str] = set()
+
+    def stopped_result(reason_code: str):
+        slog(
+            "WALLET",
+            "A wallet action was stopped before it finished",
+            {
+                "action": adapter_method,
+                "reason": reason_code,
+                "steps_passed": sorted(passed_steps),
+            },
+            level="warn",
+        )
+        return blocked_result(
+            reason_code,
+            effect_attempted=effect_attempted,
+            **(
+                {"never_sent": True}
+                if adapter_method == "cancel_offers_batch"
+                and WALLET_TYPE == "sage"
+                and passed_steps <= _SAGE_JOINT_CANCEL_BUILD_STEPS
+                else {}
+            ),
+        )
+
     try:
         try:
             operation = _exact_continuation_text(operation_id, "operation_id")
@@ -809,17 +860,23 @@ def _run_offer_operation_continuation(
             safe_step = (
                 step if type(step) is str and step and len(step) <= 64 else "effect"
             )
-            with _wallet_identity_observation_lock:
-                fresh_snapshot = _identity_from_adapter(adapter)
-                checked_binding, checked_adapter, _step_decision = (
-                    mutation_gate.require_fresh_wallet_operation_continuation(
-                        state.permit,
-                        fresh_snapshot,
-                        f"{wallet_operation}:{safe_step}:identity",
-                        operation,
-                        intent,
-                    )
-                )
+            for attempts_left in reversed(range(_IDENTITY_RECHECK_ATTEMPTS)):
+                try:
+                    with _wallet_identity_observation_lock:
+                        fresh_snapshot = _identity_from_adapter(adapter)
+                        checked_binding, checked_adapter, _step_decision = (
+                            mutation_gate.require_fresh_wallet_operation_continuation(
+                                state.permit,
+                                fresh_snapshot,
+                                f"{wallet_operation}:{safe_step}:identity",
+                                operation,
+                                intent,
+                            )
+                        )
+                    break
+                except mutation_gate.MutationBlocked as exc:
+                    if exc.reason_code != "WALLET_IDENTITY_STALE" or not attempts_left:
+                        raise
             if (
                 mutation_gate.wallet_identity_binding_digest(checked_binding)
                 != mutation_gate.wallet_identity_binding_digest(binding)
@@ -830,6 +887,7 @@ def _run_offer_operation_continuation(
                     f"{wallet_operation}:{safe_step}",
                 )
             effect_attempted = True
+            passed_steps.add(safe_step)
 
         callback_kwargs["_identity_recheck"] = identity_recheck
         callback = getattr(adapter, adapter_method)
@@ -854,15 +912,9 @@ def _run_offer_operation_continuation(
         result["_catalyst_effect_attempted"] = effect_attempted
         return result
     except mutation_gate.MutationBlocked as exc:
-        return blocked_result(
-            exc.reason_code,
-            effect_attempted=effect_attempted,
-        )
+        return stopped_result(exc.reason_code)
     except Exception:
-        return blocked_result(
-            "WALLET_MUTATION_FAILED",
-            effect_attempted=effect_attempted,
-        )
+        return stopped_result("WALLET_MUTATION_FAILED")
     finally:
         try:
             mutation_gate.exit_wallet_mutation(state.permit)
@@ -1602,14 +1654,23 @@ def cancel_offers_batch(
         reason_code: str = "OFFER_CANCEL_CONTINUATION_INVALID",
         *,
         effect_attempted: bool = False,
+        never_sent: bool = False,
     ):
-        result = {
-            trade_id: _blocked_offer_cancel_continuation(
-                reason_code,
-                effect_attempted=effect_attempted,
+        if never_sent:
+            shared = cancellation_result(
+                CANCEL_FAILED,
+                method="bulk_rpc",
+                raw_response={"success": False, "reason_code": reason_code},
+                error="REJECTED",
             )
-            for trade_id in trade_ids
-            if type(trade_id) is str
+        else:
+            shared = cancellation_result(
+                CANCEL_UNKNOWN,
+                method="continuation",
+                raw_response={"reason_code": reason_code},
+            )
+        result = {
+            trade_id: dict(shared) for trade_id in trade_ids if type(trade_id) is str
         }
         result["_catalyst_effect_attempted"] = effect_attempted
         return result

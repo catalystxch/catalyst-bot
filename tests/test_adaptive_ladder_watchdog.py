@@ -6,6 +6,8 @@ import threading
 from decimal import Decimal
 from types import SimpleNamespace
 
+import pytest
+
 import bot_loop
 import config
 import database
@@ -267,3 +269,77 @@ def test_auto_heal_cancels_only_offers_flagged_on_every_pass(monkeypatch):
         loop._run_ladder_watchdog()
 
     assert [sorted(f["trade_ids"]) for f in flows] == [["stuck"]]
+
+
+@pytest.mark.parametrize(
+    "coin_tier,size_cat,size_xch,flagged",
+    [
+        ("mid", "28911", "2.93", False),  # its own tier's whole coin
+        ("outer", "28911", "2.93", True),  # another tier's coin
+        ("mid", "20000", "2.93", True),  # only part of its coin
+        ("mid", "28911", "1.90", True),  # under half the tier size
+        ("mid", "28911", "4.90", True),  # bigger than the tier size
+    ],
+)
+def test_sell_posted_smaller_to_fit_its_coin_is_not_a_misfit(
+    monkeypatch, coin_tier, size_cat, size_xch, flagged
+):
+    """Live 2026-12-30: 35 of 50 sells were cancelled for being ~30% small.
+
+    The price had moved, so each sold the whole coin made for its tier, as
+    intended. Cancelling them could only post the same sizes again.
+    """
+    row = {
+        "trade_id": "sell-1",
+        "price_xch": "0.0001",
+        "size_xch": size_xch,
+        "size_cat": size_cat,
+        "tier": "mid",
+    }
+    coin = {
+        "trade_id": "sell-1",
+        "assigned_tier": coin_tier,
+        "amount_mojos": 28911000,
+    }
+    monkeypatch.setattr(
+        database,
+        "get_open_offers",
+        lambda *, side, cat_asset_id: [row] if side == "sell" else [],
+    )
+    monkeypatch.setattr(
+        database, "get_locked_coins", lambda kind: [coin] if kind == "cat" else []
+    )
+    monkeypatch.setattr(bot_loop, "_get_wallet_confirmed_locked_coin_ids", set)
+    monkeypatch.setattr(config, "get_buy_tier_size_xch", lambda _tier: "4.1604")
+    monkeypatch.setattr(config, "get_sell_tier_size_xch", lambda _tier: "4.1604")
+    monkeypatch.setattr(bot_loop.cfg, "CAT_DECIMALS", 3, raising=False)
+    issues = []
+    audit = ladder_watchdog.run_periodic_audit
+    monkeypatch.setattr(
+        ladder_watchdog,
+        "run_periodic_audit",
+        lambda **kwargs: issues.extend(audit(**kwargs)) or [],
+    )
+    loop = bot_loop.BotLoop.__new__(bot_loop.BotLoop)
+    loop.coin_manager = SimpleNamespace(
+        _lock=threading.Lock(),
+        _xch_total_coins=0,
+        _cat_total_coins=1,
+        _xch_coins=0,
+        _cat_coins=0,
+        _xch_locked_coins=0,
+        _cat_locked_coins=1,
+        _get_live_offer_targets=lambda: {"buy": 0, "sell": 1},
+    )
+    loop.fill_tracker = SimpleNamespace(_last_fill_time={})
+    loop._watchdog_post_fill_cooldown_secs = 60
+    loop._watchdog_violation_streaks = {}
+    loop._watchdog_persistence_threshold = 5
+    loop._event_bus = None
+    loop._loop_count = 10
+    loop._close_gap_engaged = lambda: False
+
+    loop._run_ladder_watchdog()
+
+    codes = [issue.code for issue in issues]
+    assert ("ladder_size_taper_violated" in codes) is flagged

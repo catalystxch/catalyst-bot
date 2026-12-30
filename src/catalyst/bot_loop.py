@@ -4483,6 +4483,50 @@ class BotLoop:
             out.append(offer)
         return out
 
+    @staticmethod
+    def _accept_sells_fitted_to_their_coin(
+        offers: list, tier_sizes_xch: dict, locked_cat_rows: list
+    ) -> list:
+        """Count a sell posted smaller to fit its own tier's coin as full size.
+
+        When the sell price falls, a tier-size sell needs more CAT than its
+        coin holds, so the ladder sells that whole coin instead.  Cancelling
+        such a sell can only post the same size again, yet the watchdog
+        cancelled 35 of 50 of them (live 2026-12-30).
+        """
+
+        coins = {
+            str(row.get("trade_id") or ""): row
+            for row in locked_cat_rows or []
+            if row.get("trade_id")
+        }
+        out = []
+        for offer in offers or []:
+            tier = str(offer.get("tier") or "").lower()
+            coin = coins.get(str(offer.get("trade_id") or ""))
+            target = tier_sizes_xch.get(tier)
+            try:
+                if (
+                    coin is not None
+                    and target
+                    and str(coin.get("assigned_tier") or "").lower() == tier
+                    and target * OfferManager._SELL_SHRINK_MIN_FRACTION
+                    <= offer["size_xch"]
+                    < target
+                    and abs(
+                        Decimal(str(offer.get("size_cat")))
+                        * Decimal(10) ** int(getattr(cfg, "CAT_DECIMALS", 3))
+                        - int(coin["amount_mojos"])
+                    )
+                    <= 1
+                ):
+                    offer = {**offer, "size_xch": target}
+            except (ArithmeticError, KeyError, TypeError, ValueError):
+                # An unreadable size is judged as it stands.
+                pass
+            out.append(offer)
+        return out
+
     def _close_gap_engaged(self) -> bool:
         """Close the Gap is running, or still owes the inner tier a return."""
         try:
@@ -6963,6 +7007,10 @@ class BotLoop:
         except Exception:
             xch_locked = cat_locked = 0
             xch_external_locked = cat_external_locked = 0
+            cat_locked_rows = []
+        offers_sell = self._accept_sells_fitted_to_their_coin(
+            offers_sell, sell_sizes, cat_locked_rows
+        )
 
         # Per-side layout detection. The watchdog's "reversed" mode expects
         # inner to be the LARGEST tier; "standard" expects inner SMALLEST.
