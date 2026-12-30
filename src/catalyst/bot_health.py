@@ -1695,11 +1695,14 @@ def _pending_merge_outputs(wallet_type: str) -> list:
     """
     outputs = []
     try:
-        import database
+        from database import (
+            get_coin_prep_operation_for_observation,
+            get_submitted_coin_prep_awaiting_confirmation,
+        )
 
-        pending = database.get_submitted_coin_prep_awaiting_confirmation()
+        pending = get_submitted_coin_prep_awaiting_confirmation()
         for item in pending or []:
-            operation = database.get_coin_prep_operation_for_observation(
+            operation = get_coin_prep_operation_for_observation(
                 str(item.get("operation_id") or "")
             )
             if operation.get("operation_kind") != "combine":
