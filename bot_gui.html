@@ -7098,12 +7098,13 @@
 
         .coin-prep-confirm-layout {
             display: grid;
-            grid-template-columns: minmax(0, 1.35fr) minmax(300px, 0.85fr);
+            grid-template-columns: minmax(0, 1fr);
             grid-template-areas:
-                "hero hero"
-                "reason reason"
-                "summary aside"
-                "actions actions";
+                "hero"
+                "reason"
+                "aside"
+                "summary"
+                "actions";
             gap: var(--coin-prep-section-gap);
             align-items: start;
         }
@@ -7132,10 +7133,23 @@
 
         .coin-prep-confirm-summary {
             grid-area: summary;
-            display: flex;
-            flex-direction: column;
-            gap: var(--coin-prep-section-gap);
+            display: block;
         }
+
+        .coin-prep-confirm-summary > summary,
+        .coin-prep-fee-advanced > summary {
+            cursor: pointer;
+            padding: 10px 0;
+            color: var(--text-secondary);
+        }
+
+        .coin-prep-fee-maximum {
+            margin: 12px 0;
+            font-size: 1.25em;
+            color: var(--text-primary);
+        }
+
+        .coin-prep-fee-maximum strong { font-variant-numeric: tabular-nums; }
 
         .coin-prep-confirm-summary .coin-prep-side-grid {
             margin-bottom: 0;
@@ -7204,7 +7218,11 @@
         .coin-prep-confirm-actions {
             grid-area: actions;
             margin-top: 0;
-            padding-top: 0;
+            position: sticky;
+            bottom: 0;
+            padding: 12px 0;
+            background: var(--bg-primary, #0f172a);
+            z-index: 2;
         }
 
         .coin-prep-phase {
@@ -7560,8 +7578,8 @@
                 grid-template-areas:
                     "hero"
                     "reason"
-                    "summary"
                     "aside"
+                    "summary"
                     "actions";
             }
 
@@ -11917,7 +11935,8 @@
                 <!-- Reason banner (shown when re-prep is triggered by settings change) -->
                 <div id="cpReasonBanner" class="coin-prep-confirm-reason" style="display: none; border-radius: 10px; padding: 14px; font-size: 0.92em; line-height: 1.6;"></div>
                 
-                <div class="coin-prep-confirm-summary">
+                <details class="coin-prep-confirm-summary" id="cpPlanDetails">
+                <summary>Coin plan details</summary>
                 <div class="coin-prep-side-grid">
                     <div class="coin-prep-side coin-prep-side--buy" id="cpConfirmBuySide">
                         <div class="coin-prep-side-title" style="color:var(--status-success);">
@@ -11951,12 +11970,21 @@
                         </div>
                     </div>
                 </div>
-                </div>
+                </details>
 
                 <div class="coin-prep-confirm-aside">
                 <div class="coin-prep-fee-panel" id="cpFeePanel" aria-live="polite">
                     <h4>Network fee approval</h4>
                     <div id="cpFeeStatus">Requesting a current network estimate…</div>
+                    <div class="coin-prep-fee-maximum" id="cpFeeMaximumRow" hidden>
+                        Maximum total fee: <strong id="cpFeeMaximumSummary">--</strong>
+                    </div>
+                    <div class="coin-prep-fee-note" id="cpFeeSizingPrice"></div>
+                    <div class="coin-prep-fee-error" id="cpFeeInputError" role="alert"></div>
+                    <button class="btn btn-config btn-secondary" id="cpFeeRefreshBtn" type="button"
+                            onclick="refreshCoinPrepFeePreview()" style="margin-top:10px; padding:7px 12px;">Refresh fee estimate</button>
+                    <details class="coin-prep-fee-advanced" id="cpFeeAdvanced">
+                    <summary>Fee details and options</summary>
                     <div class="coin-prep-fee-grid" id="cpFeeDetails" style="display:none;">
                         <span class="label">Wallet and pair</span><span class="value" id="cpFeeWalletPair">--</span>
                         <span class="label">Preparation count</span><span class="value" id="cpFeeTxCount">--</span>
@@ -11968,7 +11996,6 @@
                         <span class="label">Estimate source</span><span class="value" id="cpFeeSource">--</span>
                         <span class="label">Evidence</span><span class="value" id="cpFeeEvidence">--</span>
                     </div>
-                    <div class="coin-prep-fee-note" id="cpFeeSizingPrice"></div>
                     <div class="coin-prep-fee-note" id="cpFeeStages"></div>
                     <div class="coin-prep-fee-note" id="cpFeeNetwork"></div>
                     <div class="coin-prep-fee-cap" id="cpFeeCapRow" style="display:none;">
@@ -11976,12 +12003,13 @@
                         <input id="cpFeeMaximumInput" inputmode="decimal" autocomplete="off"
                                oninput="validateCoinPrepFeeMaximum()" aria-describedby="cpFeeCapHelp cpFeeInputError">
                         <div class="coin-prep-fee-note" id="cpFeeCapHelp">This cap includes a protected allowance for cancellation transactions.</div>
-                        <div class="coin-prep-fee-error" id="cpFeeInputError" role="alert"></div>
                     </div>
                     <div class="coin-prep-fee-note" id="cpFeeDisclaimer">A target is not a guarantee of confirmation time. Exact unsigned costs are re-priced before every transaction and CATalyst pauses if the approved cap cannot cover them.</div>
-                    <button class="btn btn-config btn-secondary" id="cpFeeRefreshBtn" type="button"
-                            onclick="refreshCoinPrepFeePreview()" style="margin-top:10px; padding:7px 12px;">Refresh fee estimate</button>
+                    <label><input type="checkbox" id="cpReviewHistory"> Review history reset options before preparing</label>
+                    </details>
                 </div>
+                <details class="coin-prep-fee-advanced">
+                <summary>How coin preparation works</summary>
                 <div class="coin-prep-message">
                     The default fee estimate targets inclusion within 300 seconds per transaction, not total preparation time. Block inclusion and completion times are not guaranteed.
                 </div>
@@ -11996,6 +12024,7 @@
                         <p>The worker sends pool coins, waits for on-chain confirmation, then splits each tier. If a split silently misses, the next run now retries that tier automatically.</p>
                     </div>
                 </div>
+                </details>
                 </div>
 
                 <div class="coin-prep-actions coin-prep-confirm-actions">
@@ -36800,6 +36829,9 @@ function closeCtgErrorModal() {
             if (expired) {
                 setCoinPrepFeeText('cpFeeStatus', 'The fee estimate has expired. Refresh it and review the new maximum before approving Coin Prep.');
                 setCoinPrepFeeLaunchEnabled(false);
+                if (!_coinPrepFeePlanBlocked && !_coinPrepFeeConfirmBusy) {
+                    setCoinPrepFeeText('cpConfirmBtn', 'Refresh fee estimate first');
+                }
             }
             return !expired;
         }
@@ -36819,6 +36851,7 @@ function closeCtgErrorModal() {
             }
             try {
                 const maximum = canonicalCoinPrepMojos(coinPrepXchToMojos(input.value));
+                setCoinPrepFeeText('cpFeeMaximumSummary', `${coinPrepMojosToXch(maximum)} XCH`);
                 const cancellation = canonicalCoinPrepMojos(
                     _coinPrepFeePreview.minimum_cancellation_reserve_mojos
                         ?? _coinPrepFeePreview.estimated_cancellation_fee_mojos
@@ -36861,6 +36894,8 @@ function closeCtgErrorModal() {
             if (panel) panel.style.display = 'block';
             if (details) details.style.display = 'grid';
             if (capRow) capRow.style.display = 'block';
+            const maximumRow = document.getElementById('cpFeeMaximumRow');
+            if (maximumRow) maximumRow.hidden = false;
 
             const wallet = preview.wallet || {};
             const ticker = wallet.ticker || currentCAT?.symbol || currentCAT?.name || 'CAT';
@@ -36923,17 +36958,20 @@ function closeCtgErrorModal() {
             setCoinPrepFeeText('cpFeeNetwork', networkLines.join(' · '));
             setCoinPrepFeeText('cpFeeSizingPrice', coinPrepSizingPriceNotice(preview.sizing_price));
             setCoinPrepFeeText('cpFeeStatus', preview.funded
-                ? 'Review the current estimate and choose the cumulative maximum network fee you approve, including prior spent/held fees and protected cancellation.'
+                ? 'CATalyst will prepare the coins automatically. Approve the maximum below to continue; it includes cancellation protection. History is kept unless you choose otherwise.'
                 : 'The wallet does not have enough selectable XCH fee funding for this estimate.');
 
             const input = document.getElementById('cpFeeMaximumInput');
             if (input) input.value = coinPrepMojosToXch(preview.suggested_maximum_fee_mojos);
+            setCoinPrepFeeText('cpFeeMaximumSummary', `${coinPrepMojosToXch(preview.suggested_maximum_fee_mojos)} XCH`);
             validateCoinPrepFeeMaximum();
             _coinPrepFeeAgeTimer = setInterval(updateCoinPrepFeeFreshness, 1000);
         }
 
         function showCoinPrepFeeUnavailable(reason, providerFailures = [], reasonDetail = '') {
             _coinPrepFeePreview = null;
+            const maximumRow = document.getElementById('cpFeeMaximumRow');
+            if (maximumRow) maximumRow.hidden = true;
             // A plan the wallet cannot fund already says "Balance Too Low".
             if (!_coinPrepFeePlanBlocked) {
                 setCoinPrepFeeText('cpConfirmBtn', 'Fee estimate unavailable');
@@ -36985,6 +37023,8 @@ function closeCtgErrorModal() {
             const requestOptions = options || _coinPrepFeePreviewOptions || buildCoinPrepFeePreviewOptions();
             _coinPrepFeePreviewOptions = { ...requestOptions };
             _coinPrepFeePreview = null;
+            const maximumRow = document.getElementById('cpFeeMaximumRow');
+            if (maximumRow) maximumRow.hidden = true;
             if (_coinPrepFeeAgeTimer !== null) clearInterval(_coinPrepFeeAgeTimer);
             _coinPrepFeeAgeTimer = null;
             const requestSequence = ++_coinPrepFeeRequestSequence;
@@ -36998,6 +37038,9 @@ function closeCtgErrorModal() {
             if (refresh) refresh.disabled = true;
             setCoinPrepFeeText('cpFeeSizingPrice', '');
             setCoinPrepFeeText('cpFeeStatus', 'Requesting a current network estimate…');
+            if (!_coinPrepFeePlanBlocked && !_coinPrepFeeConfirmBusy) {
+                setCoinPrepFeeText('cpConfirmBtn', 'Estimating network fees…');
+            }
             setCoinPrepFeeLaunchEnabled(false);
             try {
                 const response = await apiFetch(`${API_URL}/coin-prep/fee-preview`, {
@@ -37162,10 +37205,7 @@ function closeCtgErrorModal() {
                     cpConfirmBtn.style.cursor = 'wait';
                     cpConfirmBtn.title = '';
                     _coinPrepConfirmReadyText = bootstrapRender
-                        ? bootstrapRender.buttonText
-                        : getCoinPrepBuyHeadroomPct(prepHeadroomPct) === prepHeadroomPct
-                            ? `Yes, Prepare Coins (+${prepHeadroomPct}% headroom)`
-                            : `Yes, Prepare Coins (+${getCoinPrepBuyHeadroomPct(prepHeadroomPct)}% buys, +${prepHeadroomPct}% sells)`;
+                        ? bootstrapRender.buttonText : 'Yes, Prepare Coins';
                     cpConfirmBtn.textContent = 'Estimating network fees…';
                 }
             }
@@ -37276,10 +37316,11 @@ function closeCtgErrorModal() {
             openConfig();
         }
         
-        // Resolves to "keep" | "fresh" | "cancel". When the user has no data
-        // to lose (fresh install / just reset) resolves to "keep" silently
-        // without showing any UI — coin prep proceeds immediately.
+        // Routine preparation preserves history without another question.
+        // History reset remains an explicit advanced option.
         async function askPrepHistoryChoice() {
+            const keepAll = { action: 'proceed', resets: { pnl: false, offers: false, counters: false } };
+            if (!document.getElementById('cpReviewHistory')?.checked) return keepAll;
             let preview = null;
             try {
                 const r = await apiFetch(`${API_URL}/pnl/reset-preview`, { cache: 'no-store' });
@@ -37289,7 +37330,6 @@ function closeCtgErrorModal() {
             }
             // If the probe fails OR the user has nothing worth preserving,
             // skip the modal so the first-run flow stays zero-friction.
-            const keepAll = { action: 'proceed', resets: { pnl: false, offers: false, counters: false } };
             if (!preview || !preview.success || !preview.has_data) {
                 return keepAll;
             }
