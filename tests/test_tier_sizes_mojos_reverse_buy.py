@@ -144,9 +144,13 @@ class TierSizesReverseBuyTests(unittest.TestCase):
     def _patch_cfg(self, stub):
         import config
         import coin_manager
+        import coin_sizing
 
         config.cfg = stub
         coin_manager.cfg = stub
+        padding = patch.object(coin_sizing, "cfg", stub)
+        padding.start()
+        self.addCleanup(padding.stop)
 
     def test_non_reverse_returns_position_equals_size_indexed(self):
         """Non-reverse: position and size are the same thing (inner=biggest)."""

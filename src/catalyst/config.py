@@ -604,6 +604,10 @@ class Config:
         # the rest to subsequent cycles. This prevents costly full-ladder
         # rebuilds from a single price move.
         self.CYCLE_MAX_CANCELS = _int("CYCLE_MAX_CANCELS", 6)
+        # When no spare coin fits an offer that needs a new price, cancel it
+        # first and repost it (at most 5 per side at once). Off: such offers
+        # keep their old price until a spare coin is free.
+        self.REPRICE_CANCEL_FIRST = _bool("REPRICE_CANCEL_FIRST", True)
         # CYCLE_MAX_CREATES removed 2026-04-17 (F77) — was never read by any
         # trading code. The equivalent clamping happens via MAX_POSTS_PER_LOOP
         # and the per-side slot limits (MAX_ACTIVE_BUY/SELL_OFFERS).
@@ -667,6 +671,11 @@ class Config:
         # still enforces the fixed amounts above.
         self.XCH_RESERVE_PCT = _reserve_pct("XCH_RESERVE_PCT")
         self.CAT_RESERVE_PCT = _reserve_pct("CAT_RESERVE_PCT")
+        # Share of each side's balance Smart Settings keeps off the market for
+        # spares, padding, fees and top-ups. Everything else goes on offer.
+        self.KEEP_IN_RESERVE_PCT = _clamped_decimal(
+            "KEEP_IN_RESERVE_PCT", "12", "5", "50"
+        )
 
         # Topup pool — percentage of (spendable - reserve) that Smart
         # Settings allocates to the coin-splitting budget. Operators can
@@ -781,6 +790,9 @@ class Config:
         self.INVENTORY_ENABLED = _bool("INVENTORY_ENABLED", True)
         self.SKEW_INTENSITY = _decimal("SKEW_INTENSITY", "0.3")
         self.MAX_POSITION_XCH = _decimal("MAX_POSITION_XCH", "5.0")
+        # The limit Smart Settings last worked out itself. While the two match,
+        # the operator has not chosen a limit; 5 is what a new install has.
+        self.MAX_POSITION_AUTO_XCH = _decimal("MAX_POSITION_AUTO_XCH", "5.0")
 
         # ----- Dynamic Spreads (V2) -----
         # Default flipped from False → True on 2026-04-08: with this off,
@@ -913,6 +925,13 @@ class Config:
         # ----- Coin Prep -----
         self.COIN_PREP_MULTIPLIER = _decimal("COIN_PREP_MULTIPLIER", "1.0")
         self.COIN_PREP_HEADROOM_PCT = _decimal("COIN_PREP_HEADROOM_PCT", "10")
+        # Buys spend a fixed amount of XCH, so their coins need little padding.
+        # None means not set: buys then use COIN_PREP_HEADROOM_PCT like sells.
+        self.COIN_PREP_BUY_HEADROOM_PCT = (
+            _decimal("COIN_PREP_BUY_HEADROOM_PCT", "0")
+            if _strip_quotes(os.getenv("COIN_PREP_BUY_HEADROOM_PCT", ""))
+            else None
+        )
         # Maximum ratio of coin size to offer size in exact_tier_spend_mode.
         # Prevents a 5 XCH coin being used for a 0.634 XCH offer (87% locked
         # as change, causing cascading wrong-size cycles). When no coin fits
@@ -1251,6 +1270,7 @@ class Config:
         "AUTO_REQUOTE",
         "REQUOTE_BPS",
         "REQUOTE_COOLDOWN_SECS",
+        "REPRICE_CANCEL_FIRST",
         "REQUOTE_BATCH_SIZE",
         "REQUOTE_COIN_FREE_WAIT",
         "TIBET_SHOCK_CANCEL_TRIGGER_PCT",
@@ -1262,6 +1282,7 @@ class Config:
         "MZ_RESERVE",
         "XCH_RESERVE_PCT",
         "CAT_RESERVE_PCT",
+        "KEEP_IN_RESERVE_PCT",
         "TOPUP_POOL_PCT",
         "TOPUP_POOL_XCH",
         "TOPUP_POOL_CAT",
@@ -1278,6 +1299,7 @@ class Config:
         "CAT_COIN_SIZE",
         "COIN_PREP_MULTIPLIER",
         "COIN_PREP_HEADROOM_PCT",
+        "COIN_PREP_BUY_HEADROOM_PCT",
         "COIN_MAX_SIZE_RATIO",
         "COIN_OVERSIZE_FALLBACK_RATIO",
         "TRANSACTION_FEE_MODE",
@@ -1308,6 +1330,7 @@ class Config:
         "INVENTORY_ENABLED",
         "SKEW_INTENSITY",
         "MAX_POSITION_XCH",
+        "MAX_POSITION_AUTO_XCH",
         # Dynamic spreads
         "DYNAMIC_SPREAD_ENABLED",
         "BASE_SPREAD_BPS",

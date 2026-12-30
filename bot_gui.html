@@ -5961,6 +5961,12 @@
             justify-content: flex-end;
             min-width: 180px;
         }
+        /* An opened list is drawn on the browser's own white, so options need
+           both colours set or they inherit pale text and vanish. */
+        select option {
+            background-color: var(--bg-surface);
+            color: var(--text-primary);
+        }
         /* Close the Gap uses the same visual language as the Live Controls
            sliders: uppercase title, centred value, pill actions. */
         .lc-manual-panel.cg-panel {
@@ -5994,10 +6000,10 @@
             color: rgba(255,255,255,0.5); font-weight: 700;
         }
         .cg-select, .cg-hours {
-            background: rgba(255,255,255,0.06);
-            border: 1px solid rgba(255,255,255,0.12);
+            background: var(--overlay-w-06);
+            border: 1px solid var(--border-default);
             border-radius: 999px;
-            color: rgba(255,255,255,0.9);
+            color: var(--text-primary);
             font-size: 0.78em;
             padding: 6px 12px;
         }
@@ -11010,6 +11016,16 @@
                             <input type="hidden" id="configCatReservePct" value="">
                             <div id="catReserveWarning" style="display: none; margin-top: 6px; padding: 6px 10px; border-radius: 5px; font-size: 0.85em;"></div>
                         </div>
+
+                        <!-- Share of what is left that Smart Settings keeps off the market -->
+                        <div class="form-group" style="margin-top: 15px;">
+                            <label for="configKeepInReservePct">Keep in reserve</label>
+                            <div style="display: flex; gap: 10px; align-items: center;">
+                                <input type="number" id="configKeepInReservePct" value="12" min="5" max="50" step="1" oninput="scheduleSettingsUpdate()" style="width: 80px;">
+                                <span style="font-size: 0.85em; opacity: 0.7;">% of each side (5 to 50)</span>
+                            </div>
+                            <div class="v4-settings-hint">Smart Settings puts everything else on offer. The reserve pays for spare coins, fees and top-ups, and comes out of what is left after the two reserves above.</div>
+                        </div>
                     </div>
 
                     <!-- ══ Smart Defaults ══ -->
@@ -11022,7 +11038,7 @@
                             <div style="font-size: 0.8em; color: var(--slate-400); margin-bottom: 6px; display:flex; align-items:center; justify-content:center; gap:5px;">
                                 Risk Profile
                                 <span class="cc-help">?<span class="cc-tooltip" style="text-align:left; min-width:240px;">
-                                    <strong>Conservative:</strong> Smaller offers near mid, wider spread, more spare coins held back. Fewer fills but each is safer. Good for volatile markets or new users.<br><br>
+                                    <strong>Conservative:</strong> Fewer offers, wider spread. Fewer fills but each is safer. Good for volatile markets or new users.<br><br>
                                     <strong>Balanced:</strong> Default. Smart Settings picks sizes based on your wallet and market data.<br><br>
                                     <strong>Aggressive:</strong> Larger inner offers, tighter spread, more capital working at once. More fills but more exposure if price moves fast.<br><br>
                                     You can fine-tune any value after running Smart Settings — these are starting points, not locked settings.
@@ -11547,7 +11563,7 @@
                                 </div>
                                 <div class="form-group" style="margin-bottom: 0;">
                                     <label style="font-size: 0.85em;">Max Position (XCH) <span class="cc-help">?<span class="cc-tooltip">Risk limit for net position. Inventory skew and the circuit breaker both rely on this. If it is too low, the bot can clamp or stop taking risk very quickly.</span></span></label>
-                                    <input type="number" id="configMaxPositionXch" value="5.0" step="0.5" min="0" max="100" oninput="checkRiskWarnings()">
+                                    <input type="number" id="configMaxPositionXch" value="5.0" step="0.1" min="0" oninput="window._autoPositionLimitXch = null; checkRiskWarnings()">
                                     <div id="maxPositionWarning" style="display: none; margin-top: 4px; padding: 4px 8px; border-radius: 4px; font-size: 0.82em;"></div>
                                 </div>
                             </div>
@@ -13747,6 +13763,8 @@
                         if (!blankFreshTemplates && xr !== null && xr !== undefined) document.getElementById('configXchReserve').value = xr;
                         const cr = g('CAT_RESERVE');
                         if (!blankFreshTemplates && cr !== null && cr !== undefined) document.getElementById('configCatReserve').value = cr;
+                        document.getElementById('configKeepInReservePct').value =
+                            clampKeepInReservePct(blankFreshTemplates ? null : g('KEEP_IN_RESERVE_PCT'));
                         setRememberedReservePct('xch', blankFreshTemplates ? null : g('XCH_RESERVE_PCT'));
                         setRememberedReservePct('cat', blankFreshTemplates ? null : g('CAT_RESERVE_PCT'));
 
@@ -13864,6 +13882,7 @@
                         if (!blankFreshTemplates) {
                             const si = g('SKEW_INTENSITY'); if (si !== null) document.getElementById('configSkewIntensity').value = si;
                             const mp = g('MAX_POSITION_XCH'); if (mp !== null) document.getElementById('configMaxPositionXch').value = mp;
+                            window._autoPositionLimitXch = Number(g('MAX_POSITION_AUTO_XCH') ?? 5) || null;
                         }
 
                         // Liquidity mode — load before tier-related sections so
@@ -14012,6 +14031,8 @@
                             const cpm = parseFloat(g('COIN_PREP_MULTIPLIER') || 0); if (cpm > 0) document.getElementById('configCoinPrepMultiplier').value = cpm;
                             const cphp = parseFloat(g('COIN_PREP_HEADROOM_PCT') || 0); if (cphp >= 0) document.getElementById('configCoinPrepHeadroomPct').value = cphp;
                         }
+                        // No field shows this one, so load it on a fresh start too.
+                        const cpbhp = parseFloat(g('COIN_PREP_BUY_HEADROOM_PCT')); window._coinPrepBuyHeadroomPct = cpbhp >= 0 ? cpbhp : null;
                         const loadedTierSpareTotal = loadedTierSpareCounts.inner + loadedTierSpareCounts.mid + loadedTierSpareCounts.outer + loadedTierSpareCounts.extreme;
                         if (blankFreshTemplates) {
                             setTierSpareMode('auto');
@@ -20257,6 +20278,46 @@
             }
         }
 
+        function clampKeepInReservePct(value) {
+            const pct = parseFloat(value);
+            return Number.isFinite(pct) ? Math.max(5, Math.min(50, pct)) : 12;
+        }
+
+        function getKeepInReservePct() {
+            return clampKeepInReservePct(document.getElementById('configKeepInReservePct')?.value);
+        }
+
+        function keepInReserveSettings() {
+            const saved = {
+                keep_in_reserve_pct: getKeepInReservePct(),
+                max_position_auto_xch: window._autoPositionLimitXch || 0,
+            };
+            if (window._coinPrepBuyHeadroomPct != null) {
+                saved.coin_prep_buy_headroom_pct = window._coinPrepBuyHeadroomPct;
+            }
+            return saved;
+        }
+
+        // A limit Smart Settings filled in itself is not the operator's choice,
+        // so a second run must not treat it as a cap. Typing in the box clears
+        // the remembered value, which makes any number a choice.
+        window._autoPositionLimitXch = 5;
+        function getChosenPositionLimitParam() {
+            const limit = parseFloat(document.getElementById('configMaxPositionXch')?.value);
+            return !(limit > 0) || limit === window._autoPositionLimitXch ? 'auto' : limit;
+        }
+
+        function smartSettingsShareText(data) {
+            const sides = [['buys', data.expected_share_buy_pct], ['sells', data.expected_share_sell_pct]]
+                .filter(([, share]) => share != null)
+                .map(([name, share]) => `${name} ${Number(share).toFixed(1)}%`);
+            if (!sides.length) return '';
+            const limit = data.position_limited === true
+                ? ` Your position limit of ${Number(data.max_position_xch)} XCH is what stops the offers growing. To use more, raise Max Position and run Smart Settings again.`
+                : '';
+            return `On offer: ${sides.join(', ')} of the balance left after your reserves.${limit}`;
+        }
+
         async function getSmartDefaults() {
             if (SMART_DEFAULTS_IN_FLIGHT) {
                 const sdStatus = document.getElementById('smartDefaultsStatus');
@@ -20354,6 +20415,8 @@
                     cat_ticker_id: selectedCAT.ticker_id || '',
                     cat_name: selectedCAT.name || '',
                     risk_profile: getSelectedRiskProfile(),
+                    keep_in_reserve_pct: getKeepInReservePct(),
+                    position_limit_xch: getChosenPositionLimitParam(),
                     // Scope the plan to the selected Liquidity Mode so the
                     // backend zeroes the disabled side's fields before we
                     // load them into the form. Defaults to two_sided if the
@@ -20459,6 +20522,14 @@
                 document.getElementById('configInventoryEnabled').checked = data.inventory_enabled;
                 document.getElementById('configSkewIntensity').value = data.skew_intensity;
                 document.getElementById('configMaxPositionXch').value = data.max_position_xch;
+                window._autoPositionLimitXch = data.position_limit_chosen === false
+                    ? Number(data.max_position_xch) : null;
+                if (data.keep_in_reserve_pct != null) {
+                    document.getElementById('configKeepInReservePct').value = clampKeepInReservePct(data.keep_in_reserve_pct);
+                }
+                if (data.coin_prep_buy_headroom_pct != null) {
+                    window._coinPrepBuyHeadroomPct = Number(data.coin_prep_buy_headroom_pct);
+                }
 
                 // Smart Pricing — Fallback
                 document.getElementById('configSpreadBps').value = _bps2pct(data.spread_bps);
@@ -20495,13 +20566,10 @@
                         _poolPctEl.value = String(_pctInt);
                     }
                     if (_poolStatus) {
-                        const pctLabel = data.topup_pool_pct != null
-                            ? (Number(data.topup_pool_pct) * 100).toFixed(0) + '% setting'
-                            : '';
                         _poolStatus.textContent =
                             `Topup budget ${Number(data.topup_pool_xch || 0).toFixed(4)} XCH / `
                             + `${Number(data.topup_pool_cat || 0).toLocaleString()} `
-                            + `${currentCAT?.name || 'tokens'} ${pctLabel ? '(' + pctLabel + ')' : ''}.`;
+                            + `${currentCAT?.name || 'tokens'}.`;
                     }
                 } catch (_e) { /* non-fatal */ }
 
@@ -20986,6 +21054,7 @@
                         cp.available_xch > 0
                             ? `Capital: ${(cp.total_xch || cp.available_xch).toFixed(3)} XCH total; ${cp.n_final || 0} offers/side`
                             : 'Capital: insufficient after reserve',
+                        smartSettingsShareText(data),
                         spreadBps > 0
                             ? `Spread: ${spreadPct}; requote ${requotePct}`
                             : 'Spread: unavailable',
@@ -21051,7 +21120,7 @@
         // Edits silently invalidate the recommended sizes/counts/spares — Tim
         // explicitly asked for either dynamic recompute OR a re-run prompt.
         const SMART_SETTINGS_WATCHED_INPUTS = [
-            'configXchReserve', 'configCatReserve',
+            'configXchReserve', 'configCatReserve', 'configKeepInReservePct',
             'configDynamicSpreadEnabled', 'configBaseSpreadBps',
             'configVolatilityWindow', 'configMinEdgeBps',
             'configMinSpreadBps', 'configMaxSpreadBps',
@@ -21322,6 +21391,34 @@
 
         function getCoinPrepHeadroomMultiplier(headroomPct) {
             return 1 + (getCoinPrepHeadroomPct(headroomPct) / 100);
+        }
+
+        function getCoinPrepBuyHeadroomPct(sellHeadroomPct) {
+            // Buys share the sells' padding until their own is set.
+            const own = window._coinPrepBuyHeadroomPct;
+            return getCoinPrepHeadroomPct(own ?? sellHeadroomPct);
+        }
+
+        function coinPrepSellSizingMid(midPrice) {
+            // In a thin market sells are posted from the outside ask, so the
+            // server sends the price their coins are really sized from.
+            const posted = bot_state?.pricing?.sell_sizing_mid;
+            return Number(posted) > 0 ? posted : midPrice;
+        }
+
+        const SELL_PRICE_STALE_MESSAGE = '⚠️ No recent sell price, so CATalyst cannot tell yet whether you have enough tokens. To check, press Smart Settings.';
+
+        function sellPriceIsStale() {
+            // Without a recent sell price the midpoint makes sells look far
+            // bigger than they are, which must not lock Save.
+            return bot_state?.pricing?.sell_price_stale === true;
+        }
+
+        function coinPrepPreparedSellMid(midPrice) {
+            // Coins that already exist are judged by the price they were
+            // made for, or a rival offer would make good coins look wrong.
+            const prepared = bot_state?.pricing?.prepared_sell_sizing_mid;
+            return Number(prepared) > 0 ? prepared : midPrice;
         }
 
         function formatCoinPrepXch(value) {
@@ -21997,6 +22094,7 @@
                 const headroomPctEl = document.getElementById('configCoinPrepHeadroomPct');
                 const headroomPct = parseFloat(headroomPctEl?.value || 10) || 10;
                 const prepFactor = 1 + (headroomPct / 100);
+                const buyPrepFactor = getCoinPrepHeadroomMultiplier(getCoinPrepBuyHeadroomPct(headroomPct));
                 // Swap design: field sizes are already in the correct orientation.
                 const buyLadderReversed = false;
                 const tiers = ['inner', 'mid', 'outer', 'extreme'];
@@ -22004,7 +22102,7 @@
                 const _liveM = (typeof bot_state !== 'undefined' && bot_state?.pricing?.mid)
                     ? parseFloat(bot_state.pricing.mid) || 0
                     : 0;
-                const midPrice = (window._smartMidPrice > 0) ? window._smartMidPrice : _liveM;
+                const midPrice = coinPrepSellSizingMid((window._smartMidPrice > 0) ? window._smartMidPrice : _liveM);
                 const sumCost = (counts, sizeMap) => tiers.reduce(
                     (s, t) => s + (counts[t] || 0) * (sizeMap[t] || 0), 0
                 );
@@ -22023,8 +22121,8 @@
                     ? (parseFloat(getWalletBalance('xch')) || 0) : 0;
                 const xchReserve = parseFloat(document.getElementById('configXchReserve')?.value) || 0;
                 const xchAvailable = Math.max(0, xchBalance - xchReserve);
-                const buyLiveXch = sumCost(buyLiveBySize, tierSizes) * prepFactor;
-                const buySpareXch = sumCost(buyRecommended, tierSizes) * prepFactor;
+                const buyLiveXch = sumCost(buyLiveBySize, tierSizes) * buyPrepFactor;
+                const buySpareXch = sumCost(buyRecommended, tierSizes) * buyPrepFactor;
                 const usableXchForSpares = Math.max(0, (xchAvailable * 0.92) - buyLiveXch);
                 const xchScale = (buySpareXch > 0 && buySpareXch > usableXchForSpares)
                     ? Math.max(0, usableXchForSpares / buySpareXch) : 1;
@@ -22446,6 +22544,7 @@
             if (!buySideActive) maxBuy = 0;
             if (!sellSideActive) maxSell = 0;
             const prepMult = getCoinPrepHeadroomMultiplier(headroomPct);
+            const buyPrepMult = getCoinPrepHeadroomMultiplier(getCoinPrepBuyHeadroomPct(headroomPct));
             const plan = {
                 tierEnabled,
                 prepMult,
@@ -22456,7 +22555,7 @@
                 totalCatForCoinPrep: 0,
                 minXchForOffers: 0,
                 minCatForOffers: 0,
-                preparedXchSize: tradeSize * prepMult,
+                preparedXchSize: tradeSize * buyPrepMult,
                 preparedCatPerCoin: uniformCoinPrepCatCapacity(tradeSize, midPrice, headroomPct),
                 offerTierSizesXch: {},
                 preparedTierSizesXch: {},
@@ -22608,7 +22707,7 @@
                 for (const tier of plan.tierSequence) {
                     plan.tierCounts[tier] = buySizeCounts[tier] || 0;
                     const _buySizeXch = _sizeOrientedBuy[tier] || 0;
-                    plan.preparedTierSizesXch[tier] = _buySizeXch * prepMult;
+                    plan.preparedTierSizesXch[tier] = _buySizeXch * buyPrepMult;
                     plan.preparedTierSizesCat[tier] = sellLadderCatPlan.tierPreparedCat?.[tier] || 0;
                     plan.xchCoinsNeeded += plan.tierCounts[tier];
                     plan.catCoinsNeeded += sellWeightedCounts[tier] || 0;
@@ -23266,7 +23365,8 @@
             // totals.  Falls back to live price when no snapshot exists
             // (e.g. manual settings without Smart Settings).
             const _liveMid = pairReady ? (bot_state?.pricing?.mid || 0) : 0;
-            const midPrice = (window._smartMidPrice > 0) ? window._smartMidPrice : _liveMid;
+            const smartOrLiveMid = (window._smartMidPrice > 0) ? window._smartMidPrice : _liveMid;
+            const midPrice = pairReady ? coinPrepSellSizingMid(smartOrLiveMid) : smartOrLiveMid;
 
             tradingSettingsImpossible = false;
             const tradeSizeWarn = document.getElementById('tradeSizeWarning');
@@ -23452,7 +23552,7 @@
             if (tradeSize > 0 && maxBuy > 0 && xchBalance > 0) {
                 if (minXchForOffers > xchBalance) {
                     showInputWarning(maxBuyWarn, 'critical',
-                        `? ${maxBuy} buy offers need ${minXchForOffers.toFixed(4)} XCH in prepared coins (+${prepHeadroomPct}% headroom), but you only have ${xchBalance.toFixed(4)} XCH`);
+                        `? ${maxBuy} buy offers need ${minXchForOffers.toFixed(4)} XCH in prepared coins (+${getCoinPrepBuyHeadroomPct(prepHeadroomPct)}% headroom), but you only have ${xchBalance.toFixed(4)} XCH`);
                     tradingSettingsImpossible = true;
                 } else if (minXchForOffers > xchAvailable) {
                     showInputWarning(maxBuyWarn, 'critical',
@@ -23467,8 +23567,13 @@
                 }
             }
 
+            const catShortfallIsGuess = sellPriceIsStale() && catAvailable > 0;
             if (catPerCoin > 0 && maxSell > 0 && catBalance > 0) {
-                if (minCatForOffers > catBalance) {
+                if (catShortfallIsGuess) {
+                    if (Math.max(minCatForOffers, totalCatForCoinPrep - Number(plan.reserveCat || 0)) > catAvailable) {
+                        showInputWarning(maxSellWarn, 'warning', SELL_PRICE_STALE_MESSAGE);
+                    }
+                } else if (minCatForOffers > catBalance) {
                     showInputWarning(maxSellWarn, 'critical',
                         `? ${maxSell} sell offers need ~${minCatForOffers.toLocaleString()} ${tokenName} in prepared coins, but you only have ${Math.floor(catBalance).toLocaleString()}`);
                     tradingSettingsImpossible = true;
@@ -23506,10 +23611,10 @@
             if (_botXchForCoinPrep > xchAvailable && tradeSize > 0 && maxBuy > 0) {
                 coinPrepImpossible = true;
                 coinPrepImpossibleReasons.push(
-                    `XCH: coin prep needs ${_botXchForCoinPrep.toFixed(4)} XCH across ${xchCoinsNeeded} prepared coins (+${prepHeadroomPct}% headroom), but only ${xchAvailable.toFixed(4)} XCH is available after reserve.`
+                    `XCH: coin prep needs ${_botXchForCoinPrep.toFixed(4)} XCH across ${xchCoinsNeeded} prepared coins (+${getCoinPrepBuyHeadroomPct(prepHeadroomPct)}% headroom), but only ${xchAvailable.toFixed(4)} XCH is available after reserve.`
                 );
             }
-            if (_botCatForCoinPrep > catAvailable && catPerCoin > 0 && maxSell > 0) {
+            if (_botCatForCoinPrep > catAvailable && catPerCoin > 0 && maxSell > 0 && !catShortfallIsGuess) {
                 coinPrepImpossible = true;
                 coinPrepImpossibleReasons.push(
                     `${tokenName}: coin prep needs ~${_botCatForCoinPrep.toLocaleString()} tokens across ${catCoinsNeeded} prepared coins (+${prepHeadroomPct}% headroom), but only ${Math.floor(catAvailable).toLocaleString()} is available after reserve.`
@@ -23886,7 +23991,8 @@
             const pairReady = isPairDataReadyFor(settingsCAT.asset_id);
             // F65: use Smart Settings snapshot price if available
             const _liveMid2 = pairReady ? (bot_state?.pricing?.mid || 0) : 0;
-            const midPrice = (window._smartMidPrice > 0) ? window._smartMidPrice : _liveMid2;
+            const smartOrLiveMid = (window._smartMidPrice > 0) ? window._smartMidPrice : _liveMid2;
+            const midPrice = pairReady ? coinPrepSellSizingMid(smartOrLiveMid) : smartOrLiveMid;
 
             // Don't show warnings if we have no balance data yet (no CAT selected / not fetched)
             const hasBalanceData = xchBalance > 0 && pairReady;
@@ -24054,7 +24160,9 @@
 
             if (catWarningEl && catNeededForOffers > 0 && maxSell > 0) {
                 const tokenName = settingsCAT?.name || currentCAT?.name || 'tokens';
-                if (catTotalNeeded > catBalance * 1.0) {
+                if (sellPriceIsStale() && catBalance > catReserve && catTotalNeeded > catBalance * 0.9) {
+                    showInputWarning(catWarningEl, 'warning', SELL_PRICE_STALE_MESSAGE);
+                } else if (catTotalNeeded > catBalance * 1.0) {
                     catWarningEl.style.display = 'block';
                     catWarningEl.style.background = 'rgba(239,68,68,0.15)';
                     catWarningEl.style.border = '1px solid rgba(239,68,68,0.4)';
@@ -34387,7 +34495,7 @@
                     throw new Error(stopResult.error || 'Could not request bot stop.');
                 }
                 setShutdownStep('Stop', 'active', 'Stop requested. Waiting for the bot to report completion.');
-                await waitForShutdownBotStop();
+                if (stopResult.bot_created !== false) await waitForShutdownBotStop();
                 setShutdownStep('Stop', 'done', 'Bot reports stop complete. Server shutdown will separately verify remaining cleanup.');
                 addLogEntry('success', '   Bot reports stop complete; server shutdown will verify remaining cleanup');
 
@@ -34830,7 +34938,7 @@
         const SETTINGS_FIELD_IDS = [
             'configLoopSeconds','configSpreadBps','configTradeXch',
             'configMaxBuy','configMaxSell',
-            'configXchReserve','configCatReserve','configXchReservePct','configCatReservePct',
+            'configXchReserve','configCatReserve','configXchReservePct','configCatReservePct','configKeepInReservePct',
             // User-facing trading-control toggles
             'configEnableBuy','configEnableSell',
             'configAutoRequote','configRequoteBps','configRequoteCooldown','configRequoteBatchSize',
@@ -35119,6 +35227,8 @@
                 ['CAT_RESERVE', document.getElementById('configCatReserve')?.value],
                 ['XCH_RESERVE_PCT', String(getRememberedReservePct('xch') ?? '')],
                 ['CAT_RESERVE_PCT', String(getRememberedReservePct('cat') ?? '')],
+                ['KEEP_IN_RESERVE_PCT', String(getKeepInReservePct())],
+                ['MAX_POSITION_AUTO_XCH', String(window._autoPositionLimitXch || 0)],
                 ['', null],
                 ['# Auto-Requote', null],
                 ['AUTO_REQUOTE', document.getElementById('configAutoRequote')?.checked ? 'true' : 'false'],
@@ -35597,6 +35707,7 @@
                 cat_reserve: parseFloat(document.getElementById('configCatReserve').value),
                 xch_reserve_pct: getRememberedReservePct('xch') ?? '',
                 cat_reserve_pct: getRememberedReservePct('cat') ?? '',
+                ...keepInReserveSettings(),
                 // F49 (2026-04-09): two-tier reserve system — topup pool values
                 // come from Smart Settings (readonly fields above); persist them
                 // so the topup worker knows its budget next cycle.
@@ -36188,7 +36299,8 @@ function closeCtgErrorModal() {
                     params.set('bootstrap_campaign_id', bootstrapCampaign.campaign_id);
                     params.set('bootstrap_campaign_revision', String(bootstrapCampaign.revision));
                 } else if (tierEnabled) {
-                    const midPrice = Number(bot_state?.pricing?.mid || 0);
+                    const livePrice = Number(bot_state?.pricing?.mid || 0);
+                    const midPrice = coinPrepPreparedSellMid(livePrice);
                     const tiers = ['inner', 'mid', 'outer', 'extreme'];
                     const sizeKey = (t) => t + '_size_xch';
                     const countKey = (t) => t + '_tier_count';
@@ -36201,8 +36313,10 @@ function closeCtgErrorModal() {
                     const configuredMaxSell = parseInt(config.max_active_sell || config.MAX_ACTIVE_SELL_OFFERS || 0)
                         || tiers.reduce((sum, t) => sum + (parseInt(sellTierCountsForVerify[t]) || 0), 0);
                     const prepFactor = getCoinPrepHeadroomMultiplier(config.coin_prep_headroom_pct);
-                    const sellLadderCatPlan = buildSellLadderCatPlan({
-                        midPrice,
+                    const buyPrepFactor = getCoinPrepHeadroomMultiplier(
+                        getCoinPrepBuyHeadroomPct(config.coin_prep_headroom_pct));
+                    const sellLadderPlanAt = (price) => buildSellLadderCatPlan({
+                        midPrice: price,
                         spreadBps: parseFloat(config.spread_bps ?? config.SPREAD_BPS
                             ?? ((parseFloat(document.getElementById('configSpreadBps')?.value) || 0) * 100)),
                         minEdgeBps: parseFloat(config.min_edge_bps ?? config.MIN_EDGE_BPS
@@ -36212,6 +36326,10 @@ function closeCtgErrorModal() {
                         sellTierSizes: sellTierSizesForVerify,
                         headroomPct: getCoinPrepHeadroomPct(config.coin_prep_headroom_pct),
                     });
+                    // Existing coins are judged at the price they were made
+                    // for; new ones are paid for at the price used today.
+                    const sellLadderCatPlan = sellLadderPlanAt(midPrice);
+                    const newSellLadderCatPlan = sellLadderPlanAt(coinPrepSellSizingMid(livePrice));
                     const coinPrepMultiplier = clampCoinPrepMultiplier(config.coin_prep_multiplier);
                     const configuredBuyCounts = getConfiguredTierCountsFromConfigXch(config);
                     const configuredSellCounts = getConfiguredTierCountsFromConfig(config);
@@ -36235,13 +36353,18 @@ function closeCtgErrorModal() {
                     );
                     let plannedXchForVerify = 0;
                     let plannedCatForVerify = 0;
+                    let newCatForVerify = 0;
                     for (const t of tiers) {
                         const buyXch = Number(config[`buy_${t}_size_xch`] || config[sizeKey(t)] || 0);
                         const sellXch = Number(config[`sell_${t}_size_xch`] || config[sizeKey(t)] || 0);
-                        const preparedBuyXch = buyXch * prepFactor;
+                        const preparedBuyXch = buyXch * buyPrepFactor;
                         const buyCnt = preparedBuyCounts[t] || 0;
                         const sellCnt = preparedSellCounts[t] || 0;
                         const preparedSellCat = sellLadderCatPlan.tierPreparedCat[t] || 0;
+                        const newSellCat = newSellLadderCatPlan.tierPreparedCat[t] || preparedSellCat;
+                        if (liquidityMode !== 'buy_only' && newSellCat > 0) {
+                            params.set(`new_${t}_cat`, String(newSellCat));
+                        }
                         if (liquidityMode === 'buy_only') {
                             if (preparedBuyXch > 0) params.set(`${t}_xch`, String(preparedBuyXch));
                             if (buyCnt > 0) params.set(`${t}_xch_count`, String(buyCnt));
@@ -36250,6 +36373,7 @@ function closeCtgErrorModal() {
                             if (preparedSellCat > 0) params.set(`${t}_cat`, String(preparedSellCat));
                             if (sellCnt > 0) params.set(`${t}_cat_count`, String(sellCnt));
                             plannedCatForVerify += preparedSellCat * sellCnt;
+                            newCatForVerify += newSellCat * sellCnt;
                         } else {
                             if (preparedBuyXch > 0) params.set(`${t}_xch`, String(preparedBuyXch));
                             if (buyCnt > 0) params.set(`${t}_xch_count`, String(buyCnt));
@@ -36259,6 +36383,7 @@ function closeCtgErrorModal() {
                             }
                             plannedXchForVerify += preparedBuyXch * buyCnt;
                             plannedCatForVerify += preparedSellCat * sellCnt;
+                            newCatForVerify += newSellCat * sellCnt;
                         }
                     }
                     const sniperSize = Number(config.sniper_size_xch || 0);
@@ -36315,7 +36440,7 @@ function closeCtgErrorModal() {
                         const catScale = 10 ** catDecimals;
                         const residual = Math.max(0,
                             liveCatBalance - Math.max(0, Number(config.cat_reserve || 0))
-                            - plannedCatForVerify);
+                            - Math.max(plannedCatForVerify, newCatForVerify));
                         effectiveTopupCat = Math.floor(
                             (residual + Number.EPSILON) * catScale) / catScale;
                     }
@@ -36329,12 +36454,15 @@ function closeCtgErrorModal() {
                     const tradeSize = Number(config.default_trade_xch || 0);
                     const maxBuy = parseInt(config.max_active_buy || 0);
                     const maxSell = parseInt(config.max_active_sell || 0);
-                    const headroom = getCoinPrepHeadroomMultiplier(config.coin_prep_headroom_pct);
+                    const headroom = getCoinPrepHeadroomMultiplier(
+                        getCoinPrepBuyHeadroomPct(config.coin_prep_headroom_pct));
                     if (tradeSize > 0) params.set('trade_size', String(tradeSize));
                     if (tradeSize > 0) params.set('prepared_xch_size', String(tradeSize * headroom));
-                    const midPrice = Number(bot_state?.pricing?.mid || 0);
+                    const midPrice = coinPrepPreparedSellMid(Number(bot_state?.pricing?.mid || 0));
                     if (tradeSize > 0 && midPrice > 0) {
                         params.set('prepared_cat_size', String(uniformCoinPrepCatCapacity(tradeSize, midPrice, config.coin_prep_headroom_pct)));
+                        const newMid = coinPrepSellSizingMid(Number(bot_state?.pricing?.mid || 0));
+                        params.set('new_prepared_cat_size', String(uniformCoinPrepCatCapacity(tradeSize, newMid, config.coin_prep_headroom_pct)));
                     }
                     if (maxBuy > 0) params.set('max_buy', String(maxBuy));
                     if (maxSell > 0) params.set('max_sell', String(maxSell));
@@ -36806,6 +36934,10 @@ function closeCtgErrorModal() {
 
         function showCoinPrepFeeUnavailable(reason, providerFailures = [], reasonDetail = '') {
             _coinPrepFeePreview = null;
+            // A plan the wallet cannot fund already says "Balance Too Low".
+            if (!_coinPrepFeePlanBlocked) {
+                setCoinPrepFeeText('cpConfirmBtn', 'Fee estimate unavailable');
+            }
             setCoinPrepFeeText('cpFeeSizingPrice', '');
             if (_coinPrepFeeAgeTimer !== null) clearInterval(_coinPrepFeeAgeTimer);
             _coinPrepFeeAgeTimer = null;
@@ -36837,7 +36969,7 @@ function closeCtgErrorModal() {
             // missing instead of "refresh when ready".
             const fundingHelp = {
                 FEE_PREP_PRICE_UNAVAILABLE: 'Coin Prep needs a price to size your sell coins, but no live two-sided price is available for this token and no trusted price was saved in the last 15 minutes. Run Smart Settings again and save, then refresh this estimate. If Smart Settings cannot find a price either, wait until the token has both buy and sell offers.',
-                FEE_PREP_PRINCIPAL_UNFUNDED: 'Not enough unlocked coins to build this plan. Coin Prep can only split coins that are not locked in open offers. If your open offers already use prepared coins, skip Coin Prep and resume them; otherwise cancel the open offers first.',
+                FEE_PREP_PRINCIPAL_UNFUNDED: 'Not enough usable XCH or CAT to fund the planned coins and configured reserves. Coins locked in open offers or unresolved wallet actions cannot fund Coin Prep. Review the plan and wallet funding before refreshing the estimate.',
                 FEE_PREP_FUNDING_INSUFFICIENT: 'Not enough unlocked XCH left over to pay the network fee for this plan. Free some XCH (for example by cancelling open offers) or reduce the plan, then refresh.',
             };
             if (Object.prototype.hasOwnProperty.call(fundingHelp, reason)) {
@@ -36913,7 +37045,7 @@ function closeCtgErrorModal() {
             const maxSell = parseInt(config.max_active_sell) || 0;
             // F65: use Smart Settings snapshot price if available
             const _liveM3 = bot_state.pricing.mid || 0;
-            const midPrice = (window._smartMidPrice > 0) ? window._smartMidPrice : _liveM3;
+            const midPrice = coinPrepSellSizingMid((window._smartMidPrice > 0) ? window._smartMidPrice : _liveM3);
             const tierEnabled = !!config.tier_enabled;
             const catTokenName = (currentCAT && currentCAT.name) || 'Tokens';
             const prepHeadroomPct = getCoinPrepHeadroomPct(config.coin_prep_headroom_pct);
@@ -36992,13 +37124,19 @@ function closeCtgErrorModal() {
 
             const reasonEl = document.getElementById('cpReasonBanner');
             const isError = reason === 'error' || verification?.balance_sufficient === false;
+            // Without a recent sell price the token cost is a guess, so it
+            // cannot prove that the wallet holds too few tokens.
+            const isPriceGuess = isError && reason !== 'error' && !bootstrapRender
+                && sellPriceIsStale() && Number(verification.cat_available_mojos) > 0
+                && Number(verification.xch_available_mojos) >= Number(verification.xch_needed_mojos);
+            if (isPriceGuess) reasonMessage = SELL_PRICE_STALE_MESSAGE;
             if (reasonEl) {
                 if (reason && reasonMessage) {
                     const isMust = reason.startsWith('must');
                     reasonEl.style.display = 'block';
                     reasonEl.style.background = isError ? 'rgba(239,68,68,0.2)' : (isMust ? 'rgba(239,68,68,0.12)' : 'rgba(59,130,246,0.1)');
                     reasonEl.style.border = isError ? '2px solid rgba(239,68,68,0.6)' : (isMust ? '1px solid rgba(239,68,68,0.3)' : '1px solid rgba(59,130,246,0.3)');
-                    const title = isError ? 'Insufficient Balance' : (isMust ? 'Re-preparation Required' : 'Re-preparation Recommended');
+                    const title = isPriceGuess ? 'Sell Price Out Of Date' : isError ? 'Insufficient Balance' : (isMust ? 'Re-preparation Required' : 'Re-preparation Recommended');
                     const titleColor = isError ? 'var(--status-danger)' : (isMust ? 'var(--sell-color)' : 'var(--info-300)');
                     reasonEl.innerHTML = `<strong style="color: ${escapeHtml(titleColor)};">${escapeHtml(title)}</strong><br>
                         <span style="font-size: 0.92em;">${escapeHtml(reasonMessage)}</span>`;
@@ -37014,8 +37152,10 @@ function closeCtgErrorModal() {
                     cpConfirmBtn.disabled = true;
                     cpConfirmBtn.style.opacity = '0.4';
                     cpConfirmBtn.style.cursor = 'not-allowed';
-                    cpConfirmBtn.title = 'Wallet balance too low for these settings';
-                    cpConfirmBtn.textContent = 'Balance Too Low';
+                    cpConfirmBtn.title = isPriceGuess
+                        ? 'Press Smart Settings to get a recent sell price'
+                        : 'Wallet balance too low for these settings';
+                    cpConfirmBtn.textContent = isPriceGuess ? 'Update Sell Price First' : 'Balance Too Low';
                 } else {
                     cpConfirmBtn.disabled = true;
                     cpConfirmBtn.style.opacity = '0.5';
@@ -37023,7 +37163,9 @@ function closeCtgErrorModal() {
                     cpConfirmBtn.title = '';
                     _coinPrepConfirmReadyText = bootstrapRender
                         ? bootstrapRender.buttonText
-                        : `Yes, Prepare Coins (+${prepHeadroomPct}% headroom)`;
+                        : getCoinPrepBuyHeadroomPct(prepHeadroomPct) === prepHeadroomPct
+                            ? `Yes, Prepare Coins (+${prepHeadroomPct}% headroom)`
+                            : `Yes, Prepare Coins (+${getCoinPrepBuyHeadroomPct(prepHeadroomPct)}% buys, +${prepHeadroomPct}% sells)`;
                     cpConfirmBtn.textContent = 'Estimating network fees…';
                 }
             }
@@ -37034,7 +37176,8 @@ function closeCtgErrorModal() {
             if (!isError) {
                 void refreshCoinPrepFeePreview(buildCoinPrepFeePreviewOptions(config));
             } else {
-                showCoinPrepFeeUnavailable('wallet balance is insufficient');
+                showCoinPrepFeeUnavailable(isPriceGuess
+                    ? 'sell price is out of date' : 'wallet balance is insufficient');
             }
         }
 
@@ -37125,7 +37268,7 @@ function closeCtgErrorModal() {
             document.getElementById('skipCoinPrepModal').classList.remove('active');
             setCoinPrepStatus('skipped-unsafe');
             closeCoinPrepConfirm();
-            showToast('⚠️ Coin prep skipped. Bot will only create 1 offer per side until coins are split.', 'warning');
+            showToast('⚠️ Coin prep skipped. The bot will use the coins you already have, so it may post fewer offers.', 'warning');
         }
         
         function backToSettings() {

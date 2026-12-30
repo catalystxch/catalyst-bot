@@ -1655,7 +1655,7 @@ def test_coin_manager_absorb_rechecks_entire_cohort_before_wallet_effect(
     )
     effect_calls: list[list[str]] = []
     manager = object.__new__(coin_manager.CoinManager)
-    manager._get_coin_prep_headroom_multiplier = lambda: Decimal("1")
+    manager._get_coin_prep_headroom_multiplier = lambda *_: Decimal("1")
     manager._tx_fee_mojos = lambda: 0
     manager._filter_out_protected_coin_ids = lambda coin_ids: list(coin_ids)
     manager._recent_absorb_submissions = {}

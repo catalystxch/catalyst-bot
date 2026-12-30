@@ -97,6 +97,9 @@ def test_no_blockers_means_nothing_to_report():
 class _Loop:
     _warn = __import__("bot_loop").BotLoop._warn_if_sage_missed_confirmed_cancel
     _clear = __import__("bot_loop").BotLoop._clear_sage_missed_cancel_alert
+    _warn_if_cancel_is_overdue = __import__(
+        "bot_loop"
+    ).BotLoop._warn_if_cancel_is_overdue
     _auto_resync_sage_for_missed_cancel = __import__(
         "bot_loop"
     ).BotLoop._auto_resync_sage_for_missed_cancel
@@ -149,6 +152,41 @@ def test_bot_loop_raises_then_clears_the_sage_out_of_sync_alert(monkeypatch):
     loop._clear()
     loop._clear()  # only clears once
     assert loop.cleared == ["sage_missed_cancel"]
+
+
+def test_bot_loop_says_so_when_a_cancel_pauses_trading_for_long(monkeypatch):
+    """Live 2026-12-28: trading was paused all night with nothing on screen."""
+    import bot_loop
+
+    waited = {"minutes": 19}
+    now = {"value": NOW}
+    lookup, _ = _lookup({COIN_A: 0})  # not confirmed, so not a Sage problem
+    loop = _Loop(lookup)
+    monkeypatch.setattr(
+        bot_loop.database,
+        "get_unresolved_offer_operation_blockers",
+        lambda: [_blocker("1", waited["minutes"])],
+    )
+    monkeypatch.setattr(bot_loop.database, "get_offer_intent", INTENTS.get)
+    monkeypatch.setattr(bot_loop.time, "time", lambda: now["value"])
+    events = []
+    monkeypatch.setattr(bot_loop, "log_event", lambda *a, **_k: events.append(a[:2]))
+
+    loop._warn()
+    assert loop.alerts == []
+
+    waited["minutes"], now["value"] = 21, NOW + 121
+    loop._warn()
+    waited["minutes"], now["value"] = 24, NOW + 242
+    loop._warn()  # raised once, not every check
+    assert [alert[:3] for alert in loop.alerts] == [
+        ("cancel_overdue", "warning", "Trading is paused")
+    ]
+    assert events.count(("warning", "cancel_confirmation_overdue")) == 1
+
+    loop._clear()
+    loop._clear()
+    assert loop.cleared == ["cancel_overdue"]
 
 
 def _resync_setup(monkeypatch, result, *, enabled=True):

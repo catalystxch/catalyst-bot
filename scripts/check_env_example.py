@@ -58,9 +58,11 @@ _KNOWN_TEMPLATE_OVERRIDES: dict[str, str] = {
 
 
 # Matches any _str / _int / _decimal / _bool / _safe_url call with a literal
-# default. Captures (helper, key, default_literal).
+# default. Captures (helper, key, default_literal). _clamped_decimal also takes
+# a low and high bound after the default; those are ignored.
 _LOADER_RE = re.compile(
-    r'_(str|int|decimal|bool|safe_url)\(\s*"([A-Z0-9_]+)"\s*(?:,\s*([^)]+?))?\s*\)'
+    r'_(?:clamped_)?(str|int|decimal|bool|safe_url)\(\s*"([A-Z0-9_]+)"\s*'
+    r'(?:,\s*("[^"]*"|[^),]+?)(?:\s*,[^)]*)?)?\s*\)'
 )
 
 

@@ -20,6 +20,8 @@ from typing import Any, Callable, Optional
 # How long a submitted cancel may wait for wallet proof before the chain is
 # consulted.  Healthy cancels settle within a few blocks (about 1-5 minutes).
 STALE_AFTER_SECONDS = 300
+# A cancel still unproven after this long is worth telling the user about.
+OVERDUE_AFTER_SECONDS = 1200
 # Minimum spacing between full-node checks while the stall persists.
 CHECK_INTERVAL_SECONDS = 120
 # Bound the full-node lookups per check (a bulk cancel holds up to ~176 coins).
@@ -42,6 +44,19 @@ def _coin_id(value: Any) -> Optional[str]:
     if len(text) != 64 or any(char not in "0123456789abcdef" for char in text):
         return None
     return "0x" + text
+
+
+def longest_cancel_wait_seconds(blockers: Any, *, now: float) -> int:
+    """How long the oldest submitted cancel has waited for proof (0 if none)."""
+
+    waits = [
+        now - submitted
+        for row in (blockers if type(blockers) is list else [])
+        if type(row) is dict
+        and row.get("outcome") == "CANCEL_SUBMITTED_UNCONFIRMED"
+        and (submitted := _timestamp(row.get("created_at"))) is not None
+    ]
+    return int(max(waits, default=0))
 
 
 def chain_confirmed_stale_cancel(

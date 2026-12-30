@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import http.client
 import importlib
 import json
 import os
@@ -17,6 +18,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlsplit
 from datetime import datetime, timedelta, timezone
 from dataclasses import asdict
@@ -9300,13 +9302,69 @@ def _wait_for_diagnostics_status(process, port: int) -> dict:
         try:
             with urllib.request.urlopen(url, timeout=0.25) as response:
                 return json.loads(response.read().decode("utf-8"))
-        except OSError:
+        except (OSError, http.client.BadStatusLine):
+            # Until the child listens, a poll can connect to itself when its
+            # ephemeral source port equals ``port``; it then reads back its own
+            # request as a BadStatusLine, which is not an OSError.
             time.sleep(0.05)
     return_code = process.poll()
     stderr = process.communicate(timeout=1)[1] if return_code is not None else ""
     raise AssertionError(
         f"diagnostics server did not become ready: code={return_code}, stderr={stderr}"
     )
+
+
+def test_diagnostics_poll_retries_after_connecting_to_itself(monkeypatch):
+    """Polling a closed ephemeral port can pick that same port as its source.
+
+    TCP then connects the socket to itself and the client reads back its own
+    request.  Force that on the first poll, then route later polls to a server.
+    """
+    import read_only_diagnostics
+
+    port = _free_loopback_port()
+    expected = {"safety": {"allowed": False}}
+    real_create_connection = socket.create_connection
+    self_connected = []
+
+    class StatusHandler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802 - BaseHTTPRequestHandler API
+            body = json.dumps(expected).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    def create_connection(address, timeout=None, source_address=None, **kwargs):
+        if not self_connected:
+            client = real_create_connection(
+                address, timeout, source_address=("127.0.0.1", port), **kwargs
+            )
+            self_connected.append(client.getsockname() == client.getpeername())
+            # While it is open, the self-connection blocks the child's bind.
+            with pytest.raises(RuntimeError, match="no loopback server port"):
+                read_only_diagnostics.reserve_loopback_port(port, search_limit=0)
+            return client
+        if sys.platform == "win32":
+            # The failed poll must have released the port for the child to bind.
+            read_only_diagnostics.reserve_loopback_port(port, search_limit=0).release()
+        return real_create_connection(
+            server.server_address, timeout, source_address, **kwargs
+        )
+
+    server = HTTPServer(("127.0.0.1", 0), StatusHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setattr(socket, "create_connection", create_connection)
+    process = SimpleNamespace(poll=lambda: None, communicate=lambda **_kwargs: ("", ""))
+    try:
+        assert _wait_for_diagnostics_status(process, port) == expected
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert self_connected == [True]
 
 
 def _wait_for_any_diagnostics_status(process, ports) -> tuple[int, dict]:

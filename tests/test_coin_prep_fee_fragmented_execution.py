@@ -422,3 +422,40 @@ def test_hundred_per_side_ladder_is_split_under_the_output_cap(
     assert len(sent) <= preview["preparation_transaction_count_max"]
     assert account["spent_fee_mojos"] <= preview["estimated_preparation_fee_mojos"]
     assert state["worker"].status.missing == 0
+
+
+def test_fragmented_wallet_can_prepare_more_than_eight_batches(
+    active_worker, monkeypatch
+):
+    """#332: 305 native / 165 CAT roots need consolidation as well as splits.
+
+    Use real planner, unsigned inspection, approval, holds and worker with a
+    synthetic wallet. The old eight-batch workflow cap refused this funded
+    plan before approval, even though every individual bundle fits its cap.
+    """
+    state = active_worker
+    service = import_module("coin_prep_fee_approval")
+    database = import_module("database")
+    native, cat = _wallet_puzzles(monkeypatch)
+    for tier in ("INNER", "MID", "OUTER", "EXTREME"):
+        setattr(state["config"], f"SELL_{tier}_TIER_COUNT", 1)
+    state["add_cat_roots"]([160] * 165)
+    state["xch"] = []
+    for index in range(305):
+        amount = 400_000_000
+        coin = Coin(index.to_bytes(32, "big"), native.get_tree_hash(), amount)
+        row = utils._coin(index, str(amount))
+        row["coin_id"] = coin.name().hex()
+        state["xch"].append(row)
+        state["unsigned_roots"][coin.name().hex()] = (coin, native, None)
+        database.upsert_coin(coin.name().hex(), "xch", amount, purpose="replacement")
+    preview = service.preview_coin_prep_fees({})
+    assert preview["available"] is True, preview
+    assert preview["preparation_transaction_count_max"] > 8
+    sent, account = _simulated_wallet_run(
+        state, monkeypatch, _approve_minimum(preview), native, cat
+    )
+    assert len(sent) > 8
+    assert len(sent) <= preview["preparation_transaction_count_max"]
+    assert account["spent_fee_mojos"] <= preview["estimated_preparation_fee_mojos"]
+    assert state["worker"].status.missing == 0

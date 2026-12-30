@@ -787,18 +787,7 @@ class CoinPrepWorker:
         xch_target_override = os.getenv("_CLI_XCH_TARGET")
         cat_target_override = os.getenv("_CLI_CAT_TARGET")
 
-        prep_headroom_raw = os.getenv(
-            "_CLI_PREP_HEADROOM_PCT", os.getenv("COIN_PREP_HEADROOM_PCT", "10")
-        )
-        try:
-            self.coin_prep_headroom_pct = max(
-                Decimal("0"), Decimal(str(prep_headroom_raw))
-            )
-        except Exception:
-            self.coin_prep_headroom_pct = Decimal("10")
-        self.coin_prep_headroom_multiplier = Decimal("1") + (
-            self.coin_prep_headroom_pct / Decimal("100")
-        )
+        self._read_prep_headroom()
 
         # XCH coins = buy + sell count (double up for spares)
         if xch_target_override:
@@ -823,7 +812,7 @@ class CoinPrepWorker:
                 f"   XCH offer size: {self.offer_xch_size} (from DEFAULT_TRADE_XCH)"
             )
             self.log(
-                f"   XCH prep coin size: {self.xch_coin_size} (+{self.coin_prep_headroom_pct}% headroom)"
+                f"   XCH prep coin size: {self.xch_coin_size} (+{self.coin_prep_buy_headroom_pct}% headroom)"
             )
         else:
             # Fallback to legacy XCH_COIN_SIZE
@@ -833,7 +822,7 @@ class CoinPrepWorker:
                 f"   XCH offer size: {self.offer_xch_size} (from XCH_COIN_SIZE fallback)"
             )
             self.log(
-                f"   XCH prep coin size: {self.xch_coin_size} (+{self.coin_prep_headroom_pct}% headroom)"
+                f"   XCH prep coin size: {self.xch_coin_size} (+{self.coin_prep_buy_headroom_pct}% headroom)"
             )
 
         self.xch_reserve = Decimal(os.getenv("XCH_RESERVE", "0.03"))
@@ -959,7 +948,7 @@ class CoinPrepWorker:
                 tier_name: (
                     size_xch
                     if tier_name == get_fee_tier_name()
-                    else self._apply_prep_headroom_xch(size_xch)
+                    else self._apply_prep_headroom_xch(size_xch, "sell")
                 )
                 for tier_name, size_xch in self.offer_tier_xch_sizes_sell.items()
             }
@@ -2180,6 +2169,23 @@ class CoinPrepWorker:
         except Exception as e:
             self.log(f"Could not save prep settings: {e}")
 
+    def _record_sell_sizing_price(self) -> None:
+        """Remember the price the finished sell coins were sized from."""
+        if not getattr(self, "cat_target_coins", 0):
+            return
+        targets = getattr(self, "_approved_targets", ())
+        if targets and not any(target.asset == "cat" for target in targets):
+            # Buy-only without tiers still passes a token target, but the
+            # approved plan made no sell coins, so theirs keep their price.
+            return
+        try:
+            from coin_sizing import record_sell_sizing_mid
+
+            price = os.getenv("_CLI_LIVE_PRICE", "").strip() or None
+            record_sell_sizing_mid(os.getenv("CAT_ASSET_ID", ""), price)
+        except Exception as e:
+            self.log(f"Could not record the sell sizing price: {e}")
+
     def _record_prep_reserve_advisory_baseline(self) -> None:
         """Remember reserve totals so prep leftovers do not trigger deposit alerts."""
         try:
@@ -2245,6 +2251,7 @@ class CoinPrepWorker:
             f"CAT: {self._prepared_coin_count_from_total(cat_final)}/{self.cat_target_coins} (+reserve)",
         )
         self._save_successful_prep_settings(xch_final, cat_final)
+        self._record_sell_sizing_price()
         return True
 
     def _direct_batch_targets(self):
@@ -3289,7 +3296,37 @@ class CoinPrepWorker:
 
         return result
 
-    def _apply_prep_headroom_xch(self, live_size_xch: Decimal) -> Decimal:
+    def _read_prep_headroom(self) -> None:
+        """Read each side's coin padding. Buys use the sells' unless set."""
+
+        def _pct(raw, default: Decimal) -> Decimal:
+            try:
+                return max(Decimal("0"), Decimal(str(raw)))
+            except Exception:
+                return default
+
+        cli = os.getenv("_CLI_PREP_HEADROOM_PCT")
+        self.coin_prep_headroom_pct = _pct(
+            cli if cli is not None else os.getenv("COIN_PREP_HEADROOM_PCT", "10"),
+            Decimal("10"),
+        )
+        # An explicit padding with no separate one for buys covers both sides:
+        # exact campaign sizes pass 0 and must not be padded again.
+        buy = os.getenv("_CLI_PREP_BUY_HEADROOM_PCT")
+        if buy is None and cli is None:
+            buy = os.getenv("COIN_PREP_BUY_HEADROOM_PCT", "").strip().strip("'\"")
+        self.coin_prep_buy_headroom_pct = (
+            _pct(buy, self.coin_prep_headroom_pct)
+            if buy
+            else self.coin_prep_headroom_pct
+        )
+        self.coin_prep_headroom_multiplier = 1 + self.coin_prep_headroom_pct / Decimal(
+            "100"
+        )
+
+    def _apply_prep_headroom_xch(
+        self, live_size_xch: Decimal, side: str = "buy"
+    ) -> Decimal:
         """Inflate a live offer size without discarding spendable mojos.
 
         XCH has twelve decimal places.  Quantizing prepared coins to eight
@@ -3299,7 +3336,13 @@ class CoinPrepWorker:
         """
         from coin_prep_economics import prepared_xch_size
 
-        return prepared_xch_size(live_size_xch, self.coin_prep_headroom_multiplier)
+        multiplier = self.coin_prep_headroom_multiplier
+        if side == "buy":
+            multiplier = 1 + (
+                getattr(self, "coin_prep_buy_headroom_pct", self.coin_prep_headroom_pct)
+                / Decimal("100")
+            )
+        return prepared_xch_size(live_size_xch, multiplier)
 
     def _get_fingerprint(self) -> str:
         """Get wallet fingerprint — tries RPC first (fast), then CLI (slow fallback)."""
@@ -11283,6 +11326,7 @@ class CoinPrepWorker:
                 self.log("💾 Saved prep settings to coin_prep_last.json")
             except Exception as e:
                 self.log(f"⚠️ Could not save prep settings: {e}")
+            self._record_sell_sizing_price()
 
             return True
 
@@ -11380,6 +11424,12 @@ def parse_arguments():
         type=str,
         default=None,
         help="Live CAT sell-offer slot counts, excluding prepared spare outputs",
+    )
+    parser.add_argument(
+        "--prep-buy-headroom-pct",
+        type=str,
+        default=None,
+        help="Extra size on XCH coins, when buys have their own padding",
     )
     parser.add_argument(
         "--prep-headroom-pct",
@@ -11864,6 +11914,9 @@ def main():
     if args.live_tier_counts_cat is not None:
         os.environ["_CLI_LIVE_TIER_COUNTS_CAT"] = args.live_tier_counts_cat
         overrides.append(f"LIVE_TIER_COUNTS_CAT={args.live_tier_counts_cat}")
+    if args.prep_buy_headroom_pct is not None:
+        os.environ["_CLI_PREP_BUY_HEADROOM_PCT"] = str(args.prep_buy_headroom_pct)
+        overrides.append(f"PREP_BUY_HEADROOM={args.prep_buy_headroom_pct}%")
     if args.prep_headroom_pct is not None:
         os.environ["_CLI_PREP_HEADROOM_PCT"] = str(args.prep_headroom_pct)
         overrides.append(f"PREP_HEADROOM={args.prep_headroom_pct}%")

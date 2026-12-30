@@ -20,7 +20,14 @@ from fee_estimation import (
     quote_fee,
 )
 
-MAX_PREP_BATCHES = 8
+# Workflow bound, not a per-transaction consensus limit. A wallet with ~300
+# native roots can need six 50-to-1 prerequisites before its tier splits;
+# CAT prerequisites and cost/output-capped splits need additional batches.
+# Eight rejected funded 50/50 and 100/100 plans (#332). Allow a bounded 32
+# across preview simulation and execution; the preview still prices every
+# projected batch and refuses workflows exceeding this bound. Per-bundle
+# input/output/cost caps and durable approved-fee accounting are unchanged.
+MAX_PREP_BATCHES = 32
 _STABLE_CODE = re.compile(r"[A-Z][A-Z0-9_]{2,63}")
 # Chia's mempool refuses any spend bundle costing more than half a block
 # (MAX_BLOCK_COST_CLVM // 2). Share the cancel cap so no prep batch is

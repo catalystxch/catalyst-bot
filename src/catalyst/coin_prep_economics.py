@@ -247,6 +247,12 @@ def build_standard_prep_economics(
     multiplier = _decimal(coin_multiplier, Decimal("0.5"), Decimal("3"))
     headroom = _decimal(configuration["COIN_PREP_HEADROOM_PCT"], maximum=Decimal("100"))
     headroom_multiplier = Decimal("1") + headroom / Decimal("100")
+    buy_headroom = configuration.get("COIN_PREP_BUY_HEADROOM_PCT")
+    buy_multiplier = (
+        headroom_multiplier
+        if buy_headroom is None
+        else 1 + _decimal(buy_headroom, maximum=Decimal("100")) / Decimal("100")
+    )
     for key in ("TIER_ENABLED", "BUY_LADDER_REVERSED"):
         if type(configuration[key]) is not bool:
             raise ValueError("Coin Prep tier flags must be exact booleans")
@@ -301,7 +307,7 @@ def build_standard_prep_economics(
     elif mode == "sell_only":
         xch_counts = {}
     xch_sizes = {
-        tier: prepared_xch_size(size, headroom_multiplier)
+        tier: prepared_xch_size(size, buy_multiplier)
         for tier, size in buy_sizes.items()
     }
     cat_sizes = {}
