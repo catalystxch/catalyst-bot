@@ -3617,27 +3617,31 @@ class BotLoop:
         noted = getattr(self, "_db_only_unproven_noted", None)
         if noted is None:
             noted = self._db_only_unproven_noted = {}
-        stage = noted.get(tid)
+        # Judge how long it has been missing, not how old the offer is.
+        stage, first_age = noted.get(tid, (None, age_secs))
+        missing_secs = max(0.0, age_secs - first_age)
         data = {
             "side": side,
             "trade_id": tid,
             "age_secs": round(age_secs, 1),
+            "missing_secs": round(missing_secs, 1),
             "grace_secs": round(grace, 1),
         }
         message = (
             f"{side} offer {tid[:16]}... is no longer in the wallet's open "
-            f"offers ({age_secs:.0f}s old); keeping its row and coin locked "
+            f"offers ({age_secs:.0f}s old, missing for {missing_secs:.0f}s); "
+            "keeping its row and coin locked "
             "until the fill or cancel is proven"
         )
         if (
             not cancel_in_flight
-            and age_secs >= self._DB_ONLY_UNPROVEN_WARN_SECS
+            and missing_secs >= self._DB_ONLY_UNPROVEN_WARN_SECS
             and stage != "warned"
         ):
-            noted[tid] = "warned"
+            noted[tid] = ("warned", first_age)
             log_event("warning", "db_only_offer_unproven", message, data=data)
         elif stage is None:
-            noted[tid] = "noted"
+            noted[tid] = ("noted", first_age)
             log_event("info", "db_only_offer_unproven", message, data=data)
 
     def _enter_recovery_mode(

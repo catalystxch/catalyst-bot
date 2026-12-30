@@ -233,6 +233,51 @@ class RuntimeMonitorTests(unittest.TestCase):
             )
         )
 
+    def _dexie_gap_with_rows(self, rows, our_buys, our_sells):
+        bot = _FakeBot(
+            wallet_buys=50,
+            wallet_sells=50,
+            market_snapshot={
+                "buy_count": 62,
+                "sell_count": 81,
+                "our_buy_count": our_buys,
+                "our_sell_count": our_sells,
+                "our_best_bid": "0.00011990",
+                "our_best_ask": "0.00012110",
+            },
+        )
+        monitor = RuntimeMonitor(bot)
+        monitor.reset_session()
+        monitor._last_post_activity_at = time.time() - 600
+        with (
+            patch("runtime_monitor.get_events_since", return_value=[]),
+            patch("runtime_monitor.get_open_offers", return_value=rows),
+            patch("runtime_monitor.log_event"),
+            patch.object(monitor, "_resolve_superlog_path", return_value=""),
+        ):
+            monitor._run_once()
+            monitor._run_once()
+        return "dexie_visibility_gap" in {
+            item["code"] for item in monitor.get_state()["active_conditions"]
+        }
+
+    def test_offers_being_cancelled_are_not_missing_from_dexie(self):
+        # Dexie hides an offer once its cancel is sent; Sage keeps it until the
+        # block confirms. Live 30 Dec: nine false warnings while repricing.
+        for lifecycle in ("cancel_requested", "cancel_sent"):
+            rows = _open_offer_rows(50, 50)
+            for row in rows[:5] + rows[50:55]:
+                row["lifecycle_state"] = lifecycle
+            with self.subTest(lifecycle=lifecycle):
+                self.assertFalse(self._dexie_gap_with_rows(rows, 45, 45))
+
+    def test_offers_missing_beyond_the_pending_cancels_still_warn(self):
+        rows = _open_offer_rows(50, 50)
+        for row in rows[:5]:
+            row["lifecycle_state"] = "cancel_requested"
+        self.assertTrue(self._dexie_gap_with_rows(rows, 42, 50))
+        self.assertTrue(self._dexie_gap_with_rows(rows, 45, 45))
+
     def test_ignores_dexie_visibility_gap_when_orderbook_side_is_truncated(self):
         bot = _FakeBot(
             wallet_buys=40,

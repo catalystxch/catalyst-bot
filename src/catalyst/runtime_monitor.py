@@ -506,6 +506,15 @@ class RuntimeMonitor:
             for offer in open_offers
             if offer.get("lifecycle_state") == "cancel_requested"
         )
+        # Dexie hides an offer once its cancel reaches the network, while the
+        # wallet keeps it until the block confirms.
+        leaving_dexie = {"buy": 0, "sell": 0}
+        for offer in open_offers:
+            if offer.get("side") in leaving_dexie and offer.get("lifecycle_state") in (
+                "cancel_requested",
+                "cancel_sent",
+            ):
+                leaving_dexie[offer["side"]] += 1
         db_tier_counts = {
             "buy": _blank_tier_counts(),
             "sell": _blank_tier_counts(),
@@ -645,6 +654,8 @@ class RuntimeMonitor:
                 "db_buy": db_buy,
                 "db_sell": db_sell,
                 "db_cancel_pending": db_cancel_pending,
+                "leaving_dexie_buy": leaving_dexie["buy"],
+                "leaving_dexie_sell": leaving_dexie["sell"],
                 "dexie_our_buy": int(orderbook_snapshot.get("our_buy_count", 0) or 0),
                 "dexie_our_sell": int(orderbook_snapshot.get("our_sell_count", 0) or 0),
                 "dexie_total_buy": int(orderbook_snapshot.get("buy_count", 0) or 0),
@@ -1006,12 +1017,22 @@ class RuntimeMonitor:
         dexie_gap_buy = (
             0
             if bool(market.get("dexie_buy_truncated"))
-            else max(0, int(market["wallet_buy"]) - int(market["dexie_our_buy"]))
+            else max(
+                0,
+                int(market["wallet_buy"])
+                - int(market.get("leaving_dexie_buy", 0) or 0)
+                - int(market["dexie_our_buy"]),
+            )
         )
         dexie_gap_sell = (
             0
             if bool(market.get("dexie_sell_truncated"))
-            else max(0, int(market["wallet_sell"]) - int(market["dexie_our_sell"]))
+            else max(
+                0,
+                int(market["wallet_sell"])
+                - int(market.get("leaving_dexie_sell", 0) or 0)
+                - int(market["dexie_our_sell"]),
+            )
         )
         dexie_visible = (
             not startup_grace

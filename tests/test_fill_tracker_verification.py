@@ -3,6 +3,7 @@ import datetime as dt
 import sys
 import types
 import unittest
+import unittest.mock
 
 
 class _FakeCfg:
@@ -317,6 +318,81 @@ class FillTrackerVerificationTests(unittest.TestCase):
         self.assertEqual(len(result["buy_fills"]), 1)
         self.assertEqual(result["buy_fills"][0]["fill_id"], 987)
         self.assertEqual(result["buy_fills"][0]["trade_id"], trade_id)
+
+    def _detect_after_wallet_drop(self, trade_id, live_trade_id):
+        """One cycle where ``trade_id`` has left the wallet and verifies as filled.
+
+        Reconciling again raises, as the live database does when the same offer
+        is offered a second, different proof.
+        """
+        fake_reconciliation = types.ModuleType("offer_reconciliation")
+        fake_reconciliation.FILLED_PROVEN = "FILLED_PROVEN"
+        reconcile_calls = []
+
+        def reconcile_offer(intent_id):
+            reconcile_calls.append(intent_id)
+            raise ValueError(
+                "terminal offer was reconciled with different authoritative proof"
+            )
+
+        fake_reconciliation.reconcile_offer = reconcile_offer
+        sys.modules["database"].get_offer_intent_by_trade_id = lambda _trade_id: {
+            "intent_id": "intent-1"
+        }
+        tracker = self.fill_tracker.FillTracker()
+        tracker._verify_fill_on_chain = lambda *args: "filled"
+        tracker._previous_ids["buy"] = {trade_id, live_trade_id}
+        tracker._previous_ids["sell"] = set()
+        with unittest.mock.patch.dict(
+            sys.modules, {"offer_reconciliation": fake_reconciliation}
+        ):
+            result = tracker.detect_fills({live_trade_id}, set(), {})
+        return tracker, result, reconcile_calls
+
+    def test_trade_already_recorded_by_wallet_sync_is_reported_the_same_cycle(self):
+        trade_id = "trade-recorded-first"
+        self.db_offer = {
+            "coin_id": "0xcoin-filled",
+            "cat_asset_id": "asset-test",
+            "price_xch": "0.0001",
+            "size_xch": "1.25",
+            "size_cat": "12500",
+            "tier": "inner",
+            "status": "filled",
+            "lifecycle_state": "filled",
+        }
+        self.fills = [{"fill_id": 988, "trade_id": trade_id}]
+
+        tracker, result, reconcile_calls = self._detect_after_wallet_drop(
+            trade_id, "trade-still-live"
+        )
+
+        self.assertEqual([f["fill_id"] for f in result["buy_fills"]], [988])
+        self.assertEqual(reconcile_calls, [])
+        self.assertNotIn(trade_id, tracker._pending_reverify)
+        self.assertNotIn(
+            "fill_authoritative_reconcile_failed", [evt for _, evt, _, _ in self.logged]
+        )
+
+    def test_clash_on_an_offer_not_recorded_as_filled_is_still_held_back(self):
+        trade_id = "trade-real-clash"
+        self.db_offer = {
+            "coin_id": "0xcoin-open",
+            "cat_asset_id": "asset-test",
+            "status": "open",
+            "lifecycle_state": "open",
+        }
+
+        tracker, result, reconcile_calls = self._detect_after_wallet_drop(
+            trade_id, "trade-still-live"
+        )
+
+        self.assertEqual(result["buy_fills"], [])
+        self.assertEqual(reconcile_calls, ["intent-1"])
+        self.assertIn(trade_id, tracker._pending_reverify)
+        self.assertIn(
+            "fill_authoritative_reconcile_failed", [evt for _, evt, _, _ in self.logged]
+        )
 
     def test_exhausted_pending_reverify_stops_retrying_and_logging_errors(self):
         tracker = self.fill_tracker.FillTracker()

@@ -183,6 +183,24 @@ def test_missing_offer_warns_once_after_thirty_minutes(monkeypatch):
     assert events == ["info", "warning"]
 
 
+def test_old_offer_does_not_warn_just_because_it_is_old(monkeypatch):
+    # Live 30 Dec: every trade on an offer over 30 minutes old warned at once.
+    import bot_loop
+
+    events = []
+    monkeypatch.setattr(
+        bot_loop, "log_event", lambda lvl, ev, msg, **k: events.append((lvl, msg))
+    )
+    bot = _unproven_bot()
+    bot._note_db_only_offer_unproven("buy", "dd" * 32, 5627, 90.0)
+    bot._note_db_only_offer_unproven("buy", "dd" * 32, 5627 + 1700, 90.0)
+    assert [lvl for lvl, _ in events] == ["info"]
+
+    bot._note_db_only_offer_unproven("buy", "dd" * 32, 5627 + 1800, 90.0)
+    assert [lvl for lvl, _ in events] == ["info", "warning"]
+    assert "missing for 1800s" in events[1][1]
+
+
 def test_missing_offer_with_cancel_in_flight_never_warns(monkeypatch):
     import bot_loop
 
