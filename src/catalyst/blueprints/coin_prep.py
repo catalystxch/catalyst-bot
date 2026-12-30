@@ -49,6 +49,7 @@ from database import (
     log_event,
 )
 from pc_diagnostics import collect_pc_diagnostics as _collect_pc_diagnostics
+from tx_fees import fee_pool_urgent_floor
 
 
 # Package directory — the parent of blueprints/ (i.e. src/catalyst/).
@@ -2346,6 +2347,12 @@ def api_coin_prep_verify(_args=None):
 
                 xch_mojos = int(xch_amount * Decimal(10**12))
                 cat_mojos = int(cat_amount * Decimal(10**cat_decimals))
+                # Existing coins are judged at the price they were made for.
+                # New ones are made at today's, so that is what they cost.
+                new_cat_amount = _safe_non_negative_decimal(
+                    args.get(f"new_{tier}_cat", "0")
+                )
+                new_cat_mojos = int(new_cat_amount * Decimal(10**cat_decimals))
                 tier_specs[tier] = {
                     "xch_size": float(xch_amount),
                     "cat_size": float(cat_amount),
@@ -2354,6 +2361,7 @@ def api_coin_prep_verify(_args=None):
                     "cat_needed": cat_needed,
                     "xch_mojos": xch_mojos,
                     "cat_mojos": cat_mojos,
+                    "new_cat_mojos": new_cat_mojos or cat_mojos,
                     "xch_only": is_xch_only_tier,
                 }
                 if xch_mojos > 0 and xch_needed > 0:
@@ -2404,9 +2412,14 @@ def api_coin_prep_verify(_args=None):
                     and cat_needed > 0
                     and liquidity_mode != "buy_only"
                 )
+                xch_required = xch_needed
+                if tier == "fees" and bootstrap_context is None:
+                    # The running bot refills fee coins itself, so only a pool
+                    # below its urgent floor needs a Coin Prep.
+                    xch_required = min(xch_needed, fee_pool_urgent_floor(xch_needed))
                 sufficient = (
                     (
-                        ((not needs_xch) or xch_have >= xch_needed)
+                        ((not needs_xch) or xch_have >= xch_required)
                         and ((not needs_cat) or cat_have >= cat_needed)
                     )
                     if needed > 0
@@ -2427,8 +2440,18 @@ def api_coin_prep_verify(_args=None):
                     "sufficient": sufficient,
                 }
 
+            tier_drift = []
+            if bootstrap_context is None:
+                try:
+                    tier_drift = _tier_size_drift_findings()
+                except Exception:
+                    tier_drift = []
+            if tier_drift:
+                all_sufficient = False
+
             # --- Balance sufficiency check ---
             # Calculate total XCH and CAT needed if coin prep were to run
+            cat_cost_key = "cat_mojos" if all_sufficient else "new_cat_mojos"
             total_xch_needed_mojos = 0
             total_cat_needed_mojos = 0
             for tier in tiers:
@@ -2440,7 +2463,7 @@ def api_coin_prep_verify(_args=None):
                     and tier != "fees"
                     and spec["cat_mojos"] > 0
                 ):
-                    total_cat_needed_mojos += spec["cat_mojos"] * spec["cat_needed"]
+                    total_cat_needed_mojos += spec[cat_cost_key] * spec["cat_needed"]
 
             if liquidity_mode != "sell_only":
                 total_xch_needed_mojos += topup_pool_xch_mojos
@@ -2456,15 +2479,6 @@ def api_coin_prep_verify(_args=None):
                 total_xch_needed_mojos,
                 total_cat_needed_mojos,
             )
-
-            tier_drift = []
-            if bootstrap_context is None:
-                try:
-                    tier_drift = _tier_size_drift_findings()
-                except Exception:
-                    tier_drift = []
-            if tier_drift:
-                all_sufficient = False
 
             response = {
                 "success": True,
@@ -2526,7 +2540,18 @@ def api_coin_prep_verify(_args=None):
             xch_needed_count = combined_count if max_buy > 0 else 0
             cat_needed_count = combined_count if max_sell > 0 else 0
             total_xch_needed_mojos = xch_mojos * xch_needed_count
-            total_cat_needed_mojos = cat_mojos * cat_needed_count
+            all_sufficient = (
+                xch_right_size >= xch_needed_count
+                and cat_right_size >= cat_needed_count
+            )
+            new_cat_size = _safe_non_negative_decimal(
+                args.get("new_prepared_cat_size", "0")
+            )
+            new_cat_mojos = int(new_cat_size * Decimal(10**cat_decimals))
+            cat_cost_mojos = (
+                cat_mojos if all_sufficient else (new_cat_mojos or cat_mojos)
+            )
+            total_cat_needed_mojos = cat_cost_mojos * cat_needed_count
             if max_buy > 0:
                 total_xch_needed_mojos += topup_pool_xch_mojos
             if max_sell > 0:
@@ -2551,10 +2576,7 @@ def api_coin_prep_verify(_args=None):
                 "cat_coins_right_size": _safe_non_negative_int(cat_right_size),
                 "xch_needed": _safe_non_negative_int(xch_needed_count),
                 "cat_needed": _safe_non_negative_int(cat_needed_count),
-                "all_sufficient": (
-                    xch_right_size >= xch_needed_count
-                    and cat_right_size >= cat_needed_count
-                ),
+                "all_sufficient": all_sufficient,
                 "xch_total": _safe_non_negative_int(len(xch_coins)),
                 "cat_total": _safe_non_negative_int(len(cat_coins)),
                 "xch_balance_mojos": _safe_non_negative_int(xch_balance_mojos),
@@ -3058,6 +3080,7 @@ def _api_coin_prep_trigger_locked():
                 # We rely on the DB/superlog/log file for debugging instead of
                 # popping a Windows terminal in front of the GUI.
                 import subprocess as _sp
+                from coin_sizing import starting_sell_sizing_mid, prep_headroom_pct
                 from coin_manager import (
                     _coin_prep_active_cat_wallet_id,
                     _coin_prep_worker_command,
@@ -3374,7 +3397,14 @@ def _api_coin_prep_trigger_locked():
                     # offers. Without this, prep defaults to Dexie's last_price,
                     # which can lag by 40%+ on thin markets and undersize the
                     # CAT sniper pool (sniper sell creation then fails).
-                    _live_price_arg = api_server._get_live_mid_price_str()
+                    _sizing_mid = starting_sell_sizing_mid(
+                        cfg.CAT_ASSET_ID,
+                        api_server._get_live_mid_price_str(),
+                        approval_id=_fee_approval_id,
+                    )
+                    _live_price_arg = (
+                        format(_sizing_mid, "f") if _sizing_mid is not None else None
+                    )
                     cmd = [
                         *worker_cmd,
                         "--xch-target",
@@ -3395,6 +3425,8 @@ def _api_coin_prep_trigger_locked():
                         cat_live_counts_str,
                         "--prep-headroom-pct",
                         str(getattr(cfg, "COIN_PREP_HEADROOM_PCT", Decimal("10"))),
+                        "--prep-buy-headroom-pct",
+                        str(prep_headroom_pct("buy")),
                         "--run-id",
                         run_id,
                     ]
@@ -3413,7 +3445,14 @@ def _api_coin_prep_trigger_locked():
                     # Uniform coin prep — uses _prep_coin_multiplier from request context
                     coin_multiplier = _prep_coin_multiplier
                     total_coins = int((max_buy + max_sell) * coin_multiplier)
-                    _live_price_arg = api_server._get_live_mid_price_str()
+                    _sizing_mid = starting_sell_sizing_mid(
+                        cfg.CAT_ASSET_ID,
+                        api_server._get_live_mid_price_str(),
+                        approval_id=_fee_approval_id,
+                    )
+                    _live_price_arg = (
+                        format(_sizing_mid, "f") if _sizing_mid is not None else None
+                    )
                     cmd = [
                         *worker_cmd,
                         "--xch-target",
@@ -3424,6 +3463,8 @@ def _api_coin_prep_trigger_locked():
                         str(total_coins),
                         "--prep-headroom-pct",
                         str(getattr(cfg, "COIN_PREP_HEADROOM_PCT", Decimal("10"))),
+                        "--prep-buy-headroom-pct",
+                        str(prep_headroom_pct("buy")),
                         "--run-id",
                         run_id,
                     ]

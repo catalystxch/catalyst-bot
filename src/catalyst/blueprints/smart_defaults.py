@@ -12,12 +12,14 @@ from __future__ import annotations
 import hashlib
 import time
 from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_HALF_UP
 
 from flask import Blueprint, jsonify, request
 
 import api_server
+import coin_sizing
 from amount_utils import format_decimal_plain
+from balance_fill import fill_side
 from config import cfg
 from database import log_event
 from ladder_sizing import prepared_sell_ladder_cat_total
@@ -1180,6 +1182,8 @@ def api_smart_defaults():
         cat_wallet_id = _positive_int_or_none(request.args.get("cat_wallet_id"))
         cat_decimals = _nonnegative_int_or_none(request.args.get("cat_decimals"))
         target_offers = _positive_int_or_none(request.args.get("target_offers"))
+        keep_in_reserve_pct = request.args.get("keep_in_reserve_pct")
+        position_limit_xch = request.args.get("position_limit_xch")
         return api_server._calculate_smart_defaults(
             xch_reserve=xch_res,
             cat_reserve=cat_res,
@@ -1192,6 +1196,8 @@ def api_smart_defaults():
             cat_ticker_id=cat_ticker_id or None,
             cat_name=cat_name or None,
             target_offers=target_offers,
+            keep_in_reserve_pct=keep_in_reserve_pct,
+            position_limit_xch=position_limit_xch,
         )
     except Exception as e:
         import traceback
@@ -1202,6 +1208,193 @@ def api_smart_defaults():
         return jsonify(
             {"error": "Smart Settings calculation failed", "code": "SERVER_ERROR"}
         ), 500
+
+
+_FILL_TIERS = ("inner", "mid", "outer", "extreme")
+_BUY_PADDING_PCT = Decimal("2")
+# Notes from the earlier sizing passes, quoting sizes the final pass replaces.
+_REPLACED_SIZE_NOTES = (
+    "Sell offer sizes scaled",
+    "Topup buffer",
+    "Tiers: inner",
+    "CAT balance (",
+    "Buy ladder sizes scaled",
+    "Tier sizes scaled",
+    "F62 asymmetric sizing",
+    "F66 buy-side",
+    "F64 sell sizing",
+    "CAT topup budget capped",
+    "F65 sell-side",
+    "Sell sizes refitted",
+    "Strategy:",
+)
+# Sell coins are sized from a price that can slip before Coin Prep runs.
+_SELL_PRICE_ROOM_PCT = Decimal("5")
+
+
+def _decimal_or_none(value) -> Decimal | None:
+    try:
+        number = Decimal(str(value).strip())
+    except (InvalidOperation, ValueError):
+        return None
+    return number if number.is_finite() else None
+
+
+def _keep_in_reserve_pct(requested) -> Decimal:
+    pct = _decimal_or_none(requested)
+    if pct is None:
+        pct = Decimal(str(getattr(cfg, "KEEP_IN_RESERVE_PCT", 12)))
+    return max(Decimal("5"), min(Decimal("50"), pct))
+
+
+def _chosen_position_limit(requested) -> Decimal | None:
+    """The operator's own position limit, or None if they never set one.
+
+    The page sends "auto" for a limit Smart Settings filled in itself.
+    """
+    if str(requested or "").strip().lower() == "auto":
+        return None
+    limit = _decimal_or_none(requested)
+    if limit is None:
+        limit = _decimal_or_none(getattr(cfg, "MAX_POSITION_XCH", None))
+        if limit == _decimal_or_none(getattr(cfg, "MAX_POSITION_AUTO_XCH", None)):
+            return None
+    return limit if limit is not None and limit > 0 else None
+
+
+def _position_limit_refusal(limit: Decimal | None, on_offer: Decimal, side: str):
+    """The error for a ladder that breaks the limit and cannot be shrunk."""
+    if limit is None or on_offer <= limit:
+        return None
+    return {
+        "error": (
+            f"Your position limit of {limit.normalize():f} XCH is too low for this "
+            f"many {side} offers. Raise Max Position or ask for fewer offers, then "
+            "run Smart Settings again."
+        ),
+        "code": "POSITION_LIMIT_TOO_LOW",
+    }
+
+
+def _put_balance_on_offer(
+    result: dict,
+    messages: list,
+    *,
+    asset_id: str,
+    mid_price: Decimal,
+    cat_decimals: int,
+    available: dict,
+    fees_xch: Decimal,
+    reserve_pct: Decimal,
+    limit_xch: Decimal | None,
+    min_offer_xch: Decimal,
+) -> dict | None:
+    """Resize both ladders so only the reserve stays off the market.
+
+    Keeps the counts, tier shape, spread and sell padding already chosen. A
+    side too small to resize keeps the sizes it has, unless they break the
+    operator's position limit: then the error to answer with is returned.
+    """
+    result["keep_in_reserve_pct"] = float(reserve_pct)
+    result["coin_prep_buy_headroom_pct"] = float(_BUY_PADDING_PCT)
+    result["position_limited"] = False
+    average_sizes = []
+    kept_old_sizes = False
+    for side in ("buy", "sell"):
+        result[f"expected_share_{side}_pct"] = None
+        counts = {
+            t: int(result.get(f"{side}_{t}_tier_count") or 0) for t in _FILL_TIERS
+        }
+        weights = {
+            t: Decimal(str(result.get(f"{side}_{t}_size_xch") or 0))
+            for t in _FILL_TIERS
+        }
+        plan = result.get("_capital_plan")
+        if not int(result.get(f"max_active_{side}") or 0) or not any(counts.values()):
+            if side == "buy" and isinstance(plan, dict):
+                plan.update(
+                    trading_xch=0.0,
+                    trading_pct=0.0,
+                    topup_buffer_xch=float(result.get("topup_pool_xch") or 0),
+                )
+            continue
+        old_on_offer = sum(weights[t] * counts[t] for t in _FILL_TIERS)
+        refusal = _position_limit_refusal(limit_xch, old_on_offer, side)
+        costs = None
+        padding = _BUY_PADDING_PCT
+        fees = fees_xch
+        if side == "sell":
+            padding = Decimal(str(result["coin_prep_headroom_pct"]))
+            # Every coin is rounded up to a whole smallest unit.
+            fees = Decimal(sum(counts.values()) + 4).scaleb(-cat_decimals)
+            costs = coin_sizing.sell_slot_costs(
+                asset_id,
+                mid_price,
+                tier_counts=counts,
+                spread_bps=Decimal(str(result["base_spread_bps"])),
+                min_edge_bps=Decimal(str(result["min_edge_bps"])),
+            )
+            if costs is None:
+                if refusal:
+                    return refusal
+                kept_old_sizes = True
+                continue
+        fill = fill_side(
+            balance=available[side],
+            fees=fees,
+            reserve_pct=reserve_pct,
+            padding_pct=padding,
+            counts=counts,
+            weights=weights,
+            slot_costs=costs,
+            limit_xch=limit_xch,
+            min_offer_xch=min_offer_xch,
+            price_room_pct=_SELL_PRICE_ROOM_PCT if side == "sell" else Decimal("0"),
+        )
+        if fill is None:
+            if refusal:
+                return refusal
+            kept_old_sizes = True
+            messages.append(
+                f"The {side} side is too small to size around the reserve, so its "
+                "offers keep the smallest workable plan."
+            )
+            continue
+        for tier in _FILL_TIERS:
+            size = float(fill.sizes[tier]) or None
+            result[f"{side}_{tier}_size_xch"] = size
+            result[f"{side}_{tier}_tier_spare_count"] = fill.spares[tier]
+            if side == "sell":
+                result[f"{tier}_size_xch"] = size
+                result[f"{tier}_tier_spare_count"] = fill.spares[tier]
+        step = Decimal("0.0001") if side == "buy" else Decimal(1).scaleb(-cat_decimals)
+        topup = float(fill.topup.quantize(step, ROUND_DOWN))
+        result["topup_pool_xch" if side == "buy" else "topup_pool_cat"] = topup
+        share = float(round(fill.share_on_offer, 1))
+        result[f"expected_share_{side}_pct"] = share
+        on_offer = sum(fill.sizes[t] * counts[t] for t in _FILL_TIERS)
+        average_sizes.append(on_offer / sum(counts.values()))
+        if side == "buy" and isinstance(plan, dict):
+            plan.update(
+                trading_xch=float(round(on_offer, 4)),
+                trading_pct=share,
+                topup_buffer_xch=topup,
+                topup_buffer_adequate=True,
+            )
+        if fill.limited_by == "position_limit":
+            result["position_limited"] = True
+    if average_sizes and not kept_old_sizes:
+        messages[:] = [m for m in messages if not m.startswith(_REPLACED_SIZE_NOTES)]
+    if average_sizes:
+        result["default_trade_xch"] = float(
+            min(average_sizes).quantize(Decimal("0.0001"), ROUND_DOWN)
+        )
+        result["max_trade_xch"] = max(
+            float(result.get(f"{side}_{tier}_size_xch") or 0)
+            for side in ("buy", "sell")
+            for tier in _FILL_TIERS
+        )
+    return None
 
 
 def _independent_depth_decision(
@@ -1251,6 +1444,8 @@ def _calculate_smart_defaults(
     cat_ticker_id=None,
     cat_name=None,
     target_offers=None,
+    keep_in_reserve_pct=None,
+    position_limit_xch=None,
 ):
     """Smart Defaults v2 — data-driven settings from 30 days of market data.
 
@@ -5047,6 +5242,41 @@ def _calculate_smart_defaults(
             "Sell-only mode: buy ladder disabled; sniper and inventory skew are two-sided only."
         ]
         print("[SMART_DEFAULTS] liquidity_mode=sell_only — zeroed buy-side fields")
+
+    _position_limit = _chosen_position_limit(position_limit_xch)
+    result["position_limit_chosen"] = _position_limit is not None
+    _limit_refusal = _put_balance_on_offer(
+        result,
+        messages,
+        asset_id=asset_id,
+        mid_price=mid_price_decimal,
+        cat_decimals=int(decimals),
+        available={
+            "buy": Decimal(str(_avail_xch)),
+            "sell": Decimal(str(_avail_cat)),
+        },
+        fees_xch=Decimal(str(_fee_pool_xch)),
+        reserve_pct=_keep_in_reserve_pct(keep_in_reserve_pct),
+        limit_xch=_position_limit,
+        min_offer_xch=Decimal(str(_MIN_OFFER_XCH)),
+    )
+    if _limit_refusal is not None:
+        return jsonify(_limit_refusal), 409
+    _asked_offers = int(target_offers or 0)
+    for _side in ("buy", "sell"):
+        _got = int(result.get(f"max_active_{_side}") or 0)
+        if 0 < _got < _asked_offers:
+            messages.append(
+                f"The plan has {_got} {_side} offers, fewer than the {_asked_offers} "
+                "you asked for, usually because one side of your wallet cannot fund "
+                "more. Each one is larger as a result, so check the sizes before "
+                "starting."
+            )
+    if _position_limit is not None:
+        # The operator chose how much they are willing to hold. The ladders
+        # were sized to fit it, so it is never raised for them.
+        result["max_position_xch"] = float(_position_limit)
+        return jsonify(result)
 
     # ── UNIVERSAL MAX_POSITION_XCH CONSISTENCY CLAMP ──────────────────────
     # The position hard guard in offer_manager.create_ladder() refuses to

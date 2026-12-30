@@ -128,6 +128,43 @@ def thin_market_side_mid(
     return sell_edge / (Decimal("1") + inner_edge)
 
 
+def thin_market_sell_sizing_mid(
+    edge_price,
+    *,
+    depth_bps,
+    spread_bps,
+    min_edge_bps,
+    max_offers: int,
+    tier_counts: Optional[Dict[str, int]],
+) -> Optional[Decimal]:
+    """Highest ladder mid at which no sell tier's coins come out too small.
+
+    Coins are sized along the normal ladder (``min_edge_bps`` to
+    ``spread_bps``), but thin-market sells climb from the outside ask by
+    ``depth_bps``. Each tier's first, cheapest slot needs the most tokens.
+    """
+    mids = []
+    seen = set()
+    for slot in range(max(0, int(max_offers or 0))):
+        tier = classify_slot_tier(slot, max_offers, tier_counts=tier_counts)
+        if tier in seen:
+            continue
+        seen.add(tier)
+        posted = thin_market_slot_price(slot, "sell", edge_price, depth_bps, max_offers)
+        per_mid = ladder_price_for_slot(
+            slot,
+            "sell",
+            Decimal("1"),
+            _decimal(spread_bps) / Decimal("10000"),
+            max_offers,
+            min_edge_bps=min_edge_bps,
+        )
+        if posted is None or per_mid is None:
+            return None
+        mids.append(posted / per_mid)
+    return min(mids) if mids else None
+
+
 def thin_market_slot_price(
     slot: int, side: str, edge_price, depth_bps, max_offers: int
 ) -> Optional[Decimal]:

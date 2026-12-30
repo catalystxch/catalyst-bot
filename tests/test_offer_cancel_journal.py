@@ -2652,9 +2652,11 @@ def test_sage_bulk_cancel_proven_when_an_offer_fills_in_the_same_block(
         assert len(blockers) == len(trade_ids)
 
 
+@pytest.mark.parametrize("relay_rejected", [False, True])
 def test_retry_failed_cancels_settles_one_confirmed_sage_bulk_cohort(
     isolated_database,
     monkeypatch,
+    relay_rejected,
 ):
     """One shared Sage transaction must clear every manifest-bound blocker."""
 
@@ -2715,6 +2717,26 @@ def test_retry_failed_cancels_settles_one_confirmed_sage_bulk_cohort(
         transaction_id=transaction_id,
         spend_identity=spend_identity,
     )
+    if relay_rejected:
+        # Live 2026-12-29: a DOUBLE_SPEND relay rejection remained after the
+        # exact bundle confirmed. Spent inputs disprove no-effect recovery;
+        # they must not prevent ordinary authoritative confirmation either.
+        monkeypatch.setattr(
+            wallet,
+            "get_transaction_relay_outcome",
+            lambda _txid: {
+                "status": "rejected",
+                "transaction_id": transaction_id,
+                "reason_code": "DOUBLE_SPEND",
+            },
+        )
+        monkeypatch.setattr(
+            wallet,
+            "get_coins_by_ids",
+            lambda ids: {
+                "0x" + cid: evidence["coin_records"]["records"][cid] for cid in ids
+            },
+        )
     monkeypatch.setattr(
         offer_reconciliation,
         "load_authoritative_evidence",
@@ -6447,6 +6469,131 @@ def _claimed_unfinalized_cancel_with_latch():
 _ACTIVE = [{"trade_id": TRADE_ID, "status": "active"}]
 
 
+def _resolve_cancel_recovery_latch():
+    # Issue #348: startup can have orphaned PREPARED claims after an earlier
+    # recovery resolved the global latch. The journal remains authoritative.
+    conn = database.get_connection()
+    conn.execute(
+        "UPDATE runtime_safety_latch SET state='resolved', "
+        "blocking_operation_ids_json='[]' WHERE singleton_id=1"
+    )
+    conn.commit()
+
+
+def test_claimed_cancel_is_recovered_with_resolved_latch(isolated_database):
+    _seed_locked_offer()
+    _claimed_unfinalized_cancel_with_latch()
+    _resolve_cancel_recovery_latch()
+
+    result = offer_manager.recover_unsent_claimed_cancels_at_startup(
+        now=_CLAIMED_EPOCH + 700, offers=_ACTIVE, pending=[]
+    )
+
+    assert result == {"examined": 1, "recovered": 1}
+    assert database.get_unresolved_offer_operation_blockers() == []
+    assert database.get_offer(TRADE_ID)["status"] == "open"
+    events = database.get_offer_operation_events(OPERATION_ID)
+    assert events[-1]["outcome"] == CANCEL_FAILED
+    assert events[-1]["blocks_mutation"] == 0
+    assert database.get_runtime_safety_latch()["state"] == "resolved"
+
+
+def test_prepared_cancel_cohort_recovers_after_latch_resolution(isolated_database):
+    trade_ids = [f"{i:064x}" for i in range(1, 12)]
+    manifest = database.canonical_offer_cancel_cohort_manifest(
+        [
+            {
+                "trade_id": trade_id,
+                "operation_id": f"cancel:{trade_id}",
+                "intent_id": f"cancel-target:{trade_id}",
+                "attempt": 1,
+                "prepared_event_id": f"cancel:{trade_id}:attempt:1:prepared",
+            }
+            for trade_id in trade_ids
+        ]
+    )
+    requests = [
+        {
+            "operation_id": member["operation_id"],
+            "event_id": member["prepared_event_id"],
+            "trade_id": member["trade_id"],
+            "intent_id": member["intent_id"],
+            "attempt": 1,
+            "wallet_identity_json": {"snapshot_sha256": "b" * 64},
+            "evidence_json": {
+                "trade_id": member["trade_id"],
+                "intent_id": member["intent_id"],
+                "operation_id": member["operation_id"],
+                "attempt": 1,
+                "cohort_id": manifest["cohort_id"],
+                "cohort_size": 11,
+                "member_id": member["member_id"],
+                "reason": "startup_recovery_test",
+                "continuation_journal_sha256": "d" * 64,
+                "wallet_effect": {"secure": True, "fee_mojos": None},
+                "effect_claim_protocol": "durable_cohort_claim_v1",
+            },
+        }
+        for member in manifest["members"]
+    ]
+    database.prepare_offer_cancel_cohort(
+        manifest_json=manifest, member_requests_json=requests, prepared_at=AT
+    )
+    database.claim_offer_cancel_cohort_effects(
+        manifest_json=manifest, claimed_at=_CLAIMED_AT
+    )
+    _resolve_cancel_recovery_latch()
+
+    result = offer_manager.recover_unsent_claimed_cancels_at_startup(
+        now=_CLAIMED_EPOCH + 700,
+        offers=[{"trade_id": trade_id, "status": "active"} for trade_id in trade_ids],
+        pending=[],
+    )
+
+    assert result == {"examined": 11, "recovered": 11}
+    assert database.get_unresolved_offer_operation_blockers() == []
+    assert all(
+        database.get_offer_operation_events(f"cancel:{trade_id}")[-1]["outcome"]
+        == CANCEL_FAILED
+        for trade_id in trade_ids
+    )
+
+
+def test_resolved_latch_does_not_recover_an_unclaimed_cancel(isolated_database):
+    database.prepare_offer_cancel(
+        operation_id=OPERATION_ID,
+        event_id=f"{OPERATION_ID}:attempt:1:prepared",
+        trade_id=TRADE_ID,
+        intent_id=INTENT_ID,
+        attempt=1,
+        wallet_identity_json={"snapshot_sha256": "b" * 64},
+        evidence_json={"trade_id": TRADE_ID},
+        prepared_at=AT,
+    )
+    _resolve_cancel_recovery_latch()
+    result = offer_manager.recover_unsent_claimed_cancels_at_startup(
+        now=_CLAIMED_EPOCH + 700, offers=_ACTIVE, pending=[]
+    )
+    assert result["recovered"] == 0
+    assert len(database.get_unresolved_offer_operation_blockers()) == 1
+
+
+def test_unsent_cancel_does_not_release_an_unrelated_tripped_latch(isolated_database):
+    _claimed_unfinalized_cancel_with_latch()
+    conn = database.get_connection()
+    conn.execute(
+        "UPDATE runtime_safety_latch SET blocking_operation_ids_json=? WHERE singleton_id=1",
+        (json.dumps(["cancel:" + "f" * 64]),),
+    )
+    conn.commit()
+    result = offer_manager.recover_unsent_claimed_cancels_at_startup(
+        now=_CLAIMED_EPOCH + 700, offers=_ACTIVE, pending=[]
+    )
+    assert result["recovered"] == 0
+    assert len(database.get_unresolved_offer_operation_blockers()) == 1
+    assert database.get_runtime_safety_latch()["state"] == "tripped"
+
+
 def test_claimed_cancel_with_active_offer_and_nothing_pending_is_settled(
     isolated_database,
 ):
@@ -6463,6 +6610,7 @@ def test_claimed_cancel_with_active_offer_and_nothing_pending_is_settled(
     )
 
 
+@pytest.mark.parametrize("resolved_latch", [False, True])
 @pytest.mark.parametrize(
     "now_offset, offers, pending",
     [
@@ -6475,9 +6623,11 @@ def test_claimed_cancel_with_active_offer_and_nothing_pending_is_settled(
     ids=["not-active", "offer-missing", "tx-pending", "pending-unknown", "too-recent"],
 )
 def test_unproven_claimed_cancel_stays_blocked(
-    isolated_database, monkeypatch, now_offset, offers, pending
+    isolated_database, monkeypatch, now_offset, offers, pending, resolved_latch
 ):
     _claimed_unfinalized_cancel_with_latch()
+    if resolved_latch:
+        _resolve_cancel_recovery_latch()
     monkeypatch.setattr(wallet, "get_pending_transactions", lambda: None)
     result = offer_manager.recover_unsent_claimed_cancels_at_startup(
         now=_CLAIMED_EPOCH + now_offset, offers=offers, pending=pending
@@ -6488,10 +6638,14 @@ def test_unproven_claimed_cancel_stays_blocked(
     ]
 
 
+@pytest.mark.parametrize("resolved_latch", [False, True])
 def test_unsent_cancel_recovery_refuses_while_a_runtime_owns_the_lease(
     isolated_database,
+    resolved_latch,
 ):
     _claimed_unfinalized_cancel_with_latch()
+    if resolved_latch:
+        _resolve_cancel_recovery_latch()
     conn = database.get_connection()
     conn.execute(
         "UPDATE runtime_mutation_lease SET active=1, expires_at='2999-01-01T00:00:00.000000Z' "
@@ -7601,6 +7755,17 @@ def _submit_bulk_cancel_with_tx_expiry(monkeypatch, *, seed, expires_at=TX_EXPIR
     return cohort, operations
 
 
+def _use_exact_seed_economics():
+    """Match the seeded offer rows to their 1000-mojo-for-2-CAT intents."""
+
+    conn = database.get_connection()
+    conn.execute(
+        "UPDATE offers SET price_xch='0.0000000005', size_xch='0.000000001', "
+        "size_cat='2'"
+    )
+    conn.commit()
+
+
 def _last_phases(operations):
     return [
         database.get_offer_operation_events(operation)[-1]["phase"]
@@ -7672,6 +7837,11 @@ def test_bulk_cancel_keeps_blocking_without_full_proof(
     monkeypatch.setattr(
         offer_reconciliation, "_derive_sage_bulk_cancel_context", lambda *_a, **_k: None
     )
+    monkeypatch.setattr(
+        OfferManager,
+        "_settle_sage_bulk_relay_rejection",
+        staticmethod(lambda *_a, **_k: False),
+    )
     assert cohort.manager.reconcile_submitted_cancels_only(wait=False) == -1
     assert releases == []
     assert _last_phases(operations) == ["FINALIZED"] * 3
@@ -7718,6 +7888,352 @@ def test_expired_bulk_cancel_waits_for_a_full_node_that_is_behind(
     )
     assert cohort.manager.reconcile_submitted_cancels_only(wait=False) == -1
     assert _last_phases(operations) == ["FINALIZED"] * 3
+
+
+# ---------------------------------------------------------------------------
+# Live 2026-12-28 23:47: a taker bought one of ten offers while their shared
+# cancel was in flight.  The bundle is atomic, so it could never confirm, but
+# closing it required all ten offers to be active.  The bot waited all night.
+# ---------------------------------------------------------------------------
+
+
+def _submit_cancel_then_take_one(
+    monkeypatch,
+    *,
+    seed,
+    expired=True,
+    submitted_ago=3600,
+    taken_status=4,
+    seconds_per_read=0,
+):
+    """Three offers in one cancel; a taker spends the first one's coin."""
+
+    now = int(datetime.now(timezone.utc).timestamp())
+    expires_at = (
+        now - database.CANCEL_TRANSACTION_EXPIRY_MARGIN_SECONDS - 60
+        if expired
+        else now + 3000
+    )
+    cohort, operations = _submit_bulk_cancel_with_tx_expiry(
+        monkeypatch, seed=seed, expires_at=expires_at
+    )
+    _use_exact_seed_economics()
+    evidence = _confirmed_sage_bulk_cancel_evidence(
+        trade_ids=cohort.trade_ids,
+        source_coin_ids=cohort.source_coin_ids,
+        fee_coin_id=f"{0x5000:064x}",
+        transaction_id="",
+        spend_identity="sha256:" + "2" * 64,
+    )
+    fill_tx, receipt = "9" * 64, f"{0x7000:064x}"
+    offers = evidence["offer_history"]["records"]
+    coins = evidence["coin_records"]["records"]
+    transaction = evidence["transaction_history"]["records"][0]
+    transaction["transaction_id"] = fill_tx
+    transaction["spent"] = transaction["spent"][:1]
+    transaction["created"] = [
+        {
+            "coin_id": receipt,
+            "asset_id": ASSET_ID,
+            "amount": 2_000,
+            "address_kind": "own",
+        }
+    ]
+    offers[0]["status"] = taken_status
+    offers[0]["transaction_id"] = fill_tx
+    taken_coin = coins[cohort.source_coin_ids[0]]
+    taken_coin["transaction_id"] = fill_tx
+    coins[receipt] = {
+        **taken_coin,
+        "coin_id": receipt,
+        "asset_id": ASSET_ID,
+        "amount": 2_000,
+        "created_height": 42,
+        "spent_height": None,
+        "offer_id": None,
+    }
+    for offer, coin_id in zip(offers[1:], cohort.source_coin_ids[1:]):
+        offer["status"] = 0
+        coins[coin_id].update(spent_height=None, transaction_id=None)
+
+    started = datetime.fromisoformat(evidence["observed_at"].replace("Z", "+00:00"))
+    clock = {"seconds": 0}
+
+    def read_clock(*_args):
+        return (
+            (started + timedelta(seconds=clock["seconds"]))
+            .isoformat(timespec="microseconds")
+            .replace("+00:00", "Z")
+        )
+
+    def scoped(intent, **_kwargs):
+        clock["seconds"] += seconds_per_read
+        # A later read carries later timestamps throughout.
+        row = json.loads(
+            json.dumps(evidence).replace(evidence["observed_at"], read_clock())
+        )
+        row["transaction_history"]["scope_selected_coin_ids"] = json.loads(
+            intent["selected_coin_ids_json"]
+        )
+        if intent["sage_trade_id"] != cohort.trade_ids[0]:
+            row["transaction_history"]["records"] = []
+        return row
+
+    spent = {cohort.source_coin_ids[0]}
+    monkeypatch.setattr(offer_reconciliation, "load_authoritative_evidence", scoped)
+    monkeypatch.setattr(offer_reconciliation, "_clock_utc", read_clock)
+    monkeypatch.setattr(
+        offer_manager,
+        "_coin_spent_on_chain",
+        lambda coin_id: coin_id.removeprefix("0x") in spent,
+    )
+    monkeypatch.setattr(offer_manager, "_full_node_block_time", lambda: now)
+    monkeypatch.setattr(offer_manager.cfg, "CANCEL_MAX_WAIT_SECS", 0)
+    monkeypatch.setattr(
+        OfferManager,
+        "_cancel_age_seconds",
+        staticmethod(lambda _op: submitted_ago),
+    )
+    monkeypatch.setattr(
+        mutation_gate,
+        "current_runtime",
+        lambda: SimpleNamespace(
+            release_resolved=lambda *_a, **_k: {"released": True},
+            status=lambda: {"allowed": True},
+        ),
+    )
+    return SimpleNamespace(
+        cohort=cohort,
+        operations=operations,
+        evidence=evidence,
+        spent=spent,
+        settle=lambda: cohort.manager.reconcile_submitted_cancels_only(wait=False),
+    )
+
+
+@pytest.mark.parametrize("expired", [True, False])
+def test_taken_offer_does_not_freeze_the_rest_of_its_joint_cancel(
+    isolated_database, monkeypatch, expired
+):
+    case = _submit_cancel_then_take_one(
+        monkeypatch, seed=f"taken-{expired}", expired=expired
+    )
+
+    assert case.settle() == 0
+
+    taken, *others = case.cohort.trade_ids
+    assert database.get_unresolved_offer_operation_blockers() == []
+    assert database.get_runtime_safety_latch()["state"] == "resolved"
+    assert database.get_authoritative_terminal_record(taken)["outcome"] == (
+        offer_reconciliation.FILLED_PROVEN
+    )
+    assert [row["trade_id"] for row in database.get_fills()] == [taken]
+    assert (
+        database.get_offer_operation_events(case.operations[0])[-1]["reason_code"]
+        == "CANCEL_SUPERSEDED_BY_TERMINAL"
+    )
+    for trade_id, operation in zip(others, case.operations[1:]):
+        closed = database.get_offer_operation_events(operation)[-1]
+        assert closed["outcome"] == CANCEL_FAILED
+        assert closed["reason_code"] == "CANCEL_TRANSACTION_EXPIRED"
+        assert database.get_offer(trade_id)["lifecycle_state"] == "open"
+        # The journal reader must accept the record, or the bot latches again.
+        existing = case.cohort.manager._existing_cancel_result(
+            case.cohort.manager._canonical_cancel_intent(trade_id)
+        )
+        assert existing["outcome"] == CANCEL_FAILED
+    assert len(case.cohort.batch_effects) == 1  # settling never sends a cancel
+
+
+def test_taken_offer_is_settled_after_peers_reject_the_joint_cancel(
+    isolated_database, monkeypatch
+):
+    """Peers refuse the cancel as DOUBLE_SPEND once a taker has the coin."""
+    case = _submit_cancel_then_take_one(monkeypatch, seed="taken-relay", expired=False)
+    coins = case.evidence["coin_records"]["records"]
+    monkeypatch.setattr(
+        wallet,
+        "get_transaction_relay_outcome",
+        lambda txid: {
+            "status": "rejected",
+            "transaction_id": txid,
+            "reason_code": "DOUBLE_SPEND",
+        },
+    )
+    monkeypatch.setattr(
+        wallet,
+        "get_coins_by_ids",
+        lambda ids: {
+            "0x" + coin_id: coins.get(coin_id, {"spent_height": None})
+            for coin_id in ids
+        },
+    )
+
+    assert case.settle() == 0
+
+    assert len(database.get_fills()) == 1
+    assert database.get_unresolved_offer_operation_blockers() == []
+
+
+def _run_startup_recovery(monkeypatch):
+    import api_server
+
+    # Startup recovery imports this lazily; see _fail_closed_network_guard.
+    monkeypatch.setitem(sys.modules, "offer_manager", offer_manager)
+    monkeypatch.setattr(mutation_gate, "current_runtime", lambda: None)
+    monkeypatch.setattr(
+        api_server,
+        "_configured_mutation_binding",
+        lambda: (
+            mutation_gate.wallet_fingerprint_hash(_binding().fingerprint),
+            "mainnet",
+        ),
+    )
+    return api_server.recover_legacy_startup_reservations()
+
+
+@pytest.mark.parametrize("expired", [True, False])
+def test_startup_frees_a_joint_cancel_with_a_taken_offer(
+    isolated_database, monkeypatch, expired
+):
+    """Live 2026-12-29: v1.4.40 held the fix only in the trading loop.
+
+    The lock stops that loop from being created at startup, so a restart
+    could never clear it.
+    """
+    case = _submit_cancel_then_take_one(
+        monkeypatch, seed=f"taken-startup-{expired}", expired=expired
+    )
+
+    result = _run_startup_recovery(monkeypatch)
+
+    assert (result["recovered"], result["remaining"]) == (3, 0)
+    assert database.get_unresolved_offer_operation_blockers() == []
+    assert database.get_runtime_safety_latch()["state"] == "resolved"
+    assert [row["trade_id"] for row in database.get_fills()] == [
+        case.cohort.trade_ids[0]
+    ]
+    assert len(case.cohort.batch_effects) == 1  # recovery never sends a cancel
+
+
+def test_startup_keeps_an_unproven_joint_cancel_locked(isolated_database, monkeypatch):
+    case = _submit_cancel_then_take_one(
+        monkeypatch, seed="taken-startup-unproven", expired=False, taken_status=0
+    )
+
+    result = _run_startup_recovery(monkeypatch)
+
+    assert (result["recovered"], result["remaining"]) == (0, 3)
+    assert _last_phases(case.operations) == ["FINALIZED"] * 3
+    assert database.get_runtime_safety_latch()["state"] == "tripped"
+
+
+def test_unclear_member_of_a_dead_joint_cancel_is_named_in_the_log(
+    isolated_database, monkeypatch
+):
+    case = _submit_cancel_then_take_one(monkeypatch, seed="taken-named")
+    case.evidence["offer_history"]["records"][2]["status"] = "unknown-to-us"
+    logged = []
+    monkeypatch.setattr(
+        offer_manager, "log_event", lambda *args, **_k: logged.append(args)
+    )
+
+    assert case.settle() == -1
+
+    unclear = [row for row in logged if row[1] == "joint_cancel_member_unclear"]
+    assert len(unclear) == 1
+    assert case.cohort.trade_ids[2][:16] in unclear[0][2]
+    assert "OFFER_STATUS_UNKNOWN" in unclear[0][2]
+
+
+def test_joint_cancel_closes_when_reading_the_wallet_is_slow(
+    isolated_database, monkeypatch
+):
+    """Evidence read over 30 seconds after the clock was read is refused.
+
+    One clock reading for a whole ten-offer cancel meant none ever closed.
+    """
+    case = _submit_cancel_then_take_one(
+        monkeypatch, seed="taken-slow", seconds_per_read=40
+    )
+    assert case.settle() == 0
+    assert database.get_unresolved_offer_operation_blockers() == []
+
+
+def test_taken_offer_is_recorded_while_another_member_is_still_unclear(
+    isolated_database, monkeypatch
+):
+    case = _submit_cancel_then_take_one(monkeypatch, seed="taken-unclear")
+    case.evidence["offer_history"]["records"][2]["status"] = "unknown-to-us"
+
+    assert case.settle() == -1
+
+    assert len(database.get_fills()) == 1
+    assert _last_phases(case.operations) == ["RECONCILED", "FINALIZED", "FINALIZED"]
+
+
+def test_joint_cancel_finishes_after_a_stop_between_the_fill_and_the_rest(
+    isolated_database, monkeypatch
+):
+    case = _submit_cancel_then_take_one(monkeypatch, seed="taken-crash", expired=False)
+    close = OfferManager._close_expired_cancel_transaction
+    monkeypatch.setattr(
+        OfferManager,
+        "_close_expired_cancel_transaction",
+        staticmethod(lambda *_a, **_k: False),
+    )
+    assert case.settle() == -1
+    assert len(database.get_unresolved_offer_operation_blockers()) == 2
+
+    monkeypatch.setattr(
+        OfferManager, "_close_expired_cancel_transaction", staticmethod(close)
+    )
+    assert case.settle() == 0
+    assert database.get_unresolved_offer_operation_blockers() == []
+    assert len(database.get_fills()) == 1
+
+
+@pytest.mark.parametrize("reason", ["recent", "all_spent", "sage_says_active"])
+def test_taken_offer_needs_proof_before_its_joint_cancel_closes(
+    isolated_database, monkeypatch, reason
+):
+    case = _submit_cancel_then_take_one(
+        monkeypatch,
+        seed=f"taken-{reason}",
+        expired=False,
+        submitted_ago=10 if reason == "recent" else 3600,
+        taken_status=0 if reason == "sage_says_active" else 4,
+    )
+    if reason == "all_spent":
+        # Every coin spent is what a confirmed cancel looks like.  Without
+        # Sage's own "filled" record, an apparent receipt proves nothing.
+        case.spent.update(case.cohort.source_coin_ids)
+        del case.evidence["offer_history"]["records"][0]
+
+    assert case.settle() == -1
+
+    assert _last_phases(case.operations) == ["FINALIZED"] * 3
+    assert database.get_fills() == []
+    assert database.get_runtime_safety_latch()["state"] == "tripped"
+
+
+def test_unexpired_cancel_closes_only_against_a_filled_peer_of_its_own_bundle(
+    isolated_database, monkeypatch
+):
+    case = _submit_cancel_then_take_one(monkeypatch, seed="taken-db", expired=False)
+    trade_id = case.cohort.trade_ids[1]
+    result = database.resolve_cancel_transaction_expired(
+        case.operations[1],
+        observed_at_unix=int(datetime.now(timezone.utc).timestamp()),
+        active_proof={
+            **_active_proof(
+                database.get_offer_intent_by_trade_id(trade_id)["intent_id"]
+            ),
+            "trade_id": trade_id,
+        },
+        filled_peer_operation_id=case.operations[0],
+    )
+    assert result == {"resolved": False, "reason": "transaction_not_expired"}
 
 
 def test_expired_coin_prep_cancel_stays_held(isolated_database, monkeypatch):

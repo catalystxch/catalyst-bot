@@ -6,6 +6,7 @@ the drift baseline, so the other 44 kept their old prices.
 
 from __future__ import annotations
 
+import importlib
 from decimal import Decimal as D
 from types import SimpleNamespace
 
@@ -13,10 +14,14 @@ import pytest
 
 import bot_loop
 import offer_manager
-from reaction_strategy import RequoteSeverity, classify_drift
 
 ASSET = "cd" * 32
 TIERS = ["inner"] * 15 + ["mid"] * 15 + ["outer"] * 13 + ["extreme"] * 7
+
+
+def _reaction():
+    """The copy the bot uses now: other test files reload the module."""
+    return importlib.import_module("reaction_strategy")
 
 
 class _Book:
@@ -33,7 +38,7 @@ class _Book:
         self.no_coins = False
 
     def should_requote_graduated(self, side, current, last):
-        return classify_drift(abs(current - last) / last)
+        return _reaction().classify_drift(abs(current - last) / last)
 
     def requote_side(
         self,
@@ -115,6 +120,7 @@ def loop(monkeypatch):
     lp._probe_state = {}
     lp._recovery_state = {}
     lp._wallet_sync_stale_cycle = False
+    lp._running = True
     lp._loop_count = 10
     lp._requoted_this_cycle = set()
     lp._market_confidence_result = None
@@ -140,6 +146,8 @@ def loop(monkeypatch):
         "_handle_close_gap_requotes": None,
         "_close_gap_mark_requoted": None,
         "_record_shock_requote": None,
+        # The real one reads a process-wide safety gate other tests may close.
+        "_wallet_mutations_wait_on_unresolved_operation": False,
     }.items():
         monkeypatch.setattr(lp, name, lambda *a, _v=value, **k: _v, raising=False)
     monkeypatch.setattr(lp, "_config_enables_side", lambda side: side == "buy")
@@ -370,7 +378,7 @@ def test_a_new_move_during_the_cooldown_is_not_paid_for_twice(loop, monkeypatch)
     _cycle(loop, "1.03")
     graduated = book.should_requote_graduated
     monkeypatch.setattr(
-        book, "should_requote_graduated", lambda *_a: RequoteSeverity.NONE
+        book, "should_requote_graduated", lambda *_a: _reaction().RequoteSeverity.NONE
     )
     _cycle(loop, "1.06")  # moved, but still cooling down
     assert len(book.calls) == 1

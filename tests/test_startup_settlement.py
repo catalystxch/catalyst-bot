@@ -328,6 +328,34 @@ def test_wallet_connection_is_allowed_while_settling(monkeypatch):
         api_server.complete_startup_settlement({"allowed": True})
 
 
+@pytest.mark.parametrize("settling", [True, False])
+def test_stop_succeeds_while_no_bot_exists_yet(monkeypatch, settling):
+    """Live 2026-12-29: Shut down failed with "Bot not initialised" because
+    settlement had not created the bot, so the app could not be closed."""
+    import api_server
+
+    monkeypatch.setattr(api_server, "bot", None)
+    if settling:
+        api_server.begin_startup_settlement({"reason_code": "UNRESOLVED_OPERATIONS"})
+    try:
+        response = api_server.app.test_client().post(
+            "/api/bot/stop",
+            headers={
+                api_server._LOCAL_API_TOKEN_HEADER: api_server._LOCAL_API_TOKEN,
+                "Origin": "http://127.0.0.1:5000",
+            },
+            base_url="http://127.0.0.1:5000",
+            environ_base={"REMOTE_ADDR": "127.0.0.1"},
+        )
+        if settling:
+            assert response.status_code == 200, response.get_data(as_text=True)
+            assert response.get_json() == {"status": "stopped", "bot_created": False}
+        else:  # a bot missing for any other reason is still an error
+            assert response.status_code == 500
+    finally:
+        api_server.complete_startup_settlement({"allowed": True})
+
+
 def test_desktop_bridge_allows_wallet_setup_while_settling():
     import app_bridge
 

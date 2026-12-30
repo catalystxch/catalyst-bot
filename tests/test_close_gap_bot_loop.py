@@ -628,6 +628,49 @@ def test_return_stays_owed_while_any_live_inner_offer_is_still_tightened(monkeyp
     assert saved.last_priced["sell"] is None
 
 
+def test_stop_returns_offers_tightened_a_few_at_a_time(monkeypatch):
+    """Live 2026-12-28: with few spare coins no pass covered the whole tier, so
+    the record still held the starting price and Stop left 23 offers tight."""
+    _store(monkeypatch)
+    _cfg(monkeypatch)
+    buy_edge, sell_edge = _edges()
+    buy, sell = _targets("0.5")
+    _save("off", priced={"buy": str(buy_edge), "sell": str(sell_edge)})
+    _live_inner(monkeypatch, [buy, buy_edge], [sell, sell_edge])
+    loop = _loop(monkeypatch)
+
+    result = loop._close_gap_cycle(_confidence(), now=NOW)
+    assert result["requote_sides"] == ["buy", "sell"]
+    assert close_gap.return_pending(close_gap.load_state(ASSET))
+
+    _live_inner(monkeypatch, [buy_edge], [sell_edge])
+    assert loop._close_gap_cycle(_confidence(), now=NOW + 120)["requote_sides"] == []
+    assert not close_gap.return_pending(close_gap.load_state(ASSET))
+
+
+def test_a_first_part_batch_still_owes_a_return(monkeypatch):
+    _store(monkeypatch)
+    _cfg(monkeypatch)
+    _save("running", active=1800.0)
+    loop = _loop(monkeypatch)
+    loop.offer_manager.result = {
+        "offers": [],
+        "cancel_first_count": 5,
+        "refresh_paused": True,
+        "target_count": 15,
+        "original_target_count": 15,
+    }
+    loop._close_gap_cycle(_confidence(), now=NOW)
+    loop._handle_close_gap_requotes(D("0.0001"), {"b1"}, {"s1"})
+
+    saved = close_gap.load_state(ASSET)
+    buy_edge, sell_edge = _edges()
+    # The normal price, not the target: the rest of the tier is still due.
+    assert D(saved.last_priced["buy"]) == buy_edge
+    assert D(saved.last_priced["sell"]) == sell_edge
+    assert close_gap.return_pending(close_gap.stop(saved, now=NOW))
+
+
 def test_return_stays_owed_while_no_live_inner_offer_is_known(monkeypatch):
     _tightened_then(monkeypatch, "stop")
     _live_inner(monkeypatch, [], [])

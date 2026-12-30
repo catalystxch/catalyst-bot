@@ -362,7 +362,7 @@ def map_sage_terminal_offer_status(
             )
             if expiry_dt.tzinfo is None:
                 expiry_dt = expiry_dt.replace(tzinfo=timezone.utc)
-            if expiry_dt.timestamp() <= time.time():
+            if expiry_dt.timestamp() <= now_ts:
                 return "expired"
         except Exception:
             pass
@@ -1151,6 +1151,19 @@ class BotLoop:
         self._runtime_recovery_baseline = sample
         return True
 
+    def _take_cancel_call_seconds(self) -> Decimal:
+        """Consume the time this thread spent in cancel calls since last asked."""
+
+        reader = getattr(
+            getattr(self, "offer_manager", None), "take_cancel_call_seconds", None
+        )
+        if not callable(reader):
+            return Decimal("0")
+        seconds = reader()
+        if type(seconds) is not Decimal or not seconds.is_finite() or seconds < 0:
+            return Decimal("0")
+        return seconds
+
     def _runtime_recovery_cycle_boundary(
         self, *, maximum_monotonic_gap_seconds=None
     ) -> bool:
@@ -1162,14 +1175,23 @@ class BotLoop:
             monotonic_seconds=self._runtime_recovery_monotonic(),
             wall_utc=self._runtime_recovery_wall_clock(),
         )
+        gap_limit = (
+            self._runtime_recovery_gap_seconds
+            if maximum_monotonic_gap_seconds is None
+            else maximum_monotonic_gap_seconds
+        )
+        # A bulk cancel can hold this thread in Sage for minutes (live
+        # 2026-12-25 02:14: 142 s for 33 offers, over the 135 s window). That
+        # is the bot's own work, not a clock jump, whichever step ran it.
+        cancel_seconds = self._take_cancel_call_seconds()
+        if cancel_seconds > 0:
+            gap_limit = Decimal(str(gap_limit)) + cancel_seconds
+            if cancel_seconds >= Decimal(str(self._runtime_recovery_gap_seconds)):
+                self._cycle_prices_stale = True
         decision = detect_discontinuity(
             self._runtime_recovery_baseline,
             sample,
-            maximum_monotonic_gap_seconds=(
-                self._runtime_recovery_gap_seconds
-                if maximum_monotonic_gap_seconds is None
-                else maximum_monotonic_gap_seconds
-            ),
+            maximum_monotonic_gap_seconds=gap_limit,
             maximum_wall_skew_seconds=self._runtime_recovery_skew_seconds,
         )
         if not decision.discontinuity:
@@ -1222,6 +1244,10 @@ class BotLoop:
             # object that claims to be in a running cycle must fail closed.
             return not bool(getattr(self, "_cycle_started_running", False))
         if not self._runtime_recovery_cycle_boundary():
+            return False
+        if phase_name != "cancel" and getattr(self, "_cycle_prices_stale", False):
+            # A cancel outlasted the continuity window, so this cycle's prices
+            # are minutes old. New wallet work waits for the next cycle.
             return False
         if not bool(getattr(self, "_market_runtime_required", False)):
             return True
@@ -2205,6 +2231,53 @@ class BotLoop:
         store = self.__dict__.setdefault("_requote_leftovers", {})
         store[side] = set(scope) | (store.get(side, set()) - set(considered))
 
+    def _cancel_first_allowed(
+        self, side: str, mid_price: Decimal, live_count: int
+    ) -> bool:
+        """May an offer on this side come down before its replacement exists?
+
+        Only when the refill could put it straight back: otherwise a price
+        move would shrink the ladder instead of moving it.
+        """
+        ladder_size = int(
+            getattr(
+                cfg,
+                "MAX_ACTIVE_BUY_OFFERS" if side == "buy" else "MAX_ACTIVE_SELL_OFFERS",
+                0,
+            )
+            or 0
+        )
+        return bool(
+            self._running
+            and mid_price > 0
+            and not self._recovery_is_active()
+            and not getattr(self, "_wallet_sync_stale_cycle", False)
+            and self._config_enables_side(side)
+            and self.risk_manager.should_enable_side(side, mid_price)
+            and side not in self._position_guard_pauses()
+            and self._apply_market_follow_capacity({side: ladder_size})[side]
+            >= live_count
+            and not self._pending_cancel_settle_counts()
+            and not self._wallet_mutations_wait_on_unresolved_operation()
+        )
+
+    def _requote_waits_for_cancel_proof(self, side: str) -> bool:
+        """Hold a requote that the safety gate would refuse anyway.
+
+        A cancel sent for the other side, or earlier in this cycle, is not
+        proven yet. Trying now would count as a failed requote and block this
+        side's refills for 90 seconds.
+        """
+        if not self._wallet_mutations_wait_on_unresolved_operation():
+            return False
+        log_event(
+            "info",
+            "requote_waits_for_cancel_proof",
+            f"Requote {side} waits: an earlier cancel is not confirmed yet",
+            data={"side": side},
+        )
+        return True
+
     def _leftover_requote_must_wait(self, side: str, live_count: int) -> bool:
         """Should a pass that only finishes an earlier price move wait?
 
@@ -2352,6 +2425,24 @@ class BotLoop:
                 )
                 # Do not advance _last_quoted_price; drift will re-fire next
                 # cycle to finish the job.
+                if requote_result.get("cancel_first_count"):
+                    # The refill reposts the rest at this price and leaves the
+                    # baseline alone, so it has to move once they settle.
+                    self.__dict__.setdefault("_staged_requote_baseline", {})[
+                        side_norm
+                    ] = (requote_mid, plain_mid)
+            elif "cancel_first_count" in requote_result and requote_result.get(
+                "refresh_paused"
+            ):
+                # Offers came down to be reposted, or earlier ones still are.
+                # The refill puts them back; a failure backoff would block it.
+                waiting_for_cancel_settle = True
+                if requote_result["cancel_first_count"]:
+                    self._remember_requote_scope(side_norm, requote_result, set())
+                    self._note_requoted_tiers(side_norm, None, None)
+                    self.__dict__.setdefault("_staged_requote_baseline", {})[
+                        side_norm
+                    ] = (requote_mid, plain_mid)
             elif pending_cancel_count > 0 and failed_cancel_count == 0:
                 waiting_for_cancel_settle = True
                 log_event(
@@ -2523,6 +2614,7 @@ class BotLoop:
         coinset = getattr(self, "coinset_client", None)
         lookup = getattr(coinset, "get_coin_by_name", None)
         if not callable(lookup):
+            self._warn_if_cancel_is_overdue(now)
             return
         try:
             finding = stale_cancel_guard.chain_confirmed_stale_cancel(
@@ -2538,8 +2630,10 @@ class BotLoop:
                 f"Could not compare the pending cancel with the chain: "
                 f"{type(exc).__name__}",
             )
+            self._warn_if_cancel_is_overdue(now)
             return
         if finding is None:
+            self._warn_if_cancel_is_overdue(now)
             return
         minutes = max(1, finding["waiting_seconds"] // 60)
         heights = ", ".join(str(height) for height in finding["spent_heights"])
@@ -2600,7 +2694,36 @@ class BotLoop:
         )
         return False
 
+    def _warn_if_cancel_is_overdue(self, now: float) -> None:
+        """Say on screen that one unfinished cancel is holding up trading.
+
+        Live 2026-12-28 the bot paused for seven hours showing "Running".
+        """
+
+        if getattr(self, "_cancel_overdue_alerted", False):
+            return
+        try:
+            waited = stale_cancel_guard.longest_cancel_wait_seconds(
+                database.get_unresolved_offer_operation_blockers(), now=now
+            )
+        except Exception:
+            return
+        if waited < stale_cancel_guard.OVERDUE_AFTER_SECONDS:
+            return
+        message = (
+            f"A cancel has been waiting {waited // 60} minutes for the blockchain. "
+            "Until it finishes, offers are not repriced or replaced; the offers "
+            "already posted stay live. The bot keeps checking and carries on by "
+            "itself once it is settled."
+        )
+        log_event("warning", "cancel_confirmation_overdue", message)
+        self._emit_alert("cancel_overdue", "warning", "Trading is paused", message)
+        self._cancel_overdue_alerted = True
+
     def _clear_sage_missed_cancel_alert(self) -> None:
+        if getattr(self, "_cancel_overdue_alerted", False):
+            self._clear_alert("cancel_overdue")
+            self._cancel_overdue_alerted = False
         if getattr(self, "_sage_missed_cancel_alerted", False):
             self._clear_alert("sage_missed_cancel")
             self._sage_missed_cancel_alerted = False
@@ -4499,9 +4622,15 @@ class BotLoop:
         for side, edge in (("buy", edges[0]), ("sell", edges[1])):
             if state.last_priced.get(side) is None:
                 continue
-            if not self._close_gap_moved_enough(
+            best = None
+            if live[side]:
+                best = max(live[side]) if side == "buy" else min(live[side])
+            # The record can miss a move made a few offers at a time, so the
+            # live offers are asked too.
+            tightened = self._close_gap_moved_enough(
                 state, side, edge, edge
-            ) or self._close_gap_live_at_target(live[side], edge, side):
+            ) or self._close_gap_live_off_target(best, edge)
+            if not tightened or self._close_gap_live_at_target(live[side], edge, side):
                 priced = dict(new.last_priced)
                 priced[side] = None
                 new = _dataclass_replace(new, last_priced=priced)
@@ -4593,6 +4722,7 @@ class BotLoop:
                 return previous.get(side)
 
         buy_edge, sell_edge = edges
+        self._close_gap_normal_edges = {"buy": buy_edge, "sell": sell_edge}
         buy, sell, rails = close_gap.inner_targets(
             bid_edge=buy_edge,
             ask_edge=sell_edge,
@@ -4740,6 +4870,16 @@ class BotLoop:
                     requoted = dict(state.last_requote_at)
                     requoted[side] = now
                     new = _dataclass_replace(state, last_requote_at=requoted)
+                    edge = (getattr(self, "_close_gap_normal_edges", None) or {}).get(
+                        side
+                    )
+                    if state.last_priced.get(side) is None and edge is not None:
+                        # Part of the tier may have moved. Without a price on
+                        # record a Stop would not return it. The normal one
+                        # keeps the rest of the tier due.
+                        priced_at = dict(state.last_priced)
+                        priced_at[side] = str(edge)
+                        new = _dataclass_replace(new, last_priced=priced_at)
             self._close_gap_store(new, loaded=state)
         except Exception as exc:
             log_event(
@@ -4839,6 +4979,7 @@ class BotLoop:
         # would starve the other side's new prices.
         sides.sort(key=lambda s: self._close_gap_overlapping_inner(s) > 0)
         mode = (decision or {}).get("mode", "tighten")
+        batched = getattr(self.offer_manager, "cancel_batch_sides", set)()
         budget = float(getattr(cfg, "REQUOTE_TIME_BUDGET_SECS", 30) or 30)
         for side in sides:
             if not self._close_gap_decision_current(decision):
@@ -4857,6 +4998,8 @@ class BotLoop:
                 break
             if side in probe_sides_blocked or side in self._requoted_this_cycle:
                 continue
+            if side in batched:
+                continue  # A price move already picked this side's offers.
             try:
                 if not self.risk_manager.should_enable_side(side, mid_price):
                     continue
@@ -4912,6 +5055,11 @@ class BotLoop:
                 allowed_tiers={"inner"},
                 force_cancel_storm=False,
                 market_confidence=self._market_confidence_result,
+                cancel_first_allowed=self._cancel_first_allowed(
+                    side,
+                    mid_price,
+                    len(current_buy_ids if side == "buy" else current_sell_ids),
+                ),
             )
             new_offers = []
             if isinstance(requote_result, dict):
@@ -11345,6 +11493,32 @@ class BotLoop:
         )
         return True
 
+    def _settle_submitted_cancels_while_fenced(self) -> None:
+        """Prove already submitted cancels while a clock gap fences the cycle.
+
+        Clock recovery cannot begin until the safety latch is clear, and only
+        settling those cancels clears it. Without this a gap that lands on an
+        unconfirmed cancel (a slow cancel, or the PC sleeping) holds the bot
+        read-only forever. Proof-only: no wallet action is started here.
+        """
+
+        try:
+            latch = database.get_runtime_safety_latch()
+            if (
+                type(latch) is not dict
+                or latch.get("state") != "tripped"
+                or latch.get("reason_code") != "UNRESOLVED_OPERATIONS"
+            ):
+                return
+            self.offer_manager.reconcile_submitted_cancels_only(wait=False)
+        except Exception as exc:
+            log_event(
+                "warning",
+                "fenced_cancel_settlement_failed",
+                "Could not check submitted cancels while the bot is read-only: "
+                f"{type(exc).__name__}",
+            )
+
     def _run_cancel_retry_pass(self) -> bool:
         """Retry durable cancels without crossing an unresolved submit boundary."""
 
@@ -11647,7 +11821,9 @@ class BotLoop:
     def _run_one_cycle(self):
         """Execute one complete trading cycle."""
         if not self._runtime_recovery_cycle_boundary():
+            self._settle_submitted_cancels_while_fenced()
             return False
+        self._cycle_prices_stale = False
         self._cycle_started_running = bool(self._running)
         self._recovery_state["cycle_probe_churn"] = False
         self._recovery_state["cycle_create_stalled"] = False
@@ -13357,6 +13533,10 @@ class BotLoop:
                     )
                     log_event("warning", "emergency_requote", msg)
 
+                    if self._requote_waits_for_cancel_proof(eq_side):
+                        self._force_requote[eq_side] = True
+                        continue
+
                     spread = self.risk_manager.get_adjusted_spread(eq_side)
                     requote_mid = self._get_probe_anchored_mid(eq_side, mid_price)
                     price_cap = (
@@ -13392,6 +13572,9 @@ class BotLoop:
                         live_offer_ids=_live_ids,
                         force_cancel_storm=True,
                         market_confidence=self._market_confidence_result,
+                        cancel_first_allowed=self._cancel_first_allowed(
+                            eq_side, mid_price, len(_live_ids or ())
+                        ),
                     )
                     # Note: do NOT add to _requoted_this_cycle until we
                     # know progress was made. Previously we stamped this
@@ -14295,6 +14478,29 @@ class BotLoop:
     def _handle_requoting(
         self, mid_price: Decimal, current_buy_ids: set, current_sell_ids: set
     ):
+        """Requote both sides, then send their cancels together in one go."""
+        begin = getattr(self.offer_manager, "begin_cancel_batch", None)
+        if not callable(begin):
+            return self._requote_sides(mid_price, current_buy_ids, current_sell_ids)
+        begin()
+        unsent = set()
+        try:
+            try:
+                self._requote_sides(mid_price, current_buy_ids, current_sell_ids)
+            finally:
+                unsent = self.offer_manager.cancel_batch_sides()
+            if unsent and self._enter_runtime_effect_phase("requote"):
+                unsent = unsent - self.offer_manager.send_cancel_batch()
+                self.coin_manager.snapshot_coins("offer_requoted")
+        finally:
+            self.offer_manager.drop_cancel_batch()
+            for side in unsent:
+                # Nothing came down, so the move is still due on this side.
+                self.__dict__.get("_staged_requote_baseline", {}).pop(side, None)
+
+    def _requote_sides(
+        self, mid_price: Decimal, current_buy_ids: set, current_sell_ids: set
+    ):
         """Check if offers need requoting due to price movement or forced convergence."""
         if not cfg.AUTO_REQUOTE:
             return
@@ -14793,6 +14999,10 @@ class BotLoop:
                     _max_offers = self._close_gap_inner_requote_cap(
                         _max_offers, _allowed_tiers
                     )
+                if self._requote_waits_for_cancel_proof(side):
+                    if severity != RequoteSeverity.NONE:
+                        self._force_requote[side] = True
+                    continue
                 if not self._enter_runtime_effect_phase("requote"):
                     return
                 requote_result = self.offer_manager.requote_side(
@@ -14816,6 +15026,9 @@ class BotLoop:
                     market_confidence=self._market_confidence_result,
                     leftover_trade_ids=_leftovers,
                     leftovers_only=not _allowed_tiers,
+                    cancel_first_allowed=self._cancel_first_allowed(
+                        side, mid_price, len(_live_ids_req or ())
+                    ),
                 )
                 # Track whether the requote actually made progress so we can
                 # decide whether to advance baselines and clear the force
@@ -14843,6 +15056,9 @@ class BotLoop:
                     lineage_pending_count = int(
                         requote_result.get("lineage_pending_count", 0) or 0
                     )
+                    cancel_first_count = int(
+                        requote_result.get("cancel_first_count", 0) or 0
+                    )
                     # A staged child is intentionally overlapping its parent;
                     # it is not a replacement until registry visibility plus
                     # Task 8/9 resolution complete.  Do not hide the old
@@ -14866,6 +15082,7 @@ class BotLoop:
                         ] = time.time() + 300
                     if (
                         new_offers
+                        or cancel_first_count
                         or tier_filter_drained
                         or requote_result.get("fully_replaced")
                     ):
@@ -14917,12 +15134,15 @@ class BotLoop:
                         self._last_quoted_plain_mid[side] = mid_price  # F67
                         self._ladder_grid_mid[side] = requote_mid
                         self._ladder_anchor_plain_mid[side] = mid_price
-                    elif lineage_pending_count:
+                    elif lineage_pending_count or cancel_first_count:
                         log_event(
                             "info",
                             "requote_lineage_staged",
                             f"{side} staged {lineage_pending_count} child offer(s); "
-                            "parent cancellation remains proof-gated",
+                            "parent cancellation remains proof-gated"
+                            if lineage_pending_count
+                            else f"{side} took down {cancel_first_count} offer(s) "
+                            "to repost at the new price",
                         )
                         # Remember the new quote; it becomes the drift
                         # baseline once this side's lineage completes (see
@@ -15995,6 +16215,7 @@ class BotLoop:
         _parallel_results = {"buy": [], "sell": []}
         _parallel_mid = {"buy": mid_price, "sell": mid_price}
         _recovery_anchor_drift_refill_sides = set()
+        _repricing_refill_sides = set()
         _no_free_slot_sides = set()
 
         def _create_side(side, needed, spread):
@@ -16035,7 +16256,35 @@ class BotLoop:
             ) or Decimal("0")
             _is_full_rebuild = _current_count_on_side == 0
             ladder_mid_price = probe_anchored_mid
-            if _is_full_rebuild or _grid <= 0 or _plain_anchor <= 0:
+            # Slots taken down for a new price are filled first and on their
+            # own, at the current price. The surviving neighbours are still at
+            # the old one, so neither the old grid nor the drift hold applies.
+            _repricing_slots = []
+            _taken_down_reader = getattr(self.offer_manager, "reprice_slots", None)
+            if not _is_full_rebuild and callable(_taken_down_reader):
+                _taken_down = _taken_down_reader(side)
+                if _taken_down:
+                    _repricing_slots = [
+                        slot
+                        for slot in self.offer_manager.get_replenishment_slots(
+                            side,
+                            total_slots,
+                            cat_asset_id=cfg.CAT_ASSET_ID,
+                            live_offer_ids=(
+                                current_buy_ids if side == "buy" else current_sell_ids
+                            ),
+                        )
+                        if slot in _taken_down
+                    ]
+            if _repricing_slots:
+                _repricing_refill_sides.add(side)
+                log_event(
+                    "info",
+                    "reprice_refill",
+                    f"Reposting {len(_repricing_slots)} {side} offer(s) taken "
+                    f"down for a new price, at mid {probe_anchored_mid:.8f}",
+                )
+            elif _is_full_rebuild or _grid <= 0 or _plain_anchor <= 0:
                 # Stamp BOTH anchors at this build. grid_mid captures
                 # the exact value used to price this batch of offers;
                 # plain_mid is the baseline for drift checks.
@@ -16120,11 +16369,14 @@ class BotLoop:
             # expired tier slots appear "full" and new offers land in the wrong
             # tier position on Dexie.
             _live_ids = current_buy_ids if side == "buy" else current_sell_ids
-            slot_sequence = self.offer_manager.get_replenishment_slots(
-                side,
-                total_slots,
-                cat_asset_id=cfg.CAT_ASSET_ID,
-                live_offer_ids=_live_ids,
+            slot_sequence = (
+                _repricing_slots
+                or self.offer_manager.get_replenishment_slots(
+                    side,
+                    total_slots,
+                    cat_asset_id=cfg.CAT_ASSET_ID,
+                    live_offer_ids=_live_ids,
+                )
             )[:needed]
             if not slot_sequence:
                 # No slot is free, so there is nothing to create yet. Passing
@@ -16155,8 +16407,8 @@ class BotLoop:
                 slot_sequence=slot_sequence,
                 price_cap=price_cap,
                 price_floor=price_floor,
-                interpolate_refill_prices=side
-                not in _recovery_anchor_drift_refill_sides,
+                interpolate_refill_prices=not _repricing_slots
+                and side not in _recovery_anchor_drift_refill_sides,
                 market_confidence=self._market_confidence_result,
             )
             _parallel_results[side] = offers or []
@@ -16371,7 +16623,10 @@ class BotLoop:
                         "requote remains queued for full-side realignment after "
                         "recovery exits",
                     )
-                else:
+                elif side not in _repricing_refill_sides:
+                    # A repricing refill leaves the baseline where its price
+                    # move put it. Following each refill's own price would
+                    # hide a slow drift from the offers repriced first.
                     self._last_quoted_price[side] = _parallel_mid.get(side, mid_price)
                     # F67: remember the un-anchored mid that was current when this
                     # ladder was built. When the probe expires/clears, the baseline

@@ -368,6 +368,7 @@ def api_config_export_env():
                     "SAGE_SET_CHANGE_ADDRESS",
                     "COIN_PREP_MULTIPLIER",
                     "COIN_PREP_HEADROOM_PCT",
+                    "COIN_PREP_BUY_HEADROOM_PCT",
                 ],
             ),
             (

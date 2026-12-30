@@ -8514,10 +8514,10 @@ def _get_reconcile_tier_sizes_mojos(wallet_type: str) -> Dict[str, int]:
         if not bool(getattr(_cfg, "TIER_ENABLED", False)):
             return {}
 
-        headroom_pct = Decimal(str(getattr(_cfg, "COIN_PREP_HEADROOM_PCT", 10) or 10))
-        if headroom_pct < 0:
-            headroom_pct = Decimal("0")
-        prep_mult = Decimal("1") + (headroom_pct / Decimal("100"))
+        from coin_sizing import prep_headroom_pct
+
+        side = "buy" if wallet_type == "xch" else "sell"
+        prep_mult = Decimal("1") + prep_headroom_pct(side) / Decimal("100")
 
         # XCH wallet funds BUY offers → use buy tier sizes.
         # CAT wallet funds SELL offers → use sell tier sizes.
@@ -8583,6 +8583,16 @@ def _get_reconcile_tier_sizes_mojos(wallet_type: str) -> Dict[str, int]:
             except Exception:
                 pass
             return result
+
+        from coin_sizing import recorded_sell_sizing_mid
+
+        if recorded_sell_sizing_mid(getattr(_cfg, "CAT_ASSET_ID", "")) is not None:
+            # Label new coins against the same targets Coin Prep made them for.
+            from coin_manager import get_tier_sizes_mojos_from_cfg
+
+            return dict(
+                get_tier_sizes_mojos_from_cfg(is_cat=True, allow_fresh_price=False)
+            )
 
         price = None
         try:
@@ -10121,7 +10131,9 @@ def upsert_coin(
         protected = (
             coin_id in protection_snapshot
             if protection_snapshot is not None
-            else _coin_terminal_mutation_is_protected(conn, coin_id)
+            else _coin_terminal_mutation_is_protected(
+                conn, coin_id, allow_released=True
+            )
         )
         if protected:
             if started_transaction:
@@ -12466,10 +12478,20 @@ def _authoritative_coin_outcome(
 
 
 def _coin_terminal_mutation_is_protected(
-    conn: sqlite3.Connection, coin_id: str
+    conn: sqlite3.Connection, coin_id: str, *, allow_released: bool = False
 ) -> bool:
+    """Return whether durable authority forbids changing this coin's row.
+
+    Lock, free and spend updates stay fenced after any terminal outcome, so a
+    late update for the closed offer cannot move the coin. ``allow_released``
+    is for inventory updates only: a coin handed back by an expired or
+    cancelled offer is ours to reuse and must be relabelled.
+    """
     normalized = norm_coin_id(coin_id)
-    if _authoritative_coin_outcome(conn, normalized) is not None:
+    outcome = _authoritative_coin_outcome(conn, normalized)
+    if outcome is not None and not (
+        allow_released and outcome["disposition"] == "released"
+    ):
         return True
     if normalized in _active_wallet_effect_coin_ids(conn):
         return True
@@ -12487,7 +12509,7 @@ def _coin_terminal_mutation_is_protected(
 
 
 def _batch_coin_terminal_mutation_protection(
-    conn: sqlite3.Connection, coin_ids: list[str]
+    conn: sqlite3.Connection, coin_ids: list[str], *, allow_released: bool = True
 ) -> set[str]:
     """Snapshot every mutation fence once for a wallet coin batch.
 
@@ -12495,7 +12517,11 @@ def _batch_coin_terminal_mutation_protection(
     every call. A Sage wallet snapshot contains hundreds of coins, so repeating
     those global scans for each row can hold SQLite's writer lock longer than
     the runtime lease. This helper preserves the same fences while evaluating
-    the global sets once per snapshot transaction.
+    the global sets once per snapshot transaction. It serves inventory updates
+    and coin planners, so a coin released by its closed offer is not fenced.
+    Confirmation uses ``allow_released=False`` to preserve the stricter
+    single-output guard, including released terminal outcomes. The caller
+    must retain its transaction until all protected writes are complete.
     """
 
     requested = {norm_coin_id(coin_id) for coin_id in coin_ids}
@@ -12511,7 +12537,10 @@ def _batch_coin_terminal_mutation_protection(
         if row["coin_id"]
     }
     for coin_id in requested & outcome_candidates:
-        if _authoritative_coin_outcome(conn, coin_id) is not None:
+        outcome = _authoritative_coin_outcome(conn, coin_id)
+        if outcome is not None and not (
+            allow_released and outcome["disposition"] == "released"
+        ):
             protected.add(coin_id)
 
     protected.update(
@@ -25116,8 +25145,8 @@ def finalize_unsent_claimed_cancel_at_startup(
     The normal completion fence refuses a claimed cancel while the latch is
     tripped so a stale runtime cannot race recovery. This recovery-only
     boundary instead requires, in one transaction: no live mutation lease
-    (no runtime exists to race), the latch tripped and naming this exact
-    operation, exactly one PREPARED journal event, an effect claim, and a
+    (no runtime exists to race), a resolved latch or a tripped latch naming
+    this exact operation, exactly one PREPARED journal event, an effect claim, and a
     non-blocking CANCEL_FAILED result. Wallet proof (offer still active,
     nothing pending) is the caller's; see
     offer_manager.recover_unsent_claimed_cancels_at_startup.
@@ -25155,12 +25184,14 @@ def finalize_unsent_claimed_cancel_at_startup(
             "SELECT state, blocking_operation_ids_json FROM runtime_safety_latch "
             "WHERE singleton_id=1"
         ).fetchone()
-        if (
-            latch is None
-            or latch["state"] != "tripped"
-            or operation_id not in json.loads(latch["blocking_operation_ids_json"])
+        if latch is None or not (
+            latch["state"] == "resolved"
+            or (
+                latch["state"] == "tripped"
+                and operation_id in json.loads(latch["blocking_operation_ids_json"])
+            )
         ):
-            raise ValueError("unsent cancel recovery requires its tripped latch")
+            raise ValueError("unsent cancel recovery requires a compatible latch")
         events = conn.execute(
             "SELECT phase FROM offer_operation_journal WHERE operation_id=?",
             (operation_id,),
@@ -25459,17 +25490,53 @@ def resolve_cancel_superseded_by_terminal(operation_id: str) -> Dict[str, Any]:
             (op,),
         ).fetchall()
         events = [validate_offer_operation_event(dict(row)) for row in rows]
-        if (
-            len(events) != 2
-            or events[0]["phase"] != "PREPARED"
-            or events[1]["phase"] != "FINALIZED"
-            or events[1]["outcome"]
-            not in {"CANCEL_SUBMITTED_UNCONFIRMED", "CANCEL_UNKNOWN"}
-            or events[1]["blocks_mutation"] != 1
-        ):
+        prepared_only = (
+            len(events) == 1
+            and events[0]["phase"] == "PREPARED"
+            and events[0]["outcome"] == "PREPARED"
+            and events[0]["blocks_mutation"] == 1
+        )
+        submitted = (
+            len(events) == 2
+            and events[0]["phase"] == "PREPARED"
+            and events[1]["phase"] == "FINALIZED"
+            and events[1]["outcome"]
+            in {"CANCEL_SUBMITTED_UNCONFIRMED", "CANCEL_UNKNOWN"}
+            and events[1]["blocks_mutation"] == 1
+        )
+        if not prepared_only and not submitted:
             conn.commit()
             return {"resolved": False, "reason": "cancel_not_submitted_unconfirmed"}
-        finalized = events[1]
+        effect_attempted = True
+        if prepared_only:
+            lease = conn.execute(
+                "SELECT active,expires_at FROM runtime_mutation_lease WHERE singleton_id=1"
+            ).fetchone()
+            if (
+                lease
+                and lease["active"]
+                and str(lease["expires_at"] or "") > _stability_wall_clock()
+            ):
+                conn.commit()
+                return {"resolved": False, "reason": "live_runtime_lease"}
+            claim = conn.execute(
+                "SELECT prepared_event_id FROM offer_cancel_effect_claims "
+                "WHERE operation_id=? AND attempt=?",
+                (op, events[0]["attempt"]),
+            ).fetchone()
+            prepared_evidence = json.loads(events[0]["evidence_json"])
+            if (
+                claim is not None
+                and claim["prepared_event_id"] != events[0]["event_id"]
+            ) or (
+                claim is None
+                and prepared_evidence.get("effect_claim_protocol")
+                != "durable_cohort_claim_v1"
+            ):
+                conn.commit()
+                return {"resolved": False, "reason": "prepared_cancel_claim_unproven"}
+            effect_attempted = claim is not None
+        finalized = events[-1]
         intent_id = finalized["intent_id"]
         intent_row = conn.execute(
             "SELECT * FROM offer_intents WHERE intent_id=?", (intent_id,)
@@ -25489,7 +25556,7 @@ def resolve_cancel_superseded_by_terminal(operation_id: str) -> Dict[str, Any]:
         ):
             conn.commit()
             return {"resolved": False, "reason": "offer_not_terminal"}
-        terminal = dict(terminal_row)
+        terminal = validate_offer_operation_event(dict(terminal_row))
         finalized_evidence = json.loads(finalized["evidence_json"])
         from cancel_outcomes import cancellation_result
 
@@ -25504,7 +25571,7 @@ def resolve_cancel_superseded_by_terminal(operation_id: str) -> Dict[str, Any]:
             "attempt": finalized["attempt"],
             "cohort_id": finalized_evidence.get("cohort_id"),
             "member_id": finalized_evidence.get("member_id"),
-            "effect_attempted": True,
+            "effect_attempted": effect_attempted,
             "cancel_result": cancel_result,
             "superseded_by": {
                 "terminal_event_id": terminal["event_id"],
@@ -25574,11 +25641,38 @@ def _has_coin_prep_cancellation_fee(conn: sqlite3.Connection, cohort_id: Any) ->
     )
 
 
+def _cancel_peer_was_filled(
+    conn: sqlite3.Connection, peer_operation_id: str, finalized: Dict[str, Any]
+) -> bool:
+    """Was this other member of the same submitted cancel proven filled?"""
+
+    rows = conn.execute(
+        "SELECT * FROM offer_operation_journal WHERE operation_id=? "
+        "ORDER BY sequence DESC LIMIT 2",
+        (peer_operation_id,),
+    ).fetchall()
+    if len(rows) != 2 or peer_operation_id == finalized["operation_id"]:
+        return False
+    closed, submitted = (validate_offer_operation_event(dict(row)) for row in rows)
+    closed_evidence = json.loads(closed["evidence_json"])
+    cohort_id = json.loads(finalized["evidence_json"]).get("cohort_id")
+    return bool(
+        cohort_id
+        and closed_evidence.get("cohort_id") == cohort_id
+        and closed["reason_code"] == "CANCEL_SUPERSEDED_BY_TERMINAL"
+        and closed_evidence["superseded_by"]["terminal_outcome"] == "FILLED_PROVEN"
+        and submitted["phase"] == "FINALIZED"
+        and finalized["transaction_id"]
+        and submitted["transaction_id"] == finalized["transaction_id"]
+    )
+
+
 def resolve_cancel_transaction_expired(
     operation_id: str,
     *,
     observed_at_unix: int,
     active_proof: Any,
+    filled_peer_operation_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Close a submitted cancel whose transaction expired unconfirmed.
 
@@ -25594,7 +25688,10 @@ def resolve_cancel_transaction_expired(
     cancel again, and resolve only this cancel's latch blocker.
 
     A bulk member closes on the same proof: its bundle is atomic, so this
-    member's unspent coin shows the whole bundle never confirmed.  Coin Prep's
+    member's unspent coin shows the whole bundle never confirmed.  For the same
+    reason ``filled_peer_operation_id``, a member of the same submission whose
+    offer is recorded FILLED_PROVEN, stands in for the elapsed expiry: the
+    taker spent a coin the bundle needs, so it can never confirm.  Coin Prep's
     protected cancels stay blocked, because their fee hold can only be released
     by a relay rejection.  Database proof only, in one transaction.
     """
@@ -25632,10 +25729,17 @@ def resolve_cancel_transaction_expired(
             conn.commit()
             return {"resolved": False, "reason": "coin_prep_cancel_not_supported"}
         expires_at = finalized_evidence.get("transaction_expires_at")
-        if type(expires_at) is not int or expires_at <= 0:
+        bundle_is_dead = (
+            filled_peer_operation_id is not None
+            and _cancel_peer_was_filled(conn, filled_peer_operation_id, finalized)
+        )
+        if not bundle_is_dead and (type(expires_at) is not int or expires_at <= 0):
             conn.commit()
             return {"resolved": False, "reason": "no_transaction_expiry"}
-        if observed < expires_at + CANCEL_TRANSACTION_EXPIRY_MARGIN_SECONDS:
+        if (
+            not bundle_is_dead
+            and observed < expires_at + CANCEL_TRANSACTION_EXPIRY_MARGIN_SECONDS
+        ):
             conn.commit()
             return {"resolved": False, "reason": "transaction_not_expired"}
         intent_id = finalized["intent_id"]
@@ -25681,6 +25785,11 @@ def resolve_cancel_transaction_expired(
                 "inputs_unspent_on_chain": True,
                 "active_reason_code": (
                     reason_code if type(reason_code) is str else None
+                ),
+                **(
+                    {"filled_peer_operation_id": filled_peer_operation_id}
+                    if bundle_is_dead
+                    else {}
                 ),
             },
         }
@@ -26802,6 +26911,14 @@ def record_coin_prep_operation_outcome(
                         "last_seen=? WHERE coin_id=?",
                         (when, norm_coin_id(fee_coin_id)),
                     )
+            # No commit or external work occurs inside this confirmation
+            # transaction. Validate global claim/intent fences once, rather
+            # than once per output while monopolizing SQLite's writer lock.
+            protected_outputs = _batch_coin_terminal_mutation_protection(
+                conn,
+                [output["coin_id"] for output in evidence_payload["expected_outputs"]],
+                allow_released=False,
+            )
             for output in evidence_payload["expected_outputs"]:
                 output_coin_id = norm_coin_id(output["coin_id"])
                 output_wallet_type = output_wallet_types.get(
@@ -26828,7 +26945,7 @@ def record_coin_prep_operation_outcome(
                     "FROM coins WHERE coin_id=?",
                     (output_coin_id,),
                 ).fetchone()
-                if _coin_terminal_mutation_is_protected(conn, output_coin_id):
+                if output_coin_id in protected_outputs:
                     if (
                         not output_is_spent
                         or existing_output is None
@@ -37137,26 +37254,87 @@ def claim_offer_book_improvement(
 
 
 def compact_market_provider_evidence(
-    *, before: datetime, summarized_at: datetime
+    *,
+    before: datetime,
+    summarized_at: datetime,
+    batch_size: int = 100,
+    max_seconds: float = 2.0,
 ) -> Dict[str, int]:
-    """Replace detailed old evidence with non-sensitive daily counts."""
+    """Replace detailed old evidence with non-sensitive daily counts.
+
+    Works in small transactions through the (asset_id, observed_at) index, and
+    takes the write lock only when there is something to remove. Filtering on
+    ``observed_at`` alone read the whole table with the lock held: live
+    2026-12-27 that took 31 s on a 3.5 GB database, the mutation lease
+    heartbeat could not write, and the bot stopped itself.
+
+    Stops after ``max_seconds``; what is left goes on the next housekeeping.
+    """
 
     cutoff = _market_evidence_timestamp(before, "before")
     summarized = _market_evidence_timestamp(summarized_at, "summarized_at")
     conn = get_connection()
+    deadline = time.monotonic() + max_seconds
+    deleted = 0
+    written = set()
+
+    def _result() -> Dict[str, int]:
+        return {"deleted": deleted, "summaries_written": len(written)}
+
+    asset_id = ""
+    while True:
+        # Step from asset to asset through the index instead of scanning.
+        asset_id = conn.execute(
+            "SELECT MIN(asset_id) FROM market_provider_observations WHERE asset_id > ?",
+            (asset_id,),
+        ).fetchone()[0]
+        if asset_id is None:
+            return _result()
+        while conn.execute(
+            "SELECT 1 FROM market_provider_observations "
+            "WHERE asset_id = ? AND observed_at < ? LIMIT 1",
+            (asset_id, cutoff),
+        ).fetchone():
+            removed, keys = _compact_market_evidence_batch(
+                conn, asset_id, cutoff, summarized, batch_size
+            )
+            deleted += removed
+            written |= keys
+            if time.monotonic() >= deadline:
+                return _result()
+
+
+def _compact_market_evidence_batch(
+    conn: sqlite3.Connection,
+    asset_id: str,
+    cutoff: str,
+    summarized: str,
+    batch_size: int,
+) -> tuple[int, set]:
+    """Count and delete one batch in one transaction, so no row counts twice."""
     try:
         conn.execute("BEGIN IMMEDIATE")
-        groups = conn.execute(
+        rows = conn.execute(
             """
-            SELECT asset_id, substr(observed_at, 1, 10) AS summary_day,
-                   provider_id, capability, quality, COUNT(*) AS observation_count
+            SELECT rowid AS row_id, substr(observed_at, 1, 10) AS summary_day,
+                   provider_id, capability, quality
             FROM market_provider_observations
-            WHERE observed_at < ?
-            GROUP BY asset_id, summary_day, provider_id, capability, quality
+            WHERE asset_id = ? AND observed_at < ?
+            LIMIT ?
             """,
-            (cutoff,),
+            (asset_id, cutoff, batch_size),
         ).fetchall()
-        for row in groups:
+        counts: Dict[tuple, int] = {}
+        for row in rows:
+            key = (
+                asset_id,
+                row["summary_day"],
+                row["provider_id"],
+                row["capability"],
+                row["quality"],
+            )
+            counts[key] = counts.get(key, 0) + 1
+        for key, count in counts.items():
             conn.execute(
                 """
                 INSERT INTO market_evidence_summaries (
@@ -37168,21 +37346,14 @@ def compact_market_provider_evidence(
                     observation_count=observation_count + excluded.observation_count,
                     summarized_at=excluded.summarized_at
                 """,
-                (
-                    row["asset_id"],
-                    row["summary_day"],
-                    row["provider_id"],
-                    row["capability"],
-                    row["quality"],
-                    row["observation_count"],
-                    summarized,
-                ),
+                (*key, count, summarized),
             )
-        deleted = conn.execute(
-            "DELETE FROM market_provider_observations WHERE observed_at < ?", (cutoff,)
-        ).rowcount
+        conn.executemany(
+            "DELETE FROM market_provider_observations WHERE rowid = ?",
+            [(row["row_id"],) for row in rows],
+        )
         conn.commit()
-        return {"deleted": int(deleted), "summaries_written": len(groups)}
+        return len(rows), set(counts)
     except Exception:
         conn.rollback()
         raise
