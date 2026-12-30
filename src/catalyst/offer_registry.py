@@ -1275,7 +1275,12 @@ def authorize_transition(
     if binding is not None:
         return binding
     blocker = _registry_blocker_decision(snapshot, record, exclude_target=True)
-    if blocker is not None:
+    # Terminal reconciliation only records an already-proven wallet outcome.
+    # Freezing it behind an unrelated UNKNOWN row prevents recovery of either
+    # row and grows the latch on every denied proof pass. All identity,
+    # lineage and terminal-proof checks below still apply; wallet dispatch
+    # remains frozen by authorize_mutation until every blocker is resolved.
+    if blocker is not None and destination is not RegistryState.TERMINAL:
         return blocker
     if not record.selected_coin_ids:
         return _decision(

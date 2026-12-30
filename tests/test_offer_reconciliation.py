@@ -4552,6 +4552,9 @@ def _persist_created_offer(
     coin_amount: int | None = None,
     side: str = "buy",
     tier: str = "inner",
+    intent_id: str = "intent-task9",
+    trade_id: str = TRADE,
+    offer_hash: str = OFFER_HASH,
 ) -> dict:
     selected_amount = int(offered) if coin_amount is None else coin_amount
     assert database.upsert_coin(
@@ -4564,9 +4567,9 @@ def _persist_created_offer(
         purpose="lifecycle",
     )
     database.prepare_offer_intent(
-        intent_id="intent-task9",
-        operation_id="create:intent-task9",
-        event_id="create:intent-task9:prepared",
+        intent_id=intent_id,
+        operation_id=f"create:{intent_id}",
+        event_id=f"create:{intent_id}:prepared",
         run_id="run-task9",
         wallet_fingerprint_hash=WALLET,
         network=NETWORK,
@@ -4574,7 +4577,7 @@ def _persist_created_offer(
         side=side,
         tier=tier,
         purpose="normal_lifecycle",
-        slot_key="slot:intent-task9",
+        slot_key=f"slot:{intent_id}",
         generation=0,
         offered_amount_atomic=offered,
         requested_amount_atomic=requested,
@@ -4585,22 +4588,22 @@ def _persist_created_offer(
         reserve_selected_coins=True,
     )
     database.finalize_offer_intent(
-        intent_id="intent-task9",
-        operation_id="create:intent-task9",
-        event_id="create:intent-task9:finalized",
+        intent_id=intent_id,
+        operation_id=f"create:{intent_id}",
+        event_id=f"create:{intent_id}:finalized",
         lifecycle_state="created",
         outcome="CONFIRMED",
-        sage_trade_id=TRADE,
-        offer_text_sha256=OFFER_HASH,
+        sage_trade_id=trade_id,
+        offer_text_sha256=offer_hash,
         wallet_identity_json={"wallet_fingerprint_hash": WALLET, "network": NETWORK},
         evidence_json={"offer": "confirmed"},
         finalized_at=AT,
         finalize_selected_coin_reservations=True,
     )
-    economics = database.get_offer_intent_economic_authority("intent-task9")
+    economics = database.get_offer_intent_economic_authority(intent_id)
     assert economics is not None
     assert database.add_offer(
-        TRADE,
+        trade_id,
         side,
         price_xch=database.Decimal(economics["price_xch"]),
         size_xch=database.Decimal(economics["size_xch"]),
@@ -4610,7 +4613,7 @@ def _persist_created_offer(
         coin_id=database.norm_coin_id(coin_id),
         fee_mojos_xch=economics["fee_mojos_xch"],
     )
-    return database.get_offer_intent("intent-task9")
+    return database.get_offer_intent(intent_id)
 
 
 def _live_mz_rounding_evidence(*, side: str = "buy") -> dict:
@@ -5333,6 +5336,44 @@ def test_fill_commit_is_one_exact_terminal_event_fill_and_coin_transition(
     assert len(events) == 1
     assert events[0]["outcome"] == FILLED_PROVEN
     assert events[0]["evidence_sha256"] == applied["evidence_sha256"]
+
+
+def test_proven_fill_settles_without_clearing_an_unknown_siblings_latch(
+    isolated_database,
+):
+    _persist_created_offer()
+    _persist_created_offer(
+        intent_id="other-intent",
+        trade_id=OTHER_TRADE,
+        offer_hash="e" * 64,
+        coin_id=OTHER_COIN,
+    )
+    incomplete = _evidence(
+        offers=[_offer(trade_id=OTHER_TRADE, selected_coin_ids=[OTHER_COIN])],
+        transactions=[],
+        coins={},
+    )
+    blocked = reconcile_offer("other-intent", evidence=incomplete, now=AFTER)
+    assert blocked["classification"] == UNKNOWN
+    assert database.get_offer_intent("other-intent")["lifecycle_state"] == "unknown"
+
+    applied = reconcile_offer("intent-task9", evidence=_evidence(), now=AFTER)
+    assert applied["applied"] is True
+    assert applied["classification"] == FILLED_PROVEN
+    assert database.get_offer_intent("intent-task9")["lifecycle_state"] == "terminal"
+    assert database.get_coin_state(COIN)["status"] == "spent"
+    assert len(database.get_fills(cat_asset_id=ASSET, limit=10)) == 1
+    assert database.get_offer_intent("other-intent")["lifecycle_state"] == "unknown"
+    assert database.get_coin_state(OTHER_COIN)["status"] == "locked"
+    assert database.get_runtime_safety_latch()["state"] == "tripped"
+    assert "reconcile:other-intent" in json.loads(
+        database.get_runtime_safety_latch()["blocking_operation_ids_json"]
+    )
+    # An exact replay creates neither a second fill nor an unlocked sibling.
+    replayed = reconcile_offer("intent-task9", evidence=_evidence(), now=AFTER)
+    assert replayed["applied"] is True
+    assert len(database.get_fills(cat_asset_id=ASSET, limit=10)) == 1
+    assert database.get_coin_state(OTHER_COIN)["status"] == "locked"
 
 
 def test_filled_selected_coin_stays_proof_bound_without_legacy_offer_projection(

@@ -1147,6 +1147,71 @@ def test_authoritative_target_reconciliation_does_not_exclude_other_blocker():
     assert denied.code is AuthorizationCode.REGISTRY_BLOCKED
 
 
+@pytest.mark.parametrize(
+    "blocker_state",
+    [RegistryState.UNKNOWN, RegistryState.CONFLICTED, RegistryState.QUARANTINED],
+)
+def test_exact_terminal_reconciliation_can_settle_beside_an_unresolved_offer(
+    blocker_state,
+):
+    """An unknown sibling must freeze dispatch, not proof-only settlement."""
+    target = record(state=RegistryState.UNKNOWN)
+    blocker = record(
+        intent_id="blocker",
+        state=blocker_state,
+        trade_id="1" * 64,
+        offer_hash="2" * 64,
+        slot_key="buy:outer",
+        selected_coin_ids=(OTHER_COIN,),
+    )
+    snapshot = RegistrySnapshot((target, blocker))
+    decision = authorize_transition(
+        snapshot,
+        reference(),
+        RegistryState.TERMINAL,
+        WALLET,
+        NETWORK,
+        evidence=evidence(observed_state=RegistryState.TERMINAL),
+    )
+    assert decision.allowed is True
+    # Settling this target does not authorize any new wallet operation.
+    settled = RegistrySnapshot((replace(target, state=RegistryState.TERMINAL), blocker))
+    assert authorize_mutation(settled, request(MutationKind.CREATE)).allowed is False
+
+
+@pytest.mark.parametrize(
+    "proof_change",
+    [
+        {"source": EvidenceSource.THIRD_PARTY_OBSERVATION},
+        {"transaction_id": None, "spend_identity": None, "block_height": None},
+        {"wallet_fingerprint_hash": OTHER_WALLET},
+    ],
+)
+def test_sibling_blocker_does_not_weaken_terminal_proof_requirements(proof_change):
+    snapshot = RegistrySnapshot(
+        (
+            record(state=RegistryState.UNKNOWN),
+            record(
+                intent_id="blocker",
+                state=RegistryState.UNKNOWN,
+                trade_id="1" * 64,
+                offer_hash="2" * 64,
+                slot_key="buy:outer",
+                selected_coin_ids=(OTHER_COIN,),
+            ),
+        )
+    )
+    proof = replace(evidence(observed_state=RegistryState.TERMINAL), **proof_change)
+    assert not authorize_transition(
+        snapshot,
+        reference(),
+        RegistryState.TERMINAL,
+        WALLET,
+        NETWORK,
+        evidence=proof,
+    ).allowed
+
+
 def test_cancel_and_replacement_checkpoints_share_verified_child_gate():
     """Catches transition persistence where both wallet mutations are denied."""
 
