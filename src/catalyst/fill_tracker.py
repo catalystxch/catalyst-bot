@@ -511,10 +511,22 @@ class FillTracker:
         """Ask the proof-bound Task 9 authority to commit a registered fill."""
 
         try:
-            from database import (
-                get_offer_intent_by_trade_id,
-            )
+            from database import get_offer, get_offer_intent_by_trade_id
             from offer_reconciliation import FILLED_PROVEN, reconcile_offer
+
+            # Wallet sync may have proven and recorded this trade seconds ago.
+            # Proving it again builds different evidence, which the database
+            # refuses, so report the recorded fill instead.
+            durable_offer = get_offer(trade_id) or {}
+            if "filled" in (
+                str(durable_offer.get("status") or "").strip().lower(),
+                str(durable_offer.get("lifecycle_state") or "").strip().lower(),
+            ):
+                recorded = self._materialize_authoritative_fill(
+                    trade_id, side, details_cache, durable_offer
+                )
+                if recorded is not None:
+                    return recorded
 
             intent = get_offer_intent_by_trade_id(trade_id)
             if intent is None:
