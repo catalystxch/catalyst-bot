@@ -4518,6 +4518,7 @@ class BotLoop:
                 ):
                     offer = {**offer, "size_xch": target}
             except (ArithmeticError, KeyError, TypeError, ValueError):
+                # An unreadable size is judged as it stands.
                 pass
             out.append(offer)
         return out

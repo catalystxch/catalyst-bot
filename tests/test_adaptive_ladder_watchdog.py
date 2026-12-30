@@ -252,9 +252,7 @@ def test_sell_posted_smaller_to_fit_its_coin_is_not_a_misfit(
     monkeypatch.setattr(
         database, "get_locked_coins", lambda kind: [coin] if kind == "cat" else []
     )
-    monkeypatch.setattr(
-        bot_loop, "_get_wallet_confirmed_locked_coin_ids", lambda: set()
-    )
+    monkeypatch.setattr(bot_loop, "_get_wallet_confirmed_locked_coin_ids", set)
     monkeypatch.setattr(config, "get_buy_tier_size_xch", lambda _tier: "4.1604")
     monkeypatch.setattr(config, "get_sell_tier_size_xch", lambda _tier: "4.1604")
     monkeypatch.setattr(bot_loop.cfg, "CAT_DECIMALS", 3, raising=False)
