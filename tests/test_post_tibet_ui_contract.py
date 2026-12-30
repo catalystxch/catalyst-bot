@@ -6,6 +6,8 @@ from types import SimpleNamespace
 from decimal import Decimal
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 import api_server
 from blueprints import bot as bot_routes
 from blueprints import market
@@ -114,6 +116,7 @@ def test_market_confidence_endpoint_exposes_one_coherent_durable_snapshot(monkey
         "data_valid": True,
         "provider_redundancy": 2,
         "follow_capacity_fraction": "1",
+        "refreshing": False,
         "market_stage": "FOLLOW",
     }
     assert payload["degraded"] == degraded
@@ -450,6 +453,101 @@ def test_market_confidence_rejects_newer_observation_not_bound_to_snapshot(
     assert payload["confidence"]["state"] == "RED"
     assert "market_evidence_expired" in payload["confidence"]["reason_codes"]
     assert payload["providers"]["dexie"]["status"] == "unavailable"
+    assert payload["can_create"] is False
+
+
+def _confidence_after(
+    monkeypatch, seconds, *, state="GREEN", running=True, quality="valid", bound=True
+):
+    """The endpoint's answer some seconds after the last market check."""
+    checked = datetime(2026, 12, 30, 14, 46, 25, tzinfo=timezone.utc)
+    monkeypatch.setitem(api_server._active_cat, "asset_id", ASSET_ID)
+    monkeypatch.setattr(api_server.cfg, "THIN_MARKET_MODE", True, raising=False)
+    monkeypatch.setattr(
+        api_server, "bot", SimpleNamespace(is_running=lambda: running), raising=False
+    )
+    monkeypatch.setattr(
+        market.database,
+        "get_latest_market_confidence_snapshot",
+        lambda _asset_id: {
+            "asset_id": ASSET_ID,
+            "state": state,
+            "derived_at": checked.isoformat(),
+            "reason_codes": [],
+            "source_health": {"dexie": "valid"},
+            "evidence_digests": ["d" * 64],
+        },
+    )
+    monkeypatch.setattr(
+        market.database, "get_degraded_market_state", lambda _asset_id: None
+    )
+    monkeypatch.setattr(
+        market.database, "get_post_tibet_migration_report", lambda _asset_id: None
+    )
+    monkeypatch.setattr(
+        market.database,
+        "get_market_provider_observations",
+        lambda _asset_id, limit: [
+            {
+                "provider_id": "dexie",
+                "capability": "order_book",
+                "quality": quality,
+                "observed_at": checked.isoformat(),
+                "fresh_until": (checked + timedelta(seconds=30)).isoformat(),
+                "payload_sha256": ("d" if bound else "e") * 64,
+                "reason_codes": [],
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        market, "_utc_now", lambda: checked + timedelta(seconds=seconds)
+    )
+    with api_server.app.test_request_context("/api/market/confidence"):
+        return market.api_market_confidence().get_json()
+
+
+@pytest.mark.parametrize("state", ["GREEN", "AMBER"])
+def test_confidence_keeps_its_colour_while_a_busy_bot_is_due_a_check(
+    monkeypatch, state
+):
+    """Live 2026-12-30: a 97 second cycle turned a healthy market red."""
+    payload = _confidence_after(monkeypatch, 97, state=state)
+
+    assert payload["confidence"]["state"] == state
+    assert payload["confidence"]["refreshing"] is True
+    assert "market_evidence_expired" not in payload["confidence"]["reason_codes"]
+    # The colour is held for display only; the lapsed check permits nothing.
+    assert payload["can_create"] is False
+    assert payload["can_requote"] is False
+    assert payload["can_increase_exposure"] is False
+
+
+def test_confidence_is_not_marked_refreshing_while_the_check_is_current(monkeypatch):
+    payload = _confidence_after(monkeypatch, 10)
+
+    assert payload["confidence"]["state"] == "GREEN"
+    assert payload["confidence"]["refreshing"] is False
+    assert payload["can_create"] is True
+
+
+@pytest.mark.parametrize(
+    "seconds, kwargs",
+    [
+        (181, {}),
+        (97, {"running": False}),
+        (97, {"state": "RED"}),
+        (97, {"quality": "degraded"}),
+        (97, {"bound": False}),
+    ],
+    ids=["overdue", "stopped", "was-red", "bad-book", "other-check"],
+)
+def test_confidence_still_goes_red_when_the_market_is_not_known_good(
+    monkeypatch, seconds, kwargs
+):
+    payload = _confidence_after(monkeypatch, seconds, **kwargs)
+
+    assert payload["confidence"]["state"] == "RED"
+    assert payload["confidence"]["refreshing"] is False
     assert payload["can_create"] is False
 
 

@@ -489,6 +489,42 @@ def test_stale_market_confidence_shows_evidence_date_and_time(page):
     expect(provider_health).to_contain_text(":")
 
 
+def test_confidence_light_says_updating_and_keeps_its_colour(page):
+    """A busy bot is late with its market check; the market itself is fine."""
+    gui = Path(__file__).resolve().parents[2] / "bot_gui.html"
+    page.goto(gui.as_uri(), wait_until="domcontentloaded")
+
+    def show(state, refreshing):
+        page.evaluate(
+            """([state, refreshing]) => {
+                window.renderMarketConfidence({
+                    confidence: {state, refreshing, reason_codes: []},
+                    can_create: false, providers: {}, metrics: {},
+                });
+                window.updateMarketHealth({
+                    status: 'green', message: 'Market healthy', conditions: [],
+                });
+            }""",
+            [state, refreshing],
+        )
+
+    show("GREEN", True)
+    for node in ("#marketConfidenceState", "#mktArbGap", "#ccArbGap"):
+        expect(page.locator(node)).to_have_text("GREEN · updating")
+        assert "success" in page.locator(node).evaluate("n => n.style.color")
+    expect(page.locator("#ccHealthDot")).to_have_class("cc-light-dot cc-light-green")
+    expect(page.locator("#ccHealthMsg")).to_have_text("Market healthy")
+
+    # A held price is not "restricted" just because its check is being renewed.
+    show("AMBER", True)
+    expect(page.locator("#ccHealthMsg")).to_contain_text("held price")
+    show("AMBER", False)
+    expect(page.locator("#ccHealthMsg")).to_contain_text("restricted")
+
+    show("GREEN", False)
+    expect(page.locator("#mktArbGap")).to_have_text("GREEN")
+
+
 def test_current_operator_ui_omits_retired_tibetswap_brand(page):
     """Current Market Intel, About, and Help surfaces omit the retired venue."""
     gui = Path(__file__).resolve().parents[2] / "bot_gui.html"
