@@ -152,14 +152,10 @@ def test_requote_wider_than_the_spread_still_warns():
 
 
 def _unproven_bot():
-    from bot_loop import BotLoop
-
-    return BotLoop.__new__(BotLoop)
+    return bot_loop.BotLoop.__new__(bot_loop.BotLoop)
 
 
 def test_missing_offer_is_noted_once_not_every_cycle(monkeypatch):
-    import bot_loop
-
     events = []
     monkeypatch.setattr(
         bot_loop, "log_event", lambda lvl, ev, msg, **k: events.append((lvl, ev))
@@ -171,8 +167,6 @@ def test_missing_offer_is_noted_once_not_every_cycle(monkeypatch):
 
 
 def test_missing_offer_warns_once_after_thirty_minutes(monkeypatch):
-    import bot_loop
-
     events = []
     monkeypatch.setattr(
         bot_loop, "log_event", lambda lvl, ev, msg, **k: events.append(lvl)
@@ -185,8 +179,6 @@ def test_missing_offer_warns_once_after_thirty_minutes(monkeypatch):
 
 def test_old_offer_does_not_warn_just_because_it_is_old(monkeypatch):
     # Live 30 Dec: every trade on an offer over 30 minutes old warned at once.
-    import bot_loop
-
     events = []
     monkeypatch.setattr(
         bot_loop, "log_event", lambda lvl, ev, msg, **k: events.append((lvl, msg))
@@ -202,8 +194,6 @@ def test_old_offer_does_not_warn_just_because_it_is_old(monkeypatch):
 
 
 def test_missing_offer_with_cancel_in_flight_never_warns(monkeypatch):
-    import bot_loop
-
     events = []
     monkeypatch.setattr(
         bot_loop, "log_event", lambda lvl, ev, msg, **k: events.append(lvl)
