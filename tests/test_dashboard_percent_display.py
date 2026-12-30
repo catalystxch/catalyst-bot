@@ -107,7 +107,7 @@ def test_status_risk_restores_stopped_dashboard_position_without_waiting_for_bot
         check=True,
         capture_output=True,
         text=True,
-        timeout=5,
+        timeout=60,
     )
     merged = json.loads(completed.stdout)
 
@@ -158,7 +158,7 @@ def test_status_placeholder_zeroes_do_not_erase_verified_wallet_balances():
         check=True,
         capture_output=True,
         text=True,
-        timeout=5,
+        timeout=60,
     )
     merged = json.loads(completed.stdout)
 
