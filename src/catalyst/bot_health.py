@@ -1685,6 +1685,50 @@ _DEPOSIT_ADVISORY_ABSORB_COOLDOWN_SECS = 90
 _DEPOSIT_ADVISORY_MAX_ALERTS_PER_PASS = 5  # cap first-run flood
 
 
+def _pending_merge_outputs(wallet_type: str) -> list:
+    """Coins the bot's own unconfirmed merges will produce, for one wallet.
+
+    Returns ``(coin ids held before the merge, output amounts)`` pairs. The
+    wallet lists a merge's output coin before the merge is on chain, and only
+    a confirmed one is recorded as the bot's own. Until then it would look
+    like money arriving from outside.
+    """
+    outputs = []
+    try:
+        from database import (
+            get_coin_prep_operation_for_observation,
+            get_submitted_coin_prep_awaiting_confirmation,
+        )
+
+        pending = get_submitted_coin_prep_awaiting_confirmation()
+        for item in pending or []:
+            operation = get_coin_prep_operation_for_observation(
+                str(item.get("operation_id") or "")
+            )
+            if operation.get("operation_kind") != "combine":
+                continue
+            target = json.loads(operation["target_contract_json"])
+            if str(target.get("wallet_type") or "") != wallet_type:
+                continue
+            before = json.loads(operation["prepared_evidence_json"])
+            outputs.append(
+                (
+                    {
+                        str(coin_id).lower().removeprefix("0x")
+                        for coin_id in before["pre_view_coin_ids"]
+                    },
+                    {int(output["amount_mojos"]) for output in target["outputs"]},
+                )
+            )
+    except Exception as e:
+        slog(
+            "BOT_HEALTH",
+            f"Could not read unconfirmed merges for {wallet_type}: {e}",
+            level="debug",
+        )
+    return outputs
+
+
 def _advised_deposits() -> set:
     """Load the persisted set of coin_ids already shown to the user."""
     try:
@@ -2138,6 +2182,7 @@ def check_unclaimed_deposits(auto_repair: bool = True) -> HealthCheck:
         # reserve coins. Surface the largest ones first; the user can
         # dismiss or allocate each in turn.
         raised_this_pass = 0
+        pending_merges = _pending_merge_outputs(wallet_type) if rows else []
 
         for row in rows:
             if raised_this_pass >= _DEPOSIT_ADVISORY_MAX_ALERTS_PER_PASS:
@@ -2147,6 +2192,12 @@ def check_unclaimed_deposits(auto_repair: bool = True) -> HealthCheck:
                 continue
 
             amount_mojos = int(row["amount_mojos"] or 0)
+            bare_id = str(coin_id).lower().removeprefix("0x")
+            if any(
+                bare_id not in before and amount_mojos in amounts
+                for before, amounts in pending_merges
+            ):
+                continue
             display_amount = Decimal(amount_mojos) / scale
             unit = str(getattr(cfg, "CAT_NAME", "") or "CAT") if is_cat else "XCH"
             try:

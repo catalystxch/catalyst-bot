@@ -10978,8 +10978,9 @@ def test_racing_exact_replays_create_one_fill_and_one_terminal_event(isolated_da
     for thread in threads:
         thread.start()
     for thread in threads:
-        thread.join(timeout=10)
+        thread.join(timeout=60)  # a busy PC can take well over 10 seconds
 
+    assert not any(thread.is_alive() for thread in threads)
     assert errors == []
     assert len(results) == 2
     assert len(_journal_for("intent-task9")) == 1

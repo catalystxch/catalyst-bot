@@ -295,6 +295,92 @@ def test_paused_drift_requote_keeps_the_refilled_slot_at_the_edge(monkeypatch):
     assert planned == _grid("sell", target, [0])
 
 
+def _take_down_slots(monkeypatch, m, side, slots, *, statuses=None):
+    """Mark ``slots`` as cancelled for a new price, not yet posted again."""
+    import offer_manager
+
+    monkeypatch.setattr(offer_manager.cfg, "CAT_ASSET_ID", "ab" * 32, raising=False)
+    statuses = statuses or {}
+    monkeypatch.setattr(
+        offer_manager.database,
+        "get_offer",
+        lambda trade_id: {
+            "trade_id": trade_id,
+            "status": statuses.get(trade_id, "cancelled"),
+        },
+    )
+    assert m.reprice_slots(side) == set()
+    m._reprice_slots[side] = {slot: (f"{side}-{slot}", "inner") for slot in slots}
+
+
+# ---- A repriced offer is not a filled one ----------------------------------
+# Live 2026-12-30: with Close the Gap paused, 14 inner sells cancelled first
+# and posted again got the normal edge price (0.000165) while the one replaced
+# directly got the Close the Gap price (0.0001225).
+
+
+def test_paused_repost_of_a_taken_down_slot_keeps_the_close_gap_price(monkeypatch):
+    m, planned = _real_manager(monkeypatch)
+    m.set_thin_market_edges(BUY_EDGE, SELL_EDGE)
+    target = D("0.00014")
+    m.set_close_gap_inner_edges(D("0.00008"), target, refill_at_edge=True)
+    rows = dict(enumerate(_grid("sell", SELL_EDGE, range(SLOTS))))
+    del rows[2]
+    _take_down_slots(monkeypatch, m, "sell", [2])
+
+    _refill(monkeypatch, m, "sell", _open_rows("sell", rows), [2])
+
+    assert planned == _grid("sell", target, [2])
+    # It was not filled, so it must not be remembered as an edge slot either.
+    assert m._close_gap_edge_slot_set("sell") == set()
+
+
+def test_paused_repost_after_a_fill_beat_the_cancel_uses_the_edge(monkeypatch):
+    m, planned = _real_manager(monkeypatch)
+    m.set_thin_market_edges(BUY_EDGE, SELL_EDGE)
+    m.set_close_gap_inner_edges(D("0.00008"), D("0.00014"), refill_at_edge=True)
+    rows = dict(enumerate(_grid("sell", SELL_EDGE, range(SLOTS))))
+    del rows[2]
+    _take_down_slots(monkeypatch, m, "sell", [2], statuses={"sell-2": "filled"})
+
+    _refill(monkeypatch, m, "sell", _open_rows("sell", rows), [2])
+
+    assert planned == _grid("sell", SELL_EDGE, [2])
+
+
+def test_paused_repost_with_an_unknown_outcome_uses_the_edge(monkeypatch):
+    m, planned = _real_manager(monkeypatch)
+    m.set_thin_market_edges(BUY_EDGE, SELL_EDGE)
+    m.set_close_gap_inner_edges(D("0.00008"), D("0.00014"), refill_at_edge=True)
+    rows = dict(enumerate(_grid("sell", SELL_EDGE, range(SLOTS))))
+    del rows[2]
+    _take_down_slots(monkeypatch, m, "sell", [2])
+    import offer_manager
+
+    def broken(_trade_id):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(offer_manager.database, "get_offer", broken)
+
+    _refill(monkeypatch, m, "sell", _open_rows("sell", rows), [2])
+
+    assert planned == _grid("sell", SELL_EDGE, [2])
+
+
+def test_paused_repost_of_a_slot_filled_earlier_stays_at_the_edge(monkeypatch):
+    m, planned = _real_manager(monkeypatch)
+    m.set_thin_market_edges(BUY_EDGE, SELL_EDGE)
+    m.set_close_gap_inner_edges(D("0.00008"), D("0.00014"), refill_at_edge=True)
+    rows = dict(enumerate(_grid("sell", SELL_EDGE, range(SLOTS))))
+    del rows[2]
+    m._close_gap_edge_slot_set("sell").add(2)  # refilled earlier in this pause
+    _take_down_slots(monkeypatch, m, "sell", [2])
+
+    _refill(monkeypatch, m, "sell", _open_rows("sell", rows), [2])
+
+    assert planned == _grid("sell", SELL_EDGE, [2])
+
+
 # ---- A Close the Gap requote spends its coins on off-target slots ----------
 # Live 2026-11-24: buy slots 0-2 sat at their Close the Gap prices while slots
 # 3-5 held old offers far below. With 2-3 inner coins, every requote recreated
