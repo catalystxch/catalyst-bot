@@ -9,7 +9,7 @@ SIGNPATH_ACTION = (
     "signpath/github-action-submit-signing-request@"
     "f6d04783b4569d051e0c80105fe66e82819d0092"
 )
-UPLOAD_ACTION = "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a"
+UPLOAD_ACTION = "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"
 
 
 def load_workflow() -> dict:
