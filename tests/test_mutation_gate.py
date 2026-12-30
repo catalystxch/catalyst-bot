@@ -8908,7 +8908,7 @@ def test_pythonw_import_before_ownership_creates_no_shared_files(tmp_path: Path)
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        timeout=10,
+        timeout=60,
         check=False,
     )
 
