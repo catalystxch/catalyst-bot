@@ -24724,6 +24724,12 @@
             }
         }
 
+        // A busy bot can be late with its next market check. The colour stays
+        // at the last result and the label says a new check is on its way.
+        function confidenceLabel(state, confidence) {
+            return confidence && confidence.refreshing === true ? `${state} · updating` : state;
+        }
+
         function renderMarketConfidence(data = {}) {
             _lastMarketConfidence = data;
             applyThinMarketSpreadPanel();
@@ -24743,9 +24749,10 @@
                 if (node) node.textContent = value;
                 return node;
             };
-            const stateNode = setText('marketConfidenceState', state);
+            const stateLabel = confidenceLabel(state, confidence);
+            const stateNode = setText('marketConfidenceState', stateLabel);
             if (stateNode) stateNode.style.color = stateColor;
-            const intelState = setText('intelConfidenceTimeline', state);
+            const intelState = setText('intelConfidenceTimeline', stateLabel);
             if (intelState) intelState.style.color = stateColor;
 
             const bid = confidence.trusted_bid;
@@ -24845,7 +24852,7 @@
             if (bar) bar.classList.remove('is-loading');
             if (placeholder) placeholder.style.display = 'none';
 
-            const confidenceCard = setText('mktArbGap', state);
+            const confidenceCard = setText('mktArbGap', stateLabel);
             if (confidenceCard) confidenceCard.style.color = stateColor;
             setText('mktArbSub', reasons || 'Attributable evidence');
 
@@ -28293,7 +28300,7 @@
                         ? (getBootstrapCampaignStartBlock()?.message
                             || 'Bounded Bootstrap active — Follow mode is blocked by RED confidence')
                         : 'Market blocked — offer-book confidence is RED')
-                    : ((_lastMarketConfidence && _lastMarketConfidence.can_create)
+                    : ((_lastMarketConfidence && (_lastMarketConfidence.can_create || confidenceSnapshot.refreshing))
                         ? 'Quoting on a held price — offer-book confidence is AMBER'
                         : 'Market restricted — offer-book confidence is AMBER'))
                 : (
@@ -28381,7 +28388,7 @@
             const poolDepthEl = el('ccPoolDepth');
             if (arbEl) {
                 const state = String(confidence.state || 'WARMING').toUpperCase();
-                arbEl.textContent = state;
+                arbEl.textContent = confidenceLabel(state, confidence);
                 arbEl.title = Array.isArray(confidence.reason_codes)
                     ? confidence.reason_codes.join(', ')
                     : 'Attributable market evidence is warming';

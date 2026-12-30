@@ -639,6 +639,30 @@ def test_strict_display_downgrades_a_single_provider_to_restricted(monkeypatch):
     assert "single_provider_dependency" in aged["reason_codes"]
 
 
+def test_strict_display_stays_green_while_one_of_two_books_is_late(monkeypatch):
+    from types import SimpleNamespace
+
+    import api_server
+
+    late = {
+        "dexie": {"status": "valid"},
+        "splash": {
+            "status": "unavailable",
+            "expired_quality": "valid",
+            "observed_at": NOW.isoformat(),
+        },
+    }
+    for running, expected in ((True, "GREEN"), (False, "AMBER")):
+        monkeypatch.setattr(
+            api_server,
+            "bot",
+            SimpleNamespace(is_running=lambda running=running: running),
+        )
+        aged = _aged(monkeypatch, thin=False, state="GREEN", reasons=(), providers=late)
+        assert aged["state"] == expected
+        assert aged["refreshing"] is False
+
+
 def test_thin_display_keeps_single_provider_green_at_full_size(monkeypatch):
     aged = _aged(
         monkeypatch, thin=True, state="GREEN", reasons=(), providers=_DEXIE_ONLY

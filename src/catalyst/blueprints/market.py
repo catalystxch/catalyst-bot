@@ -16,7 +16,7 @@ import json
 import os
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from functools import wraps
 
@@ -676,6 +676,30 @@ def _parse_utc_timestamp(value) -> datetime | None:
     return parsed.astimezone(timezone.utc)
 
 
+# A busy cycle (many cancels or reposts) can be late with its next market check.
+# The dashboard keeps the last colour for this long before it shows RED. In a
+# week of live running, two of about 890 late checks took longer.
+_CONFIDENCE_REFRESH_GRACE = timedelta(minutes=3)
+
+
+def _bot_is_running() -> bool:
+    try:
+        return api_server.bot.is_running() is True
+    except Exception:
+        return False
+
+
+def _is_late_valid_book(provider: dict, *, now: datetime) -> bool:
+    """Was this provider's book good, with only its renewal running late?"""
+    if provider.get("expired_quality") != "valid":
+        return False
+    observed_at = _parse_utc_timestamp(provider.get("observed_at"))
+    return (
+        observed_at is not None
+        and timedelta(0) <= now - observed_at <= _CONFIDENCE_REFRESH_GRACE
+    )
+
+
 def _post_tibet_provider_status(
     asset_id: str,
     *,
@@ -720,7 +744,9 @@ def _post_tibet_provider_status(
         quality = str(row.get("quality") or "unavailable").lower()
         fresh_until = _parse_utc_timestamp(row.get("fresh_until"))
         reasons = list(row.get("reason_codes") or [])
+        expired_quality = None
         if fresh_until is None or fresh_until < current_time:
+            expired_quality = quality
             quality = "unavailable"
             if "evidence_expired" not in reasons:
                 reasons.append("evidence_expired")
@@ -732,6 +758,8 @@ def _post_tibet_provider_status(
             payload_sha256=row.get("payload_sha256"),
             reason_codes=reasons,
         )
+        if expired_quality is not None:
+            providers[provider]["expired_quality"] = expired_quality
     if snapshot_digests:
         for provider in ("dexie", "splash"):
             if providers[provider]["observed_at"] is None:
@@ -766,16 +794,24 @@ def _age_confidence_snapshot(
     permit.  When its book sources expire, the API must immediately degrade
     the displayed state even before the next runtime refresh is able to write
     another snapshot.
+
+    The exception is a running bot that is briefly late with its next check:
+    the last colour stays, marked ``refreshing``, and permits nothing.
     """
     aged = dict(confidence)
     current_time = now or _utc_now()
     reasons = list(aged.get("reason_codes") or [])
     source_health = dict(aged.get("source_health") or {})
     fresh_books = 0
+    late_books = 0
+    bot_running = _bot_is_running()
     for provider_id in ("dexie", "splash"):
-        status = str((providers.get(provider_id) or {}).get("status") or "")
+        provider = providers.get(provider_id) or {}
+        status = str(provider.get("status") or "")
         if status == "valid":
             fresh_books += 1
+        elif bot_running and _is_late_valid_book(provider, now=current_time):
+            late_books += 1
         elif provider_id in source_health:
             source_health[provider_id] = "unavailable"
     # Thin-market mode quotes from one provider at full size and keeps quoting
@@ -785,6 +821,13 @@ def _age_confidence_snapshot(
     holding_price = thin_market and bool(
         {"holding_last_trusted_price", "using_manual_reference_price"} & set(reasons)
     )
+    refreshing = (
+        fresh_books == 0
+        and late_books > 0
+        and not holding_price
+        and str(aged.get("state") or "RED").upper() != "RED"
+    )
+    fresh_books += late_books
     if fresh_books == 0 and holding_price:
         pass
     elif fresh_books == 0:
@@ -809,6 +852,7 @@ def _age_confidence_snapshot(
             reasons.append("single_provider_dependency")
     data_valid = str(aged.get("state") or "RED").upper() != "RED"
     aged["data_valid"] = data_valid
+    aged["refreshing"] = refreshing
     aged["provider_redundancy"] = fresh_books
     full_capacity = fresh_books >= 2 or thin_market
     aged["follow_capacity_fraction"] = (
@@ -995,8 +1039,12 @@ def api_market_confidence():
         if timeline is not None:
             degraded["timeline"] = timeline
     degraded_active = bool(degraded and degraded.get("degraded_since"))
-    can_create = bool(confidence.get("data_valid")) and not degraded_active
-    can_requote = bool(confidence.get("data_valid")) and not degraded_active
+    # A colour held while the next check is late is for display only.
+    check_current = bool(confidence.get("data_valid")) and not confidence.get(
+        "refreshing"
+    )
+    can_create = check_current and not degraded_active
+    can_requote = check_current and not degraded_active
     payload = {
         "market_model": "offer_book",
         "asset_id": asset_id,
