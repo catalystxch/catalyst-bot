@@ -51,8 +51,15 @@ def test_only_a_real_clean_scan_passes(tmp_path, message, code, passes):
 )
 def test_release_workflows_only_scan_through_the_checked_script(name, scans):
     text = (WORKFLOWS / name).read_text(encoding="utf-8")
-    assert text.count("./scripts/defender_scan.ps1 -Path $") == scans
+    assert text.count("defender_scan.ps1 -Path $") == scans
     assert "MpCmdRun" not in text
+
+
+def test_unsigned_release_keeps_the_scan_script_before_checking_out_an_older_tag():
+    text = (WORKFLOWS / "publish-unsigned-windows-beta.yml").read_text(encoding="utf-8")
+    kept = text.index("Copy-Item scripts/defender_scan.ps1 $env:RUNNER_TEMP")
+    assert kept < text.index("git checkout --detach $tagCommit")
+    assert text.count("& $env:RUNNER_TEMP/defender_scan.ps1 -Path $") == 2
 
 
 def test_defender_settings_change_only_on_github_build_machines():
