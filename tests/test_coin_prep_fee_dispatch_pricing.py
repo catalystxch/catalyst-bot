@@ -192,7 +192,8 @@ def exact_journal(approved, monkeypatch):
             binding.fingerprint
         ),
         network="mainnet",
-        lease_seconds=30,
+        # No heartbeat renews this lease, so it must outlast a slow PC.
+        lease_seconds=600,
         start_heartbeat=False,
         wallet_identity_binding=binding,
         wallet_adapter_authority=object(),
