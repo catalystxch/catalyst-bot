@@ -26,7 +26,7 @@ def test_watchdog_values_non_inner_prep_coins_even_when_close_gap_is_off(monkeyp
     )
     monkeypatch.setattr(database, "get_locked_coins", lambda *_a, **_k: [])
     monkeypatch.setattr(
-        bot_loop, "_get_wallet_confirmed_locked_coin_ids", lambda: set()
+        bot_loop, "_get_wallet_confirmed_locked_coin_ids", set
     )
     monkeypatch.setattr(bot_loop, "_cat_prep_tier_sizes_mojos", lambda: {"mid": 20000})
     monkeypatch.setattr(bot_loop.cfg, "CAT_DECIMALS", 3)
@@ -103,7 +103,7 @@ def test_watchdog_audits_the_effective_adaptive_target(monkeypatch):
     monkeypatch.setattr(database, "get_open_offers", get_open_offers)
     monkeypatch.setattr(database, "get_locked_coins", lambda *_args, **_kwargs: [])
     monkeypatch.setattr(
-        bot_loop, "_get_wallet_confirmed_locked_coin_ids", lambda: set()
+        bot_loop, "_get_wallet_confirmed_locked_coin_ids", set
     )
     monkeypatch.setattr(ladder_watchdog, "run_periodic_audit", run_periodic_audit)
     monkeypatch.setattr(config, "get_buy_tier_size_xch", lambda _tier: "1")
@@ -170,7 +170,7 @@ def test_watchdog_expects_close_gap_inner_overlap(monkeypatch):
     monkeypatch.setattr(database, "get_open_offers", get_open_offers)
     monkeypatch.setattr(database, "get_locked_coins", lambda *_args, **_kwargs: [])
     monkeypatch.setattr(
-        bot_loop, "_get_wallet_confirmed_locked_coin_ids", lambda: set()
+        bot_loop, "_get_wallet_confirmed_locked_coin_ids", set
     )
     monkeypatch.setattr(ladder_watchdog, "run_periodic_audit", run_periodic_audit)
     monkeypatch.setattr(config, "get_buy_tier_size_xch", lambda _tier: "1")
@@ -236,7 +236,7 @@ def test_auto_heal_cancels_only_offers_flagged_on_every_pass(monkeypatch):
     monkeypatch.setattr(database, "get_open_offers", lambda **_k: [])
     monkeypatch.setattr(database, "get_locked_coins", lambda *_a, **_k: [])
     monkeypatch.setattr(
-        bot_loop, "_get_wallet_confirmed_locked_coin_ids", lambda: set()
+        bot_loop, "_get_wallet_confirmed_locked_coin_ids", set
     )
     monkeypatch.setattr(ladder_watchdog, "run_periodic_audit", run_periodic_audit)
     monkeypatch.setattr(config, "get_buy_tier_size_xch", lambda _tier: "1")
