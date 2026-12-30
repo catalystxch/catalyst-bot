@@ -853,7 +853,7 @@ def _flow(entry: Any) -> tuple[str, str, int, str, str, str] | None:
         not coin_id
         or not asset_id
         or amount is None
-        or address_kind not in {None, "own", "offer"}
+        or address_kind not in {None, "own", "offer", "external"}
         or (raw_parent is not None and not parent_coin_id)
         or (raw_condition is not None and not spend_condition_id)
     ):
@@ -957,12 +957,13 @@ def _coin_matches_flow(
     *,
     spent: bool,
 ) -> bool:
-    coin_id, asset_id, amount, _kind, _parent, _condition = flow
+    coin_id, asset_id, amount, kind, _parent, _condition = flow
     height_key = "spent_height" if spent else "created_height"
     raw_record_coin_id = _first_present(record, "coin_id")
     record_coin_id = coin_id if raw_record_coin_id is None else raw_record_coin_id
     return bool(
-        _hex_id(record_coin_id) == coin_id
+        kind != "external"
+        and _hex_id(record_coin_id) == coin_id
         and _asset(record.get("asset_id")) == asset_id
         and _positive_int(record.get("amount")) == amount
         and _positive_int(record.get(height_key)) == tx["confirmed_height"]
@@ -1005,7 +1006,10 @@ def _fill_proof(
     receipts = [
         flow
         for flow in created
-        if flow and flow[1] == requested_asset and flow[2] == intent["requested_amount"]
+        if flow
+        and flow[3] != "external"
+        and flow[1] == requested_asset
+        and flow[2] == intent["requested_amount"]
     ]
     if len(receipts) != 1:
         return None
@@ -2287,7 +2291,7 @@ def _normalized_transaction_flow(entry: Any) -> dict[str, Any] | None:
         or not asset_present
         or not asset_id
         or not amount_text
-        or address_kind not in {None, "own", "offer"}
+        or address_kind not in {None, "own", "offer", "external"}
     ):
         return None
     normalized = {
@@ -2782,6 +2786,8 @@ def load_authoritative_evidence(
             for entry in flows:
                 flow = _flow(entry)
                 if flow:
+                    if flow[3] == "external":
+                        continue
                     if (
                         flow[0] not in required_ids
                         and len(required_ids) >= _MAX_COIN_RECORDS
@@ -2939,6 +2945,14 @@ def load_authoritative_evidence(
                 for tx in supplemental_transactions:
                     for flow_name in ("spent", "created"):
                         for flow in tx.get(flow_name) or []:
+                            # External outputs are part of the exact transaction
+                            # identity, but Sage's wallet-owned coin endpoint
+                            # cannot attest them. They cannot prove our receipt.
+                            if (
+                                type(flow) is not dict
+                                or flow.get("address_kind") == "external"
+                            ):
+                                continue
                             coin_id = _hex_id(flow.get("coin_id"))
                             if coin_id:
                                 required_ids.add(coin_id)

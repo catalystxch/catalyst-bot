@@ -3,12 +3,75 @@
 from __future__ import annotations
 
 import threading
+from decimal import Decimal
 from types import SimpleNamespace
 
 import bot_loop
 import config
 import database
 import ladder_watchdog
+
+
+def test_watchdog_values_non_inner_prep_coins_even_when_close_gap_is_off(monkeypatch):
+    """Normal repricing also changes the XCH value of a correct CAT coin."""
+    row = {
+        "trade_id": "mid-sell",
+        "price_xch": "0.1",
+        "size_xch": "2",
+        "size_cat": "20",
+        "tier": "mid",
+    }
+    monkeypatch.setattr(
+        database, "get_open_offers", lambda **kw: [row] if kw["side"] == "sell" else []
+    )
+    monkeypatch.setattr(database, "get_locked_coins", lambda *_a, **_k: [])
+    monkeypatch.setattr(bot_loop, "_get_wallet_confirmed_locked_coin_ids", set)
+    monkeypatch.setattr(bot_loop, "_cat_prep_tier_sizes_mojos", lambda: {"mid": 20000})
+    monkeypatch.setattr(bot_loop.cfg, "CAT_DECIMALS", 3)
+    monkeypatch.setattr(config, "get_buy_tier_size_xch", lambda _t: "0")
+    monkeypatch.setattr(
+        config, "get_sell_tier_size_xch", lambda t: "4" if t == "mid" else "0"
+    )
+    for side in ("BUY", "SELL"):
+        for tier in ("INNER", "MID", "OUTER", "EXTREME"):
+            monkeypatch.setattr(
+                bot_loop.cfg,
+                f"{side}_{tier}_TIER_COUNT",
+                int(side == "SELL" and tier == "MID"),
+            )
+    issues = []
+    real_audit = ladder_watchdog.run_periodic_audit
+
+    def audit(**kwargs):
+        found = real_audit(**kwargs)
+        issues.extend(found)
+        return found
+
+    monkeypatch.setattr(ladder_watchdog, "run_periodic_audit", audit)
+    loop = bot_loop.BotLoop.__new__(bot_loop.BotLoop)
+    loop.coin_manager = SimpleNamespace(
+        _lock=threading.Lock(),
+        _xch_total_coins=0,
+        _cat_total_coins=1,
+        _xch_coins=0,
+        _cat_coins=0,
+        _xch_locked_coins=0,
+        _cat_locked_coins=1,
+        _get_live_offer_targets=lambda: {"buy": 0, "sell": 1},
+    )
+    loop.fill_tracker = SimpleNamespace(_last_fill_time={})
+    loop._watchdog_post_fill_cooldown_secs = 60
+    loop._watchdog_violation_streaks = {}
+    loop._watchdog_persistence_threshold = 5
+    loop._event_bus = None
+    loop._loop_count = 10
+    loop._close_gap_engaged = lambda: False
+
+    loop._run_ladder_watchdog()
+    assert not [i for i in issues if i.code == "ladder_size_taper_violated"]
+    assert Decimal(row["size_xch"]) == Decimal(
+        "2"
+    )  # audit must not change live economics
 
 
 def test_watchdog_audits_the_effective_adaptive_target(monkeypatch):
@@ -37,9 +100,7 @@ def test_watchdog_audits_the_effective_adaptive_target(monkeypatch):
 
     monkeypatch.setattr(database, "get_open_offers", get_open_offers)
     monkeypatch.setattr(database, "get_locked_coins", lambda *_args, **_kwargs: [])
-    monkeypatch.setattr(
-        bot_loop, "_get_wallet_confirmed_locked_coin_ids", lambda: set()
-    )
+    monkeypatch.setattr(bot_loop, "_get_wallet_confirmed_locked_coin_ids", set)
     monkeypatch.setattr(ladder_watchdog, "run_periodic_audit", run_periodic_audit)
     monkeypatch.setattr(config, "get_buy_tier_size_xch", lambda _tier: "1")
     monkeypatch.setattr(config, "get_sell_tier_size_xch", lambda _tier: "1")
@@ -104,9 +165,7 @@ def test_watchdog_expects_close_gap_inner_overlap(monkeypatch):
 
     monkeypatch.setattr(database, "get_open_offers", get_open_offers)
     monkeypatch.setattr(database, "get_locked_coins", lambda *_args, **_kwargs: [])
-    monkeypatch.setattr(
-        bot_loop, "_get_wallet_confirmed_locked_coin_ids", lambda: set()
-    )
+    monkeypatch.setattr(bot_loop, "_get_wallet_confirmed_locked_coin_ids", set)
     monkeypatch.setattr(ladder_watchdog, "run_periodic_audit", run_periodic_audit)
     monkeypatch.setattr(config, "get_buy_tier_size_xch", lambda _tier: "1")
     monkeypatch.setattr(config, "get_sell_tier_size_xch", lambda _tier: "1")
@@ -170,9 +229,7 @@ def test_auto_heal_cancels_only_offers_flagged_on_every_pass(monkeypatch):
 
     monkeypatch.setattr(database, "get_open_offers", lambda **_k: [])
     monkeypatch.setattr(database, "get_locked_coins", lambda *_a, **_k: [])
-    monkeypatch.setattr(
-        bot_loop, "_get_wallet_confirmed_locked_coin_ids", lambda: set()
-    )
+    monkeypatch.setattr(bot_loop, "_get_wallet_confirmed_locked_coin_ids", set)
     monkeypatch.setattr(ladder_watchdog, "run_periodic_audit", run_periodic_audit)
     monkeypatch.setattr(config, "get_buy_tier_size_xch", lambda _tier: "1")
     monkeypatch.setattr(config, "get_sell_tier_size_xch", lambda _tier: "1")

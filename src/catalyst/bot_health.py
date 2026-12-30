@@ -1095,11 +1095,12 @@ def check_funds_advisory(auto_repair: bool = True) -> HealthCheck:
                 Decimal(str(getattr(cfg, "XCH_RESERVE", 0) or 0))
                 * Decimal("1000000000000")
             )
-            # Smallest tier size — use the sell side for a conservative floor,
-            # falling back to INNER_SIZE_XCH then to a 0.1 XCH default.
+            # XCH funds buy refills; sell-tier XCH is requested proceeds,
+            # not XCH principal. Fall back to legacy INNER_SIZE_XCH,
+            # then to a 0.1 XCH default.
             inner_size_xch = Decimal(
                 str(
-                    getattr(cfg, "SELL_INNER_SIZE_XCH", 0)
+                    getattr(cfg, "BUY_INNER_SIZE_XCH", 0)
                     or getattr(cfg, "INNER_SIZE_XCH", 0)
                     or "0.1"
                 )
