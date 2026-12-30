@@ -7,7 +7,7 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github" / "workflows" / "build-release.yml"
 SIGNPATH_ACTION = (
     "signpath/github-action-submit-signing-request@"
-    "f6d04783b4569d051e0c80105fe66e82819d0092"
+    "f6fab66967157cd0cb21458b70a4dcf0d0c273eb"
 )
 UPLOAD_ACTION = "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"
 
