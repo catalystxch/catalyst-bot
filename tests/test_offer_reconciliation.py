@@ -10285,6 +10285,102 @@ def test_exact_expiry_proof_persists_terminal_and_releases_selected_coin(
     )
 
 
+@pytest.mark.parametrize("proven_expiry", [False, True])
+@pytest.mark.parametrize("live_lease", [False, True])
+@pytest.mark.parametrize("claim_effect", [False, True])
+def test_prepared_cancel_can_be_superseded_only_by_durable_expiry(
+    isolated_database, proven_expiry, live_lease, claim_effect
+):
+    _persist_created_offer()
+    _persist_cancel_prepared(claim_effect=claim_effect)
+    if proven_expiry:
+        evidence = _evidence(
+            offers=[_offer(status=5, transaction_id="")],
+            transactions=[],
+            coins={COIN: _coin(COIN, asset_id="xch", amount=1000, offer_id=TRADE)},
+        )
+        result = reconcile_offer("intent-task9", evidence=evidence, now=AFTER)
+        assert result["classification"] == EXPIRED_PROVEN
+        assert result["applied"] is True
+
+    if live_lease:
+        conn = database.get_connection()
+        conn.execute(
+            "UPDATE runtime_mutation_lease SET active=1, "
+            "expires_at='2999-01-01T00:00:00.000000Z' WHERE singleton_id=1"
+        )
+        conn.commit()
+
+    recovered = database.resolve_cancel_superseded_by_terminal(f"cancel:{TRADE}")
+    expected = proven_expiry and not live_lease
+    assert recovered["resolved"] is expected
+    blockers = database.get_unresolved_offer_operation_blockers()
+    assert bool(blockers) is not expected
+    if proven_expiry:
+        assert database.get_offer(TRADE)["status"] == "expired"
+        assert database.get_coin_state(COIN)["status"] == "free"
+    if expected:
+        events = database.get_offer_operation_events(f"cancel:{TRADE}")
+        assert [row["phase"] for row in events] == ["PREPARED", "RECONCILED"]
+        assert events[-1]["outcome"] == CANCEL_FAILED
+
+
+def test_prepared_cancel_without_claim_protocol_stays_blocked(isolated_database):
+    _persist_created_offer()
+    database.prepare_offer_cancel(
+        operation_id=f"cancel:{TRADE}",
+        event_id=PREPARED_EVENT_ID,
+        trade_id=TRADE,
+        intent_id="intent-task9",
+        attempt=1,
+        wallet_identity_json={"wallet_fingerprint_hash": WALLET, "network": NETWORK},
+        evidence_json={"trade_id": TRADE},
+        prepared_at=AT,
+    )
+    evidence = _evidence(
+        offers=[_offer(status=5, transaction_id="")],
+        transactions=[],
+        coins={COIN: _coin(COIN, asset_id="xch", amount=1000, offer_id=TRADE)},
+    )
+    assert reconcile_offer("intent-task9", evidence=evidence, now=AFTER)["applied"]
+    assert (
+        database.resolve_cancel_superseded_by_terminal(f"cancel:{TRADE}")["resolved"]
+        is False
+    )
+    assert len(database.get_unresolved_offer_operation_blockers()) == 1
+
+
+@pytest.mark.parametrize("claim_effect", [False, True])
+def test_startup_finishes_prepared_cancel_after_terminal_commit_crash(
+    isolated_database,
+    claim_effect,
+):
+    import legacy_startup_recovery
+
+    _persist_created_offer()
+    _persist_cancel_prepared(claim_effect=claim_effect)
+    evidence = _evidence(
+        offers=[_offer(status=5, transaction_id="")],
+        transactions=[],
+        coins={COIN: _coin(COIN, asset_id="xch", amount=1000, offer_id=TRADE)},
+    )
+    assert reconcile_offer("intent-task9", evidence=evidence, now=AFTER)["applied"]
+
+    # Model a crash after the terminal offer commit but before its PREPARED
+    # cancellation is reconciled. No new wallet read is needed for that step.
+    result = legacy_startup_recovery.recover_legacy_sage_reservations(
+        wallet_fingerprint_hash=WALLET,
+        network=NETWORK,
+        wallet_facade=SimpleNamespace(),
+        config=SimpleNamespace(CAT_DECIMALS=3),
+    )
+    assert result == {"examined": 1, "recovered": 1, "remaining": 0}
+    assert database.get_unresolved_offer_operation_blockers() == []
+    assert (
+        database.get_authoritative_terminal_record(TRADE)["outcome"] == EXPIRED_PROVEN
+    )
+
+
 def test_released_expiry_coin_reappears_from_authoritative_wallet_snapshot(
     isolated_database,
 ):
@@ -10326,6 +10422,130 @@ def test_released_expiry_coin_reappears_from_authoritative_wallet_snapshot(
     coin = database.get_coin_state(COIN)
     assert coin["status"] == "free"
     assert coin["trade_id"] is None
+
+
+def _expire_offer_and_return_its_coin() -> str:
+    """Prove the offer expired and hand its coin back to the wallet."""
+    _persist_created_offer()
+    evidence = _evidence(
+        offers=[_offer(status=5, transaction_id="")],
+        transactions=[],
+        coins={COIN: _coin(COIN, asset_id="xch", amount=1000, offer_id=TRADE)},
+    )
+    result = reconcile_offer("intent-task9", evidence=evidence, now=AFTER)
+    assert result["classification"] == EXPIRED_PROVEN
+    coin_id = database.norm_coin_id(COIN)
+    conn = database.get_connection()
+    conn.execute(
+        "UPDATE coins SET status='free', trade_id=NULL WHERE coin_id=?", (coin_id,)
+    )
+    conn.commit()
+    return coin_id
+
+
+def test_returned_offer_coin_is_offered_to_the_coin_planners(isolated_database):
+    """A coin back from a closed offer must be usable by top-ups and Coin Prep.
+
+    Live 2026-12-28: 23 XCH and 688k tokens sat idle because every coin that
+    had ever been in an expired or cancelled offer stayed fenced for good.
+    """
+    coin_id = _expire_offer_and_return_its_coin()
+
+    assert database.get_coin_reconciliation_protected_ids([coin_id]) == []
+
+
+def test_returned_offer_coin_can_be_relabelled(isolated_database):
+    """Coin Prep must be able to record the tier it gives a returned coin."""
+    coin_id = _expire_offer_and_return_its_coin()
+
+    assert database.upsert_coin(coin_id, "xch", 1000) is True
+    assert (
+        database.batch_upsert_coins(
+            [{"coin_id": coin_id, "amount_mojos": 1000, "tier": "mid"}], "xch"
+        )
+        == 1
+    )
+    assert database.set_coin_designation(coin_id, "tier_spare", "mid")
+    coin = database.get_coin_state(coin_id)
+    assert (coin["status"], coin["designation"], coin["assigned_tier"]) == (
+        "free",
+        "tier_spare",
+        "mid",
+    )
+    # A late update for the closed offer still must not move the coin.
+    assert database.free_coin(coin_id) is False
+
+
+def test_confirmation_snapshot_keeps_released_terminal_coin_fenced(isolated_database):
+    coin_id = _expire_offer_and_return_its_coin()
+    conn = database.get_connection()
+    assert database._batch_coin_terminal_mutation_protection(conn, [coin_id]) == set()
+    assert database._batch_coin_terminal_mutation_protection(
+        conn, [coin_id], allow_released=False
+    ) == {coin_id}
+
+
+def test_returned_coin_reserved_by_a_new_offer_is_protected_again(isolated_database):
+    coin_id = _expire_offer_and_return_its_coin()
+    _prepare_replacement_with_coin(COIN, "returned-coin-reuse")
+
+    assert database.get_coin_reconciliation_protected_ids([coin_id]) == [coin_id]
+    assert database.upsert_coin(coin_id, "xch", 1000) is False
+
+
+@pytest.mark.parametrize("side,asset", [("buy", "xch"), ("sell", "cat")])
+def test_selectable_released_expiry_coin_can_fund_coin_prep(
+    isolated_database, side, asset
+):
+    from coin_prep_batch_plan import CoinSnapshot, SelectableCoin, TargetOutput
+    from coin_prep_fee_funding import prepare_fee_inventory
+
+    _persist_created_offer(side=side)
+    evidence = _evidence(
+        offers=[_offer(status=5, transaction_id="", side=side)],
+        transactions=[],
+        coins={
+            COIN: _coin(
+                COIN,
+                asset_id="xch" if side == "buy" else ASSET,
+                amount=1000,
+                offer_id=TRADE,
+            )
+        },
+    )
+    assert reconcile_offer("intent-task9", evidence=evidence, now=AFTER)["applied"]
+    protected = database.get_coin_reconciliation_protected_ids([COIN])
+    snapshot = CoinSnapshot(
+        (
+            SelectableCoin(
+                asset,
+                COIN.removeprefix("0x"),
+                1000,
+                protected=database.norm_coin_id(COIN) in protected,
+            ),
+        )
+    )
+    funding = prepare_fee_inventory(
+        snapshot,
+        (TargetOutput(asset, "replacement", 0, 900, 0),),
+        {"xch": 0, "cat": 0},
+    )
+    assert funding["principal_funded"] is True
+    assert protected == []
+
+
+@pytest.mark.parametrize("terminal_spent", [False, True])
+def test_prep_funding_still_fences_active_offers_and_proven_spends(
+    isolated_database, terminal_spent
+):
+    _persist_created_offer()
+    if terminal_spent:
+        assert reconcile_offer("intent-task9", evidence=_evidence(), now=AFTER)[
+            "applied"
+        ]
+    assert database.get_coin_reconciliation_protected_ids([COIN]) == [
+        database.norm_coin_id(COIN)
+    ]
 
 
 def test_exact_expiry_with_later_spent_input_retires_stale_lock_as_spent(
@@ -10385,6 +10605,9 @@ def test_exact_expiry_with_later_spent_input_retires_stale_lock_as_spent(
     conn.commit()
     with pytest.raises(ValueError, match="authoritative terminal coin outcome"):
         _prepare_replacement_with_coin(COIN, "expired-subsequent-spend")
+    spent_id = database.norm_coin_id(COIN)
+    assert database.get_coin_reconciliation_protected_ids([spent_id]) == [spent_id]
+    assert database.upsert_coin(spent_id, "xch", 1000) is False
 
 
 def test_schema_upgrade_promotes_legacy_subsequent_spend_authority(tmp_path):
@@ -11582,3 +11805,472 @@ def test_a_coin_only_spent_is_not_treated_as_ephemeral():
 
     assert kept_spent == spent
     assert kept_created == created
+
+
+# ---------------------------------------------------------------------------
+# Sage 0.14 merged cancel returns.
+#
+# Sage 0.14 returns a bulk cancel's coins merged: one coin per asset.
+#
+# Live 2026-12-17 10:50 (block 9725211): four cancelled MZ sells came back as a
+# single coin holding their exact sum, the cancel was never recognised, and the
+# safety latch stayed closed.
+# ---------------------------------------------------------------------------
+FILLED_TRADE = "ab" * 32
+
+
+FILLED_COIN = "cd" * 32
+
+
+def _merged_flow(coin_id, asset_id, amount, kind="own"):
+    return {
+        "coin_id": coin_id,
+        "asset_id": asset_id,
+        "amount": amount,
+        "address_kind": kind,
+    }
+
+
+def _merged_case(side, *, created, fee_coin=(FEE_COIN, 100), amounts=(1000, 2000)):
+    """Two same-side offers cancelled by one bundle that created ``created``."""
+
+    asset = "xch" if side == "buy" else ASSET
+    owners = ((TRADE, COIN), (OTHER_TRADE, OTHER_COIN))
+    members, offers, spent, coins = [], [], [], {}
+    for (trade_id, coin_id), amount in zip(owners, amounts):
+        members.append(
+            {
+                "intent_id": f"intent:{trade_id[:4]}",
+                "trade_id": trade_id,
+                "selected_coin_ids": [coin_id],
+                "request_timestamp": AT,
+                "transaction_id": TX,
+                "spend_identity": SPEND,
+                "side": side,
+                "offered_amount_atomic": str(amount),
+                "requested_amount_atomic": "500",
+            }
+        )
+        offers.append(
+            _offer(
+                status=3,
+                trade_id=trade_id,
+                selected_coin_ids=[coin_id],
+                side=side,
+                offered=amount,
+                requested=500,
+            )
+        )
+        spent.append(_merged_flow(coin_id, asset, amount, "offer"))
+        coins[coin_id] = _coin(
+            coin_id,
+            asset_id=asset,
+            amount=amount,
+            spent_height=42,
+            transaction_id=TX,
+            offer_id=trade_id,
+        )
+    if fee_coin:
+        spent.append(_merged_flow(fee_coin[0], "xch", fee_coin[1]))
+        coins[fee_coin[0]] = _coin(
+            fee_coin[0],
+            asset_id="xch",
+            amount=fee_coin[1],
+            spent_height=42,
+            transaction_id=TX,
+        )
+    for flow in created:
+        coins[flow["coin_id"]] = _coin(
+            flow["coin_id"],
+            asset_id=flow["asset_id"],
+            amount=flow["amount"],
+            created_height=42,
+            transaction_id=TX,
+        )
+    evidence = _evidence(
+        offers=offers,
+        transactions=[_transaction(spent=spent, created=created)],
+        coins=coins,
+    )
+    context = _cancel_context(
+        members=members, auxiliary_coin_ids=[fee_coin[0]] if fee_coin else []
+    )
+    return evidence, context
+
+
+def _classify_member(evidence, context, index=0):
+    member = context["members"][index]
+    intent = _intent(
+        trade_id=member["trade_id"],
+        intent_id=member["intent_id"],
+        coin_ids=tuple(member["selected_coin_ids"]),
+        offered=member["offered_amount_atomic"],
+        requested=member["requested_amount_atomic"],
+        side=member["side"],
+    )
+    intent["offer_text_sha256"] = member["offer_text_sha256"]
+    return _classify(evidence, intent=intent, cancel_context=context)
+
+
+@pytest.mark.parametrize("index,coin_id", [(0, COIN), (1, OTHER_COIN)])
+def test_sells_returned_as_one_merged_coin_are_proven_cancelled(index, coin_id):
+    evidence, context = _merged_case(
+        "sell",
+        created=[
+            _merged_flow(RETURN, ASSET, 3000),
+            _merged_flow(FEE_RETURN, "xch", 90),
+        ],
+    )
+
+    result = _classify_member(evidence, context, index)
+
+    assert result["classification"] == CANCELLED_PROVEN
+    assert result["fee_mojos"] == 10
+    assert result["coin_rebindings"] == [
+        {
+            "input_coin_id": coin_id,
+            "return_coin_id": RETURN,
+            "asset_id": ASSET,
+            "amount": 3000,
+            "merged": True,
+        }
+    ]
+
+
+def test_identically_sized_sells_returned_as_one_merged_coin_are_proven():
+    evidence, context = _merged_case(
+        "sell",
+        amounts=(1000, 1000),
+        created=[
+            _merged_flow(RETURN, ASSET, 2000),
+            _merged_flow(FEE_RETURN, "xch", 90),
+        ],
+    )
+
+    result = _classify_member(evidence, context)
+
+    assert result["classification"] == CANCELLED_PROVEN
+
+
+def test_buys_merged_together_beside_separate_fee_change_are_proven():
+    evidence, context = _merged_case(
+        "buy",
+        created=[
+            _merged_flow(RETURN, "xch", 3000),
+            _merged_flow(FEE_RETURN, "xch", 90),
+        ],
+    )
+
+    result = _classify_member(evidence, context)
+
+    assert result["classification"] == CANCELLED_PROVEN
+    assert result["fee_mojos"] == 10
+    assert result["coin_rebindings"][0]["return_coin_id"] == RETURN
+    assert result["coin_rebindings"][0]["amount"] == 3000
+
+
+def test_merged_return_without_a_fee_is_proven():
+    evidence, context = _merged_case(
+        "sell", fee_coin=None, created=[_merged_flow(RETURN, ASSET, 3000)]
+    )
+
+    result = _classify_member(evidence, context)
+
+    assert result["classification"] == CANCELLED_PROVEN
+    assert result["fee_mojos"] == 0
+
+
+@pytest.mark.parametrize(
+    "returned",
+    [
+        _merged_flow(RETURN, ASSET, 2999),
+        _merged_flow(RETURN, ASSET, 3001),
+        _merged_flow(RETURN, ASSET, 3000, "external"),
+    ],
+    ids=["short", "over", "not-ours"],
+)
+def test_merged_return_must_be_our_coin_holding_the_exact_sum(returned):
+    evidence, context = _merged_case(
+        "sell", created=[returned, _merged_flow(FEE_RETURN, "xch", 90)]
+    )
+
+    result = _classify_member(evidence, context)
+
+    assert result["classification"] != CANCELLED_PROVEN
+
+
+def test_merged_return_with_an_unrelated_fill_in_the_same_block_is_proven():
+    evidence, context = _merged_case(
+        "sell",
+        created=[
+            _merged_flow(RETURN, ASSET, 3000),
+            _merged_flow(FEE_RETURN, "xch", 90),
+            _merged_flow(OTHER_RETURN, "xch", 700),
+        ],
+    )
+    evidence["offer_history"]["records"].append(
+        _offer(
+            status=4,
+            trade_id=FILLED_TRADE,
+            selected_coin_ids=[FILLED_COIN],
+            side="sell",
+            offered=4000,
+            requested=700,
+        )
+    )
+    evidence["transaction_history"]["records"][0]["spent"].append(
+        _merged_flow(FILLED_COIN, ASSET, 4000, "offer")
+    )
+    evidence["coin_records"]["records"][FILLED_COIN] = _coin(
+        FILLED_COIN,
+        asset_id=ASSET,
+        amount=4000,
+        spent_height=42,
+        transaction_id=TX,
+        offer_id=FILLED_TRADE,
+    )
+
+    result = _classify_member(evidence, context)
+
+    assert result["classification"] == CANCELLED_PROVEN
+    assert result["fee_mojos"] == 10
+
+
+def test_two_equal_merged_candidates_are_not_proof():
+    evidence, context = _merged_case(
+        "sell",
+        created=[
+            _merged_flow(RETURN, ASSET, 3000),
+            _merged_flow(OTHER_RETURN, ASSET, 3000),
+            _merged_flow(FEE_RETURN, "xch", 90),
+        ],
+    )
+
+    result = _classify_member(evidence, context)
+
+    assert result["classification"] != CANCELLED_PROVEN
+
+
+def _persisted_buy_merged_with_its_fee_coin():
+    """A buy whose XCH came back in one coin with the fee coin's change."""
+
+    context, evidence = _persist_grouped_cancel_case(durable_auxiliary=[FEE_COIN])
+    transaction = evidence["transaction_history"]["records"][0]
+    transaction["created"] = [
+        flow for flow in transaction["created"] if flow["asset_id"] != "xch"
+    ] + [_merged_flow(RETURN, "xch", 1090)]
+    coins = evidence["coin_records"]["records"]
+    del coins[FEE_RETURN]
+    coins[RETURN]["amount"] = 1090
+    return context, evidence
+
+
+def _reconcile_merged(context, evidence):
+    # The base module's own references: some of its tests reload modules, and
+    # its isolated_database fixture patches the database it imported.
+    return reconcile_offer(
+        "intent-task9", evidence=evidence, cancel_context=context, now=AFTER
+    )
+
+
+def test_merged_coin_is_stored_without_one_members_tier(isolated_database):
+    result = _reconcile_merged(*_persisted_buy_merged_with_its_fee_coin())
+
+    assert result["classification"] == CANCELLED_PROVEN
+    assert result["fee_mojos"] == 10
+    assert database.get_offer(TRADE)["status"] == "cancelled"
+    assert database.get_coin_state(COIN)["status"] == "spent"
+    merged = database.get_coin_state(RETURN)
+    assert (merged["status"], merged["amount_mojos"]) == ("free", 1090)
+    assert (merged["designation"], merged["assigned_tier"]) == ("unknown", "none")
+
+
+def test_merged_coin_already_in_use_does_not_block_the_next_member(
+    isolated_database,
+):
+    """Every member names the same coin, so a later one can find it in use."""
+
+    context, evidence = _persisted_buy_merged_with_its_fee_coin()
+    assert database.upsert_coin(
+        RETURN, "xch", 1090, designation="reserve", assigned_tier="none"
+    )
+    assert database.lock_coin(RETURN, "another-offer")
+
+    result = _reconcile_merged(context, evidence)
+
+    assert result["classification"] == CANCELLED_PROVEN
+    merged = database.get_coin_state(RETURN)
+    assert (merged["status"], merged["trade_id"]) == ("locked", "another-offer")
+    assert merged["designation"] == "reserve"
+
+
+def _persist_two_coin_buy():
+    """One buy funded by two XCH coins (600 + 400) for its 1000 offered."""
+
+    for coin_id, amount in ((COIN, 600), (OTHER_COIN, 400)):
+        assert database.upsert_coin(
+            coin_id,
+            "xch",
+            amount,
+            tier="inner",
+            designation="tier_active",
+            assigned_tier="inner",
+            purpose="lifecycle",
+        )
+    identity = {"wallet_fingerprint_hash": WALLET, "network": NETWORK}
+    database.prepare_offer_intent(
+        intent_id="intent-task9",
+        operation_id="create:intent-task9",
+        event_id="create:intent-task9:prepared",
+        run_id="run-task9",
+        wallet_fingerprint_hash=WALLET,
+        network=NETWORK,
+        asset_id=ASSET,
+        side="buy",
+        tier="inner",
+        purpose="normal_lifecycle",
+        slot_key="slot:intent-task9",
+        generation=0,
+        offered_amount_atomic="1000",
+        requested_amount_atomic="2000",
+        selected_coin_ids_json=[COIN, OTHER_COIN],
+        wallet_identity_json=identity,
+        evidence_json={"intent": "exact"},
+        prepared_at=AT,
+        reserve_selected_coins=True,
+    )
+    database.finalize_offer_intent(
+        intent_id="intent-task9",
+        operation_id="create:intent-task9",
+        event_id="create:intent-task9:finalized",
+        lifecycle_state="created",
+        outcome="CONFIRMED",
+        sage_trade_id=TRADE,
+        offer_text_sha256=OFFER_HASH,
+        wallet_identity_json=identity,
+        evidence_json={"offer": "confirmed"},
+        finalized_at=AT,
+        finalize_selected_coin_reservations=True,
+    )
+    economics = database.get_offer_intent_economic_authority("intent-task9")
+    assert database.add_offer(
+        TRADE,
+        "buy",
+        price_xch=database.Decimal(economics["price_xch"]),
+        size_xch=database.Decimal(economics["size_xch"]),
+        size_cat=database.Decimal(economics["size_cat"]),
+        cat_asset_id=ASSET,
+        tier="inner",
+        coin_id=database.norm_coin_id(COIN),
+        fee_mojos_xch=economics["fee_mojos_xch"],
+    )
+    _persist_cancel_prepared()
+
+
+def _two_coin_merged_evidence():
+    evidence = _evidence(
+        offers=[_offer(status=3, selected_coin_ids=[COIN, OTHER_COIN])],
+        transactions=[
+            _transaction(
+                spent=[
+                    _merged_flow(COIN, "xch", 600, "offer"),
+                    _merged_flow(OTHER_COIN, "xch", 400, "offer"),
+                ],
+                created=[_merged_flow(RETURN, "xch", 1000)],
+            )
+        ],
+        coins={
+            COIN: _coin(
+                COIN,
+                asset_id="xch",
+                amount=600,
+                spent_height=42,
+                transaction_id=TX,
+                offer_id=TRADE,
+            ),
+            OTHER_COIN: _coin(
+                OTHER_COIN,
+                asset_id="xch",
+                amount=400,
+                spent_height=42,
+                transaction_id=TX,
+                offer_id=TRADE,
+            ),
+            RETURN: _coin(
+                RETURN,
+                asset_id="xch",
+                amount=1000,
+                created_height=42,
+                transaction_id=TX,
+            ),
+        },
+    )
+    context = _cancel_context(
+        members=[
+            {
+                "intent_id": "intent-task9",
+                "trade_id": TRADE,
+                "selected_coin_ids": [COIN, OTHER_COIN],
+                "request_timestamp": AT,
+                "transaction_id": TX,
+                "spend_identity": SPEND,
+            }
+        ]
+    )
+    return evidence, context
+
+
+def test_one_offers_coins_merged_into_one_return_are_recorded(
+    isolated_database,
+):
+    _persist_two_coin_buy()
+    evidence, context = _two_coin_merged_evidence()
+
+    result = reconcile_offer(
+        "intent-task9", evidence=evidence, cancel_context=context, now=AFTER
+    )
+
+    assert result["classification"] == CANCELLED_PROVEN
+    assert database.get_offer(TRADE)["status"] == "cancelled"
+    for spent in (COIN, OTHER_COIN):
+        assert database.get_coin_state(spent)["status"] == "spent"
+    merged = database.get_coin_state(RETURN)
+    assert (merged["status"], merged["amount_mojos"]) == ("free", 1000)
+
+
+@pytest.mark.parametrize(
+    "tamper",
+    [
+        pytest.param(
+            lambda rows: [{**r, "merged": False} for r in rows], id="unmerged"
+        ),
+        pytest.param(
+            lambda rows: [rows[0], {**rows[1], "amount": rows[1]["amount"] + 1}],
+            id="amounts-disagree",
+        ),
+    ],
+)
+def test_a_shared_return_coin_must_be_a_consistent_merge(
+    isolated_database,
+    monkeypatch,
+    tamper,
+):
+    _persist_two_coin_buy()
+    commit = database.commit_offer_reconciliation
+
+    def tampered(*args, **kwargs):
+        rows = kwargs["coin_rebindings"]
+        assert len(rows) == 2
+        rows = tamper(rows)
+        kwargs["coin_rebindings"] = [
+            {k: v for k, v in r.items() if k != "merged" or v} for r in rows
+        ]
+        return commit(*args, **kwargs)
+
+    monkeypatch.setattr(database, "commit_offer_reconciliation", tampered)
+    evidence, context = _two_coin_merged_evidence()
+
+    with pytest.raises(ValueError, match="duplicate identities"):
+        reconcile_offer(
+            "intent-task9", evidence=evidence, cancel_context=context, now=AFTER
+        )

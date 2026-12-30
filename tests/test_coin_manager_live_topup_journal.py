@@ -682,7 +682,7 @@ def test_stop_request_ends_the_absorb_confirmation_wait(monkeypatch):
         },
     )
     monkeypatch.setattr(coin_manager, "_run_claimed_wallet_effect", claimed_effect)
-    monkeypatch.setattr(manager, "_get_coin_prep_headroom_multiplier", lambda: 1)
+    monkeypatch.setattr(manager, "_get_coin_prep_headroom_multiplier", lambda *_: 1)
     monkeypatch.setattr(manager, "_tx_fee_mojos", lambda: fee_mojos)
     monkeypatch.setattr(
         manager, "_filter_out_protected_coin_ids", lambda coin_ids: coin_ids
@@ -770,7 +770,7 @@ def test_runtime_absorb_journals_and_confirms_exact_combined_output(monkeypatch)
         },
     )
     monkeypatch.setattr(coin_manager, "_run_claimed_wallet_effect", claimed_effect)
-    monkeypatch.setattr(manager, "_get_coin_prep_headroom_multiplier", lambda: 1)
+    monkeypatch.setattr(manager, "_get_coin_prep_headroom_multiplier", lambda *_: 1)
     monkeypatch.setattr(manager, "_tx_fee_mojos", lambda: fee_mojos)
     monkeypatch.setattr(
         manager, "_filter_out_protected_coin_ids", lambda coin_ids: coin_ids

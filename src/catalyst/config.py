@@ -157,9 +157,9 @@ def _str(key: str, default: str = "") -> str:
 def _int(key: str, default: int = 0) -> int:
     val = _strip_quotes(os.getenv(key, ""))
     try:
-        return int(val) if val else default
+        return int(val) if val else int(default)
     except (ValueError, TypeError):
-        return default
+        return int(default)
 
 
 def _identity_max_age(key: str, default: int = 10):
@@ -179,9 +179,42 @@ def _identity_max_age(key: str, default: int = 10):
 def _decimal(key: str, default: str = "0") -> Decimal:
     val = _strip_quotes(os.getenv(key, ""))
     try:
-        return Decimal(val) if val else Decimal(default)
+        parsed = Decimal(val) if val else Decimal(default)
     except InvalidOperation:
         return Decimal(default)
+    # "NaN" and "Infinity" parse, but comparing NaN raises, which stopped the
+    # app from starting when one reached .env.
+    return parsed if parsed.is_finite() else Decimal(default)
+
+
+RESERVE_PCT_MAX = Decimal("75")
+
+
+def normalize_reserve_pct(raw) -> str:
+    """Return a remembered reserve percentage as text, or "" for none.
+
+    An empty value means the reserve is a fixed amount. Otherwise the value
+    is a percentage of that asset's wallet balance, from 0 to 75. Raises
+    ValueError for anything else.
+    """
+
+    text = _strip_quotes("" if raw is None else str(raw)).strip()
+    if not text:
+        return ""
+    try:
+        value = Decimal(text)
+    except InvalidOperation as exc:
+        raise ValueError("reserve percentage must be a number") from exc
+    if not value.is_finite() or value < 0 or value > RESERVE_PCT_MAX:
+        raise ValueError(f"reserve percentage must be between 0 and {RESERVE_PCT_MAX}")
+    return format(value.normalize(), "f")
+
+
+def _reserve_pct(key: str) -> str:
+    try:
+        return normalize_reserve_pct(os.getenv(key, ""))
+    except ValueError:
+        return ""
 
 
 def _clamped_decimal(key: str, default: str, low: str, high: str) -> Decimal:
@@ -360,6 +393,15 @@ class Config:
         # (line 416). Kept in cfg for to_dict() exclusion list completeness.
         self.SAGE_FINGERPRINT = _str("SAGE_FINGERPRINT")  # Auto-login fingerprint
         self.SAGE_SET_CHANGE_ADDRESS = _bool("SAGE_SET_CHANGE_ADDRESS", False)
+        # Resync Sage by itself (no deletes) when the chain confirmed a cancel
+        # Sage never recorded, instead of pausing until someone does it by hand.
+        self.SAGE_AUTO_RESYNC_ON_MISSED_CANCEL = _bool(
+            "SAGE_AUTO_RESYNC_ON_MISSED_CANCEL", True
+        )
+        # Sage 0.14+: single cancels pay from a fee coin CATalyst picks, and
+        # Sage raises the fee to the transaction's real cost. Bulk cancels
+        # already do both. Sage 0.13 ignores the extra fields.
+        self.SAGE_PRICED_SINGLE_CANCELS = _bool("SAGE_PRICED_SINGLE_CANCELS", False)
         # Public Reown identifier used only for interactive, non-financial
         # Bootstrap manifest/proof signatures through Sage WalletConnect.
         self.WALLETCONNECT_PROJECT_ID = _str("WALLETCONNECT_PROJECT_ID")
@@ -562,6 +604,10 @@ class Config:
         # the rest to subsequent cycles. This prevents costly full-ladder
         # rebuilds from a single price move.
         self.CYCLE_MAX_CANCELS = _int("CYCLE_MAX_CANCELS", 6)
+        # When no spare coin fits an offer that needs a new price, cancel it
+        # first and repost it (at most 5 per side at once). Off: such offers
+        # keep their old price until a spare coin is free.
+        self.REPRICE_CANCEL_FIRST = _bool("REPRICE_CANCEL_FIRST", True)
         # CYCLE_MAX_CREATES removed 2026-04-17 (F77) — was never read by any
         # trading code. The equivalent clamping happens via MAX_POSTS_PER_LOOP
         # and the per-side slot limits (MAX_ACTIVE_BUY/SELL_OFFERS).
@@ -618,6 +664,17 @@ class Config:
             _decimal("CAT_RESERVE")
             if _str("CAT_RESERVE")
             else _decimal("MZ_RESERVE", "0")
+        )
+        # Remembered reserve percentage per side ("" = fixed amount). The
+        # Settings form converts it to XCH_RESERVE / CAT_RESERVE from the
+        # current wallet balance each time Smart Settings runs; every guard
+        # still enforces the fixed amounts above.
+        self.XCH_RESERVE_PCT = _reserve_pct("XCH_RESERVE_PCT")
+        self.CAT_RESERVE_PCT = _reserve_pct("CAT_RESERVE_PCT")
+        # Share of each side's balance Smart Settings keeps off the market for
+        # spares, padding, fees and top-ups. Everything else goes on offer.
+        self.KEEP_IN_RESERVE_PCT = _clamped_decimal(
+            "KEEP_IN_RESERVE_PCT", "12", "5", "50"
         )
 
         # Topup pool — percentage of (spendable - reserve) that Smart
@@ -733,6 +790,9 @@ class Config:
         self.INVENTORY_ENABLED = _bool("INVENTORY_ENABLED", True)
         self.SKEW_INTENSITY = _decimal("SKEW_INTENSITY", "0.3")
         self.MAX_POSITION_XCH = _decimal("MAX_POSITION_XCH", "5.0")
+        # The limit Smart Settings last worked out itself. While the two match,
+        # the operator has not chosen a limit; 5 is what a new install has.
+        self.MAX_POSITION_AUTO_XCH = _decimal("MAX_POSITION_AUTO_XCH", "5.0")
 
         # ----- Dynamic Spreads (V2) -----
         # Default flipped from False → True on 2026-04-08: with this off,
@@ -865,6 +925,13 @@ class Config:
         # ----- Coin Prep -----
         self.COIN_PREP_MULTIPLIER = _decimal("COIN_PREP_MULTIPLIER", "1.0")
         self.COIN_PREP_HEADROOM_PCT = _decimal("COIN_PREP_HEADROOM_PCT", "10")
+        # Buys spend a fixed amount of XCH, so their coins need little padding.
+        # None means not set: buys then use COIN_PREP_HEADROOM_PCT like sells.
+        self.COIN_PREP_BUY_HEADROOM_PCT = (
+            _decimal("COIN_PREP_BUY_HEADROOM_PCT", "0")
+            if _strip_quotes(os.getenv("COIN_PREP_BUY_HEADROOM_PCT", ""))
+            else None
+        )
         # Maximum ratio of coin size to offer size in exact_tier_spend_mode.
         # Prevents a 5 XCH coin being used for a 0.634 XCH offer (87% locked
         # as change, causing cascading wrong-size cycles). When no coin fits
@@ -877,8 +944,10 @@ class Config:
         # the selector may use a moderately oversized coin up to this ratio.
         # The reclaim pass uses the same ceiling so it does not immediately
         # cancel offers the selector intentionally allowed.
+        # 2.5 because sell coins are sized at the mid price, and a thin market
+        # sells far above it: its coins already hold up to twice the need.
         self.COIN_OVERSIZE_FALLBACK_RATIO = float(
-            os.getenv("COIN_OVERSIZE_FALLBACK_RATIO", "2.0")
+            os.getenv("COIN_OVERSIZE_FALLBACK_RATIO", "2.5")
         )
         default_fee_mode = "manual" if self.WALLET_TYPE == "sage" else "auto"
         self.TRANSACTION_FEE_MODE = _str("TRANSACTION_FEE_MODE", default_fee_mode)
@@ -1201,6 +1270,7 @@ class Config:
         "AUTO_REQUOTE",
         "REQUOTE_BPS",
         "REQUOTE_COOLDOWN_SECS",
+        "REPRICE_CANCEL_FIRST",
         "REQUOTE_BATCH_SIZE",
         "REQUOTE_COIN_FREE_WAIT",
         "TIBET_SHOCK_CANCEL_TRIGGER_PCT",
@@ -1210,6 +1280,9 @@ class Config:
         "XCH_RESERVE",
         "CAT_RESERVE",
         "MZ_RESERVE",
+        "XCH_RESERVE_PCT",
+        "CAT_RESERVE_PCT",
+        "KEEP_IN_RESERVE_PCT",
         "TOPUP_POOL_PCT",
         "TOPUP_POOL_XCH",
         "TOPUP_POOL_CAT",
@@ -1226,12 +1299,14 @@ class Config:
         "CAT_COIN_SIZE",
         "COIN_PREP_MULTIPLIER",
         "COIN_PREP_HEADROOM_PCT",
+        "COIN_PREP_BUY_HEADROOM_PCT",
         "COIN_MAX_SIZE_RATIO",
         "COIN_OVERSIZE_FALLBACK_RATIO",
         "TRANSACTION_FEE_MODE",
         "TRANSACTION_FEE_XCH",
         "TRANSACTION_FEE_TARGET_SECS",
         "TRANSACTION_FEE_ESTIMATE_COST",
+        "SAGE_PRICED_SINGLE_CANCELS",
         "FEE_PREP_COUNT",
         "FEE_COIN_SIZE_XCH",
         "LADDER_CREATE_PARALLELISM",
@@ -1255,6 +1330,7 @@ class Config:
         "INVENTORY_ENABLED",
         "SKEW_INTENSITY",
         "MAX_POSITION_XCH",
+        "MAX_POSITION_AUTO_XCH",
         # Dynamic spreads
         "DYNAMIC_SPREAD_ENABLED",
         "BASE_SPREAD_BPS",
@@ -1569,6 +1645,11 @@ class Config:
             )
             return False
 
+        problem = setting_value_problem(key, value)
+        if problem:
+            _log_blocked_update(problem)
+            return False
+
         try:
             # Hold the lock across the set_key → reload pair so two
             # concurrent update() calls can't race each other through
@@ -1667,6 +1748,11 @@ class Config:
             print(
                 f"[CONFIG] Blocked update of {key}: value contains control characters"
             )
+            return False
+
+        problem = setting_value_problem(key, value)
+        if problem:
+            _log_blocked_update(problem)
             return False
 
         try:
@@ -1923,6 +2009,64 @@ class Config:
 # Global config instance — import this everywhere
 # ---------------------------------------------------------------------------
 cfg = Config()
+
+
+# Zero here would stop the loop pausing, or place offers with no spread.
+_MUST_BE_POSITIVE = frozenset({"LOOP_SECONDS", "SPREAD_BPS", "BASE_SPREAD_BPS"})
+# .env names whose loaded attribute has a different name.
+_SETTING_ATTRIBUTES = {
+    "MAX_ACTIVE_BUY": "MAX_ACTIVE_BUY_OFFERS",
+    "MAX_ACTIVE_SELL": "MAX_ACTIVE_SELL_OFFERS",
+}
+_BOOL_WORDS = frozenset({"true", "false", "1", "0", "yes", "no", "on", "off"})
+_MAX_SETTING_NUMBER = Decimal("1e12")
+_MAX_OFFER_COUNT = 1000
+
+
+def _log_blocked_update(problem: str) -> None:
+    # Imported late, like the other log calls in this module.
+    from super_log import slog
+
+    slog("CONFIG", f"Blocked update: {problem}", level="warning")
+
+
+def setting_value_problem(key: str, value) -> str | None:
+    """Say why ``value`` cannot be used for ``key``, or None when it can.
+
+    The loader turns text it cannot read into the default, so without this a
+    typo was reported as saved and then quietly did something else. An empty
+    value is allowed: it means "use the default". Settings that are not
+    numbers or switches are checked by their own rules.
+    """
+    text = str(value).strip()
+    if not text:
+        return None
+    current = getattr(cfg, _SETTING_ATTRIBUTES.get(key, key), None)
+    if isinstance(current, bool):
+        if text.lower() in _BOOL_WORDS:
+            return None
+        return f"{key} must be on or off (got {text[:40]})"
+    if not isinstance(current, (int, Decimal)):
+        return None
+    try:
+        number = Decimal(text)
+    except InvalidOperation:
+        return f"{key} must be a number (got {text[:40]})"
+    if not number.is_finite() or number > _MAX_SETTING_NUMBER:
+        return f"{key} is not a usable number (got {text[:40]})"
+    if number < 0:
+        return f"{key} cannot be negative (got {text[:40]})"
+    if number == 0 and key in _MUST_BE_POSITIVE:
+        return f"{key} must be more than zero"
+    if isinstance(current, int):
+        try:
+            int(text)
+        except ValueError:
+            return f"{key} must be a whole number (got {text[:40]})"
+        is_count = key.endswith("_COUNT") or key.startswith("MAX_ACTIVE_")
+        if is_count and number > _MAX_OFFER_COUNT:
+            return f"{key} cannot be more than {_MAX_OFFER_COUNT} (got {text[:40]})"
+    return None
 
 
 # ---------------------------------------------------------------------------

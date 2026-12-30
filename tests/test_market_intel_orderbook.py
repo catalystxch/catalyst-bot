@@ -211,6 +211,103 @@ class MarketIntelOrderbookTests(unittest.TestCase):
         self.assertEqual(snapshot["observed_at_unix"], 123.0)
         self.assertEqual(snapshot["source_time"], "1970-01-01T00:02:03Z")
 
+    def test_dexie_server_page_cap_marks_the_book_truncated(self):
+        """Live 2026-12-10: we ask for 200 but Dexie serves at most 100, so a
+        100+ offer ladder looked "missing" from Dexie (false health warning)."""
+        truncated = self.market_intel._dexie_page_truncated
+        offers = [{}] * 100
+        self.assertTrue(truncated({"count": 108, "page_size": 100}, offers, 200))
+        self.assertTrue(truncated({"page_size": 100}, offers, 200))
+        self.assertFalse(truncated({"count": 40, "page_size": 100}, [{}] * 40, 200))
+        self.assertFalse(truncated({}, offers, 200))
+        self.assertTrue(truncated({}, [{}] * 200, 200))
+
+    def test_snapshot_reports_server_side_truncation(self):
+        self.intel._orderbook["buy_offers"] = [{"price": Decimal("1")}] * 100
+        self.intel._orderbook["sell_offers"] = [{"price": Decimal("1")}] * 3
+        self.intel._orderbook["buy_page_truncated"] = True
+        self.intel._orderbook["sell_page_truncated"] = False
+        snapshot = self.intel.get_orderbook_snapshot()
+        self.assertTrue(snapshot["buy_truncated"])
+        self.assertFalse(snapshot["sell_truncated"])
+
+    def _pages(self, pages, *, fail_on=None):
+        calls = []
+
+        class _Resp:
+            def __init__(self, status, body):
+                self.status_code = status
+                self._body = body
+
+            def json(self):
+                return self._body
+
+        def get(url, params=None, timeout=None):
+            page = params.get("page", 1)
+            calls.append(page)
+            if page == fail_on:
+                return _Resp(429, {})
+            return _Resp(200, pages[page - 1])
+
+        self.intel._session.get = get
+        return calls
+
+    @staticmethod
+    def _book(start, n, count):
+        return {
+            "count": count,
+            "page_size": 100,
+            "offers": [{"id": f"o{i}"} for i in range(start, start + n)],
+        }
+
+    def test_reads_every_dexie_page_until_the_book_is_complete(self):
+        """Live 2026-12-11: two replacement bids sat on Dexie page 2, were never
+        seen, and froze buy requotes for hours."""
+        calls = self._pages([self._book(0, 100, 110), self._book(100, 10, 110)])
+        offers, truncated = self.intel._read_remaining_dexie_pages(
+            "u", {"sort": "price_asc"}, self._book(0, 100, 110)
+        )
+        self.assertEqual(len(offers), 110)
+        self.assertEqual(offers[-1]["id"], "o109")
+        self.assertFalse(truncated)
+        self.assertEqual(calls, [2])
+
+    def test_a_complete_first_page_makes_no_extra_request(self):
+        calls = self._pages([])
+        offers, truncated = self.intel._read_remaining_dexie_pages(
+            "u", {}, self._book(0, 40, 40)
+        )
+        self.assertEqual(len(offers), 40)
+        self.assertFalse(truncated)
+        self.assertEqual(calls, [])
+
+    def test_failed_later_page_keeps_first_page_and_stays_truncated(self):
+        calls = self._pages([None, None], fail_on=2)
+        offers, truncated = self.intel._read_remaining_dexie_pages(
+            "u", {}, self._book(0, 100, 150)
+        )
+        self.assertEqual(len(offers), 100)
+        self.assertTrue(truncated)
+        self.assertEqual(calls, [2])
+
+    def test_page_reading_is_capped(self):
+        cap = self.market_intel._DEXIE_MAX_ORDERBOOK_PAGES
+        pages = [self._book(i * 100, 100, 10_000) for i in range(cap + 3)]
+        calls = self._pages(pages)
+        offers, truncated = self.intel._read_remaining_dexie_pages("u", {}, pages[0])
+        self.assertEqual(len(offers), cap * 100)
+        self.assertTrue(truncated)
+        self.assertEqual(calls, list(range(2, cap + 1)))
+
+    def test_repeated_page_contents_stop_the_loop(self):
+        calls = self._pages([self._book(0, 100, 300)] * 4)
+        offers, truncated = self.intel._read_remaining_dexie_pages(
+            "u", {}, self._book(0, 100, 300)
+        )
+        self.assertEqual(len(offers), 100)
+        self.assertTrue(truncated)
+        self.assertEqual(calls, [2])
+
 
 if __name__ == "__main__":
     unittest.main()

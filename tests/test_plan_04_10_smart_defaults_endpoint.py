@@ -1030,15 +1030,27 @@ class TestSmartDefaultsSmallWalletSizing(unittest.TestCase):
 class TestSmartDefaultsBalanceSizingRegression(_FlaskBase):
     @staticmethod
     def _cat_coin_prep_total(body):
+        from decimal import Decimal
+
+        from blueprints import smart_defaults
+
         mid_price = float(body["smart_mid_price"])
         headroom = 1 + (float(body.get("coin_prep_headroom_pct", 0)) / 100)
-        total = 0
-        for tier in ("inner", "mid", "outer", "extreme"):
-            size = float(body.get(f"sell_{tier}_size_xch") or 0)
-            count = int(body.get(f"sell_{tier}_tier_count") or 0)
-            spares = int(body.get(f"sell_{tier}_tier_spare_count") or 0)
-            if size > 0 and count + spares > 0:
-                total += (count + spares) * round((size / mid_price) * headroom)
+        tiers = ("inner", "mid", "outer", "extreme")
+        # Price the CAT at the sell-slot prices, the way Coin Prep, F65 and
+        # the GUI preview do. Pricing it at mid overstates a wide ladder.
+        total = smart_defaults._sell_ladder_cat_prep_total(
+            mid_price=Decimal(str(body["smart_mid_price"])),
+            spread_bps=body["base_spread_bps"],
+            min_edge_bps=body["min_edge_bps"],
+            max_sell=body["max_active_sell"],
+            tier_counts={t: body.get(f"sell_{t}_tier_count") or 0 for t in tiers},
+            tier_spares={t: body.get(f"sell_{t}_tier_spare_count") or 0 for t in tiers},
+            tier_sizes_xch={
+                t: float(body.get(f"sell_{t}_size_xch") or 0) for t in tiers
+            },
+            headroom_mult=headroom,
+        )
 
         if body.get("sniper_enabled"):
             sniper_size = float(body.get("sniper_size_xch") or 0)
@@ -1182,7 +1194,38 @@ class TestSmartDefaultsBalanceSizingRegression(_FlaskBase):
                 )
 
         body = resp.get_json()
-        self.assertLessEqual(self._cat_coin_prep_total(body), available_cat)
+        from coin_prep_economics import prepared_cat_sizes
+
+        self.assertFalse(body["sniper_enabled"])
+        # The exact coins Coin Prep makes; the plan fills the balance too
+        # closely for the whole-token estimate above.
+        tiers = [
+            t
+            for t in ("inner", "mid", "outer", "extreme")
+            if body[f"sell_{t}_tier_count"]
+        ]
+        counts = {t: body[f"sell_{t}_tier_count"] for t in tiers}
+        sizes = prepared_cat_sizes(
+            live_sizes={t: str(body[f"sell_{t}_size_xch"]) for t in tiers},
+            price=str(body["smart_mid_price"]),
+            headroom_multiplier=str(
+                1 + Decimal(str(body["coin_prep_headroom_pct"])) / 100
+            ),
+            cat_decimals=3,
+            sell_counts=counts,
+            max_offers=body["max_active_sell"],
+            spread_bps=str(body["base_spread_bps"]),
+            min_edge_bps=str(body["min_edge_bps"]),
+        )
+        prepared = sum(
+            Decimal(str(sizes[t]))
+            * (counts[t] + (body[f"sell_{t}_tier_spare_count"] or 0))
+            for t in tiers
+        )
+        self.assertGreater(prepared, 0)
+        self.assertLessEqual(
+            prepared + Decimal(str(body["topup_pool_cat"])), Decimal("50727.149")
+        )
 
     def test_smart_defaults_reuses_verified_cat_balance_on_transient_zero(self):
         from blueprints import smart_defaults

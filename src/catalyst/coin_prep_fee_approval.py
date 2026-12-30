@@ -22,6 +22,11 @@ from fee_estimation import (
 
 MAX_ATOMIC_AMOUNT = 2**63 - 1
 _CANCELLATION_RECOVERY_ACTIONS = {"cancel_all", "bootstrap_stop"}
+# A fee preview reuses provider quotes observed at most this long ago.
+_PREVIEW_QUOTE_REUSE_SECS = 5
+# Default approval cap above the bare estimate, so mid-run fee rises do not
+# pause Coin Prep (live 2026-12-10). Users can still edit the cap.
+FEE_HEADROOM_PERCENT = 25
 
 
 def _now():
@@ -496,7 +501,7 @@ def estimate_coin_prep_fee_preview(
         total = None
         observed, expires = now, now + 60
     accounting = database.get_fee_scope_budget(contract["scope_sha256"])
-    protected = minimum_cumulative = None
+    protected = minimum_cumulative = suggested_maximum = None
     if available:
         protected = max(cancel, accounting["protected_cancellation_fee_mojos"])
         # Cancellation commitments already consumed part of the lifetime total;
@@ -505,6 +510,19 @@ def estimate_coin_prep_fee_preview(
             max(
                 accounting["noncancellation_committed_fee_mojos"] + prep + protected,
                 accounting["committed_fee_mojos"] + prep + cancel,
+            )
+        )
+        # Suggest headroom above the bare estimate so a fee rise mid-run is
+        # absorbed instead of pausing Coin Prep, never beyond what the fee
+        # coins can fund (approval refuses a cap above funding).
+        headroom = (prep + protected) * FEE_HEADROOM_PERCENT // 100
+        suggested_maximum = _exact_int(
+            max(
+                minimum_cumulative,
+                min(
+                    minimum_cumulative + headroom,
+                    accounting["committed_fee_mojos"] + funding,
+                ),
             )
         )
     result = {
@@ -521,7 +539,7 @@ def estimate_coin_prep_fee_preview(
         "estimated_cancellation_fee_mojos": cancel if available else None,
         "estimated_total_fee_mojos": total,
         "estimated_minimum_fee_mojos": minimum if available else None,
-        "suggested_maximum_fee_mojos": minimum_cumulative,
+        "suggested_maximum_fee_mojos": suggested_maximum,
         "minimum_cumulative_fee_mojos": minimum_cumulative,
         "minimum_cancellation_reserve_mojos": protected,
         "fee_accounting": accounting,
@@ -574,7 +592,12 @@ def preview_coin_prep_fees(request_options: dict) -> dict:
     """
     from coin_prep_fee_runtime import read_staged_prep_fee_snapshot
     from coin_prep_fee_execution import freeze_execution_context
+    from tx_fees import drop_cached_fee_quotes
 
+    # The preview expires a minute after its quotes were observed, so price
+    # it from new provider responses rather than quotes cached up to a minute
+    # ago. Quotes from the last few seconds are still shared across stages.
+    drop_cached_fee_quotes(_PREVIEW_QUOTE_REUSE_SECS)
     context = read_staged_prep_fee_snapshot(request_options, quote_provider=quote_fee)
     if context["available"] is not True:
         result = {
@@ -601,7 +624,11 @@ def preview_coin_prep_fees(request_options: dict) -> dict:
         request_options=context["request_options"],
         execution_context=freeze_execution_context(context),
     )
-    return {**result, "dispatch_authorized": False}
+    return {
+        **result,
+        "sizing_price": context.get("sizing_price"),
+        "dispatch_authorized": False,
+    }
 
 
 def approve_coin_prep_fees(

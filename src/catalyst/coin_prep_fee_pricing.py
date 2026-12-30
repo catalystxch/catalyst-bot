@@ -5,6 +5,7 @@ is cost/effect inspection evidence, never permission to dispatch. Live callers
 must revalidate identity/inventory and enforce durable consent and journal fencing.
 """
 
+import os
 import re
 import time
 
@@ -19,7 +20,14 @@ from fee_estimation import (
     quote_fee,
 )
 
-MAX_PREP_BATCHES = 8
+# Workflow bound, not a per-transaction consensus limit. A wallet with ~300
+# native roots can need six 50-to-1 prerequisites before its tier splits;
+# CAT prerequisites and cost/output-capped splits need additional batches.
+# Eight rejected funded 50/50 and 100/100 plans (#332). Allow a bounded 32
+# across preview simulation and execution; the preview still prices every
+# projected batch and refuses workflows exceeding this bound. Per-bundle
+# input/output/cost caps and durable approved-fee accounting are unchanged.
+MAX_PREP_BATCHES = 32
 _STABLE_CODE = re.compile(r"[A-Z][A-Z0-9_]{2,63}")
 # Chia's mempool refuses any spend bundle costing more than half a block
 # (MAX_BLOCK_COST_CLVM // 2). Share the cancel cap so no prep batch is
@@ -28,10 +36,18 @@ MAX_PREP_TRANSACTION_COST = SAFE_CANCEL_COST_CAP
 
 
 def prep_batch_constraints(reserve_floors, fee_mojos, max_outputs=None):
-    """Planner limits shared by pricing and dispatch reconstruction."""
+    """Planner limits shared by pricing and dispatch reconstruction.
+
+    Output trimming is always on: a large ladder (100+ offers per side) asks
+    for more tier coins than one transaction may create, so each batch
+    prepares the leading targets that fit and later batches replan the rest.
+    """
     if max_outputs is None:
         return BatchConstraints(
-            reserve_floors, fee_mojos, allow_bounded_prerequisite=True
+            reserve_floors,
+            fee_mojos,
+            allow_bounded_prerequisite=True,
+            trim_to_max_outputs=True,
         )
     return BatchConstraints(
         reserve_floors,
@@ -40,6 +56,43 @@ def prep_batch_constraints(reserve_floors, fee_mojos, max_outputs=None):
         allow_bounded_prerequisite=True,
         trim_to_max_outputs=True,
     )
+
+
+# A single failed or stale provider answer used to stop a whole multi-batch
+# Coin Prep run (live 2026-12-10, quotes worked again seconds later). Keep
+# asking with a growing delay (about four minutes in all) before giving up;
+# each answer is still checked as a fresh, cost-specific quote.
+QUOTE_RETRY_DELAYS_SECONDS = (2, 5, 10, 20, 30, 60, 60, 60)
+QUOTE_ATTEMPTS = len(QUOTE_RETRY_DELAYS_SECONDS) + 1
+QUOTE_RETRY_DELAY_SECONDS = QUOTE_RETRY_DELAYS_SECONDS[0]
+
+
+def _retry_sleep(seconds):
+    # The test suite sets this to 0 so provider-failure tests stay fast.
+    scale = os.environ.get("CATALYST_FEE_QUOTE_RETRY_SCALE", "1")
+    try:
+        factor = max(0.0, float(scale))
+    except ValueError:
+        factor = 1.0  # unreadable override: keep the production backoff
+    seconds = seconds * factor
+    if seconds:
+        time.sleep(seconds)
+
+
+def _current_quote_with_retry(cost, target_seconds):
+    """Return the first current quote, else the last answer (or None)."""
+    quote = None
+    for attempt in range(QUOTE_ATTEMPTS):
+        if attempt:
+            _retry_sleep(QUOTE_RETRY_DELAYS_SECONDS[attempt - 1])
+        try:
+            quote = quote_fee(cost, target_seconds=target_seconds)
+        except Exception:
+            quote = None
+            continue
+        if is_current_fee_quote(quote, cost, target_seconds):
+            return quote
+    return quote
 
 
 def _now():
@@ -180,10 +233,7 @@ def price_next_prep_batch(
                 return fitted
             plan, inspection = fitted["plan"], fitted["inspection"]
             max_outputs = fitted["max_outputs"]
-        try:
-            quote = quote_fee(inspection["cost"], target_seconds=target_seconds)
-        except Exception:
-            return _unavailable("FEE_ESTIMATE_UNAVAILABLE")
+        quote = _current_quote_with_retry(inspection["cost"], target_seconds)
         if not is_current_fee_quote(quote, inspection["cost"], target_seconds):
             return _unavailable("FEE_ESTIMATE_UNAVAILABLE", quote)
         if quote["fee_mojos"] == fee:

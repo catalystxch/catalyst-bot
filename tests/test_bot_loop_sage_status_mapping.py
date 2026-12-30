@@ -105,7 +105,7 @@ class TestBotLoopSageStatusMapping(unittest.TestCase):
                 "CONFIRMED",
                 sage_offer={},
                 local_offer={"expires_at": "2026-03-27T18:00:00+00:00"},
-                now_ts=1_774_600_000,
+                now_ts=1_780_000_000,
             ),
             "expired",
         )
@@ -123,7 +123,7 @@ class TestBotLoopSageStatusMapping(unittest.TestCase):
                 stale_ids,
                 stale_db_map,
                 already_resolved={"filled-trade"},
-                now_ts=1_774_600_000,
+                now_ts=1_780_000_000,
             ),
             {"expired-trade"},
         )

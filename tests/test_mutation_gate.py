@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import http.client
 import importlib
 import json
 import os
@@ -17,6 +18,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlsplit
 from datetime import datetime, timedelta, timezone
 from dataclasses import asdict
@@ -3458,7 +3460,6 @@ def test_app_bridge_mutation_methods_are_explicitly_guarded_and_return_dicts(
     expected = {
         "activate_boost": "app_bridge:activate_boost",
         "begin_startup": "app_bridge:begin_startup",
-        "cancel_all_offers": "app_bridge:cancel_all_offers",
         "cancel_offer": "app_bridge:cancel_offer",
         "cleanup_orphans": "app_bridge:cleanup_orphans",
         "deactivate_boost": "app_bridge:deactivate_boost",
@@ -3495,6 +3496,42 @@ def test_app_bridge_mutation_methods_are_explicitly_guarded_and_return_dicts(
         "operation": "app_bridge:cancel_offer",
     }
     assert calls == []
+
+
+def test_desktop_cancel_all_reaches_the_proof_only_route_while_gate_is_closed(
+    monkeypatch,
+):
+    """Issue #316: the desktop bridge refused Cancel All before the HTTP
+    handler could run its proof-only reconciliation; the browser route did
+    not. Both must reach the same handler, which guards fresh effects itself."""
+    import api_server
+    import app_bridge
+
+    assert not hasattr(app_bridge.AppBridge.cancel_all_offers, "_mutation_operation")
+    assert "cancel_all_offers" in app_bridge._APP_BRIDGE_CONTROL_METHODS
+    assert "cancel_all_offers" not in app_bridge._APP_BRIDGE_MUTATION_METHODS
+
+    calls = []
+    monkeypatch.setattr(
+        api_server.mutation_gate,
+        "enter_mutation",
+        lambda operation: (_ for _ in ()).throw(
+            mutation_gate.MutationBlocked("MUTATION_GATE_SAFETY_STOP", operation)
+        ),
+    )
+
+    def handler():
+        from flask import jsonify
+
+        calls.append("handler-called")
+        return jsonify({"success": False, "reconciliation_only": True}), 202
+
+    monkeypatch.setattr(api_server, "api_cancel_all", handler)
+
+    result = app_bridge.AppBridge().cancel_all_offers()
+
+    assert calls == ["handler-called"]
+    assert result.get("reconciliation_only") is True
 
 
 def test_every_existing_public_appbridge_callable_has_auditable_access_classification():
@@ -8344,6 +8381,51 @@ def test_desktop_retries_startup_after_registry_denied_lineage_latch(monkeypatch
     ]
 
 
+def test_desktop_retries_startup_after_replacement_visibility_latch(monkeypatch):
+    """Issue #316: 31 reconcile:<parent> checks latched as
+    REPLACEMENT_CHILD_NOT_VISIBLE were never re-run at startup, so the bot
+    could not be restarted even after the replacements had closed."""
+    import api_server
+
+    desktop_app = _import_desktop_app_without_rewrapping_pytest_streams(monkeypatch)
+    events = []
+    authorizations = iter(
+        [
+            {
+                "allowed": False,
+                "reason_code": "REPLACEMENT_CHILD_NOT_VISIBLE",
+                "failed_check": "unresolved_operations",
+            },
+            {"allowed": True, "reason_code": "", "failed_check": None},
+        ]
+    )
+    monkeypatch.setattr(database, "init_database", lambda: events.append("database"))
+    monkeypatch.setattr(
+        desktop_app,
+        "_retire_expired_dead_startup_lease",
+        lambda: events.append("retire_lease") or {"retired": False},
+    )
+    monkeypatch.setattr(
+        api_server,
+        "initialize_mutation_runtime",
+        lambda: events.append("authorize") or next(authorizations),
+    )
+    monkeypatch.setattr(
+        api_server,
+        "recover_legacy_startup_reservations",
+        lambda: (
+            events.append("reconciliation_recovery")
+            or {"examined": 31, "recovered": 31, "remaining": 0}
+        ),
+    )
+
+    result = desktop_app._initialize_startup_ownership()
+
+    assert result["allowed"] is True
+    assert "reconciliation_recovery" in events
+    assert events.index("reconciliation_recovery") < len(events) - 1
+
+
 def test_desktop_resolves_latch_behind_dead_predecessor_lease(monkeypatch):
     """Live 2026-11-18 22:20: a hard-killed bot left a submitted cancel and
     its lease; startup reported only the lease, skipped the proof pass, and
@@ -9220,13 +9302,69 @@ def _wait_for_diagnostics_status(process, port: int) -> dict:
         try:
             with urllib.request.urlopen(url, timeout=0.25) as response:
                 return json.loads(response.read().decode("utf-8"))
-        except OSError:
+        except (OSError, http.client.BadStatusLine):
+            # Until the child listens, a poll can connect to itself when its
+            # ephemeral source port equals ``port``; it then reads back its own
+            # request as a BadStatusLine, which is not an OSError.
             time.sleep(0.05)
     return_code = process.poll()
     stderr = process.communicate(timeout=1)[1] if return_code is not None else ""
     raise AssertionError(
         f"diagnostics server did not become ready: code={return_code}, stderr={stderr}"
     )
+
+
+def test_diagnostics_poll_retries_after_connecting_to_itself(monkeypatch):
+    """Polling a closed ephemeral port can pick that same port as its source.
+
+    TCP then connects the socket to itself and the client reads back its own
+    request.  Force that on the first poll, then route later polls to a server.
+    """
+    import read_only_diagnostics
+
+    port = _free_loopback_port()
+    expected = {"safety": {"allowed": False}}
+    real_create_connection = socket.create_connection
+    self_connected = []
+
+    class StatusHandler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802 - BaseHTTPRequestHandler API
+            body = json.dumps(expected).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    def create_connection(address, timeout=None, source_address=None, **kwargs):
+        if not self_connected:
+            client = real_create_connection(
+                address, timeout, source_address=("127.0.0.1", port), **kwargs
+            )
+            self_connected.append(client.getsockname() == client.getpeername())
+            # While it is open, the self-connection blocks the child's bind.
+            with pytest.raises(RuntimeError, match="no loopback server port"):
+                read_only_diagnostics.reserve_loopback_port(port, search_limit=0)
+            return client
+        if sys.platform == "win32":
+            # The failed poll must have released the port for the child to bind.
+            read_only_diagnostics.reserve_loopback_port(port, search_limit=0).release()
+        return real_create_connection(
+            server.server_address, timeout, source_address, **kwargs
+        )
+
+    server = HTTPServer(("127.0.0.1", 0), StatusHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setattr(socket, "create_connection", create_connection)
+    process = SimpleNamespace(poll=lambda: None, communicate=lambda **_kwargs: ("", ""))
+    try:
+        assert _wait_for_diagnostics_status(process, port) == expected
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert self_connected == [True]
 
 
 def _wait_for_any_diagnostics_status(process, ports) -> tuple[int, dict]:

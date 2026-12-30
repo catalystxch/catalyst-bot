@@ -77,7 +77,7 @@ _CONFIDENCE = SimpleNamespace(
 )
 
 
-def _recommend(mode, *, xch_mojos, cat_mojos):
+def _recommend(mode, *, xch_mojos, cat_mojos, sell_edge=None, **extra):
     def balance(wallet_id):
         amount = xch_mojos if wallet_id == 1 else cat_mojos
         return {
@@ -93,6 +93,7 @@ def _recommend(mode, *, xch_mojos, cat_mojos):
     with (
         patch("wallet.get_wallet_balance", side_effect=balance),
         patch("market_data_collector.collect_all_market_data", return_value=_MARKET),
+        patch.object(smart_defaults.coin_sizing, "_sell_edge", return_value=sell_edge),
         patch("market_data_collector.analyze_market_data", return_value=_ANALYSIS),
         patch.object(
             smart_defaults, "_fetch_dexie_orderbook_standalone", return_value=_BOOK
@@ -130,13 +131,17 @@ def _recommend(mode, *, xch_mojos, cat_mojos):
                 cat_decimals=3,
                 cat_ticker_id="TST_XCH",
                 cat_name="TestCAT",
+                **extra,
             )
+    if isinstance(response, tuple):  # a refusal: (response, status)
+        return response[0].get_json(), response[1]
     assert response.status_code == 200
     return response.get_json()
 
 
 def _active_ladder_xch(plan, side):
-    headroom = Decimal("1") + Decimal(str(plan["coin_prep_headroom_pct"])) / 100
+    key = "coin_prep_buy_headroom_pct" if side == "buy" else "coin_prep_headroom_pct"
+    headroom = Decimal("1") + Decimal(str(plan[key])) / 100
     return sum(
         (
             Decimal(str(plan.get(f"{side}_{tier}_size_xch") or 0))
@@ -169,6 +174,18 @@ def test_sell_only_tiny_fee_funded_xch_balance_does_not_shrink_cat_ladder():
     assert plan["fee_prep_count"] > 0
     fee_pool = Decimal(str(plan["fee_coin_size_xch"])) * plan["fee_prep_count"]
     assert Decimal("0") < fee_pool < Decimal("0.2")
-    assert _active_ladder_xch(plan, "sell") / Decimal(
-        str(plan["smart_mid_price"])
-    ) + Decimal(str(plan["topup_pool_cat"])) <= Decimal("1000000")
+    tiers = ("inner", "mid", "outer", "extreme")
+    # CAT is priced at the sell-slot prices, as Coin Prep prepares it.
+    prepared_cat = smart_defaults._sell_ladder_cat_prep_total(
+        mid_price=Decimal(str(plan["smart_mid_price"])),
+        spread_bps=plan["base_spread_bps"],
+        min_edge_bps=plan["min_edge_bps"],
+        max_sell=plan["max_active_sell"],
+        tier_counts={t: plan.get(f"sell_{t}_tier_count") or 0 for t in tiers},
+        tier_spares={t: plan.get(f"sell_{t}_tier_spare_count") or 0 for t in tiers},
+        tier_sizes_xch={t: float(plan.get(f"sell_{t}_size_xch") or 0) for t in tiers},
+        headroom_mult=1.0 + plan["coin_prep_headroom_pct"] / 100.0,
+    )
+    assert Decimal(prepared_cat) + Decimal(str(plan["topup_pool_cat"])) <= Decimal(
+        "1000000"
+    )

@@ -40,6 +40,13 @@ _PRESETS: dict[str, dict[str, Decimal | int]] = {
 }
 
 
+# Most that market volatility may add to the recommended spread. Without a
+# ceiling one outlier trade on a thin book could push the spread past 300%,
+# pricing every offer far outside the market. Matches the 20% ceiling Smart
+# Settings already applies to the mid-price movement guard.
+MAX_VOLATILITY_SPREAD_BPS = Decimal("2000")
+
+
 def _positive_decimal(value: Any, label: str, *, allow_zero: bool = False) -> Decimal:
     if type(value) is not Decimal:
         raise TypeError(f"{label} must be a Decimal")
@@ -93,11 +100,13 @@ def derive_offer_book_policy(
     profit_floor = fee * Decimal(1 + expected_cancel_requotes) + minimum_profit
     spread_floor = profit_floor / offer_size * Decimal(10_000)
     churn_widening = Decimal(churn_score) * Decimal("2")
+    volatility_widening = min(
+        volatility * Decimal(preset["volatility_multiplier"]),
+        MAX_VOLATILITY_SPREAD_BPS,
+    )
     recommended_spread = max(
         spread_floor,
-        Decimal(preset["base_spread_bps"])
-        + volatility * Decimal(preset["volatility_multiplier"])
-        + churn_widening,
+        Decimal(preset["base_spread_bps"]) + volatility_widening + churn_widening,
     )
     opportunity_size = min(offer_size * Decimal("0.5"), depth * Decimal("0.02"))
     opportunity_enabled = bool(
@@ -112,6 +121,7 @@ def derive_offer_book_policy(
         "profit_floor_xch": _text(profit_floor),
         "spread_floor_bps": _text(spread_floor),
         "recommended_spread_bps": _text(recommended_spread),
+        "volatility_widening_bps": _text(volatility_widening),
         "derived_thresholds": {
             "editable": False,
             "depth_multiple": _text(depth_multiple),

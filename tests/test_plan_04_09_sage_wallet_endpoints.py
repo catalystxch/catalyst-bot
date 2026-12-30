@@ -239,6 +239,37 @@ class TestSageStartupStatus(_FlaskBase):
             resp = self._get("/api/sage/startup-status", environ_base=self._LOOPBACK)
         self.assertIsInstance(resp.get_json(), dict)
 
+    def test_safety_wait_explains_unconfirmed_cancel(self):
+        latch = {"state": "tripped", "reason_code": "UNRESOLVED_OPERATIONS"}
+        with (
+            patch(
+                "chia_node.get_startup_status",
+                return_value={"phase": "waiting_safety", "wallet_type": "sage"},
+            ),
+            patch("database.get_runtime_safety_latch", return_value=latch),
+        ):
+            resp = self._get("/api/sage/startup-status", environ_base=self._LOOPBACK)
+        data = resp.get_json()
+        self.assertEqual(data["phase"], "waiting_safety")
+        self.assertIn("safety checks", data["message"])
+        self.assertIn("Resync", data["detail"])
+
+    def test_safety_wait_without_latch_says_it_clears_itself(self):
+        with (
+            patch(
+                "chia_node.get_startup_status",
+                return_value={"phase": "waiting_safety", "wallet_type": "sage"},
+            ),
+            patch(
+                "database.get_runtime_safety_latch",
+                return_value={"state": "resolved"},
+            ),
+        ):
+            resp = self._get("/api/sage/startup-status", environ_base=self._LOOPBACK)
+        data = resp.get_json()
+        self.assertEqual(data["phase"], "waiting_safety")
+        self.assertNotIn("Resync", data["detail"])
+
     def test_response_keeps_safe_startup_fields(self):
         version_gate = {
             "supported": True,
@@ -286,6 +317,28 @@ class TestSageStartupStatus(_FlaskBase):
         self.assertEqual(body["sync_tip"], 40)
         self.assertEqual(body["sage_version"], "0.12.10")
         self.assertNotIn("raw backend status", str(body))
+
+    def test_unread_version_only_blocks_once_startup_is_blocked(self):
+        """While Sage is still opening its version is unknown, not too old."""
+        gate = {
+            "supported": False,
+            "installed_version": "unknown",
+            "minimum_required_version": "0.14.0",
+        }
+        for phase, blocked in (("launching", None), ("version_blocked", False)):
+            with (
+                self.subTest(phase),
+                patch(
+                    "chia_node.get_startup_status",
+                    return_value={"phase": phase, "wallet_type": "sage"},
+                ),
+                patch("sage_node.get_sage_version_requirement", return_value=gate),
+            ):
+                body = self._get(
+                    "/api/sage/startup-status", environ_base=self._LOOPBACK
+                ).get_json()
+                self.assertEqual(body["phase"], phase)
+                self.assertIs(body["sage_version_supported"], blocked)
 
 
 # ---------------------------------------------------------------------------

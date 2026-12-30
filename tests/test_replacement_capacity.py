@@ -693,14 +693,13 @@ def test_batch_confirmation_requires_bound_output_ids_and_tracks_both_assets(
         assert database.upsert_coin(output_cat, "cat", 90, purpose="replacement")
         assert database.lock_coin(output_cat, "terminal-trade")
         assert database.mark_coin_spent(output_cat)
-        original_terminal_guard = database._coin_terminal_mutation_is_protected
+        original_terminal_guard = database._batch_coin_terminal_mutation_protection
         monkeypatch.setattr(
             database,
-            "_coin_terminal_mutation_is_protected",
-            lambda conn, coin_id: (
-                True
-                if database.norm_coin_id(coin_id) == database.norm_coin_id(output_cat)
-                else original_terminal_guard(conn, coin_id)
+            "_batch_coin_terminal_mutation_protection",
+            lambda conn, coin_ids, **kwargs: (
+                original_terminal_guard(conn, coin_ids, **kwargs)
+                | {database.norm_coin_id(output_cat)}
             ),
         )
     database.bind_coin_prep_constructed_outputs(

@@ -38,6 +38,32 @@ def _bps_to_pct(val):
         return str(val)
 
 
+# Dexie serves at most 100 offers a page. The bot alone can hold more than 100
+# offers per side, so its deepest offers sit on page 2 (live 2026-12-11: two
+# replacement buys on page 2 were never seen, freezing buy requotes for hours).
+_DEXIE_MAX_ORDERBOOK_PAGES = 5
+
+
+def _dexie_page_truncated(data, offers, requested_page_size) -> bool:
+    """True when a Dexie offers page does not hold the whole active book.
+
+    Dexie silently caps page_size (100 on 2026-12-10, while we ask for 200),
+    so judge truncation from what the response reports, not from the request.
+    """
+    returned = len(offers)
+    try:
+        total = int(data.get("count"))
+    except (TypeError, ValueError):
+        total = None
+    try:
+        served_page_size = int(data.get("page_size"))
+    except (TypeError, ValueError):
+        served_page_size = int(requested_page_size or 0)
+    if total is not None and total > returned:
+        return True
+    return served_page_size > 0 and returned >= served_page_size
+
+
 class MarketIntel:
     """Live market intelligence from the Dexie orderbook and ecosystem.
 
@@ -124,6 +150,52 @@ class MarketIntel:
     # -------------------------------------------------------------------
     # Orderbook Monitoring (Dexie GET /v1/offers)
     # -------------------------------------------------------------------
+
+    def _read_remaining_dexie_pages(self, url: str, params: Dict, first_page):
+        """Return every offer on one side of the book plus a truncated flag.
+
+        Follows Dexie's later pages while a page reports more offers than it
+        held. A failed later page keeps what was read and stays truncated, so
+        the refresh still succeeds with the first page's data.
+        """
+
+        data = first_page if isinstance(first_page, dict) else {}
+        offers = list(data.get("offers") or [])
+        seen = {str(o.get("id") or "") for o in offers if isinstance(o, dict)}
+        truncated = _dexie_page_truncated(data, offers, self._orderbook_page_size)
+        page = 1
+        while truncated and page < _DEXIE_MAX_ORDERBOOK_PAGES:
+            page += 1
+            try:
+                resp = self._session.get(
+                    url, params={**params, "page": page}, timeout=10
+                )
+                if resp.status_code != 200:
+                    break
+                data = resp.json()
+            except Exception:
+                break
+            page_offers = list((data or {}).get("offers") or [])
+            fresh = [
+                o
+                for o in page_offers
+                if isinstance(o, dict) and str(o.get("id") or "") not in seen
+            ]
+            seen.update(str(o.get("id") or "") for o in fresh)
+            offers.extend(fresh)
+            if not fresh:
+                break
+            try:
+                total = int(data.get("count"))
+            except (TypeError, ValueError):
+                total = None
+            if total is not None:
+                truncated = total > len(offers)
+            else:
+                truncated = _dexie_page_truncated(
+                    data, page_offers, self._orderbook_page_size
+                )
+        return offers, truncated
 
     def refresh_orderbook(self, force: bool = False) -> Dict:
         """Fetch the current Dexie orderbook for our CAT pair.
@@ -219,7 +291,9 @@ class MarketIntel:
 
             # Parse sell side (others selling CAT for XCH)
             data = resp.json()
-            offers = data.get("offers", [])
+            offers, sell_page_truncated = self._read_remaining_dexie_pages(
+                url, params, data
+            )
             for offer in offers:
                 parsed = self._parse_dexie_offer(offer, "sell")
                 if parsed:
@@ -227,7 +301,9 @@ class MarketIntel:
 
             # Parse buy side (others buying CAT with XCH)
             data = buy_resp.json()
-            offers = data.get("offers", [])
+            offers, buy_page_truncated = self._read_remaining_dexie_pages(
+                url, buy_params, data
+            )
             for offer in offers:
                 parsed = self._parse_dexie_offer(offer, "buy")
                 if parsed:
@@ -243,6 +319,8 @@ class MarketIntel:
                 self._orderbook["sell_offers"] = sell_offers
                 self._orderbook["exact_buy_offers"] = list(buy_offers)
                 self._orderbook["exact_sell_offers"] = list(sell_offers)
+                self._orderbook["buy_page_truncated"] = buy_page_truncated
+                self._orderbook["sell_page_truncated"] = sell_page_truncated
                 self._orderbook["last_refresh"] = now
                 self._orderbook["refresh_count"] += 1
 
@@ -885,6 +963,15 @@ class MarketIntel:
             buy_offers = list(self._orderbook.get("buy_offers", []))
             sell_offers = list(self._orderbook.get("sell_offers", []))
             source = str(self._competitors.get("orderbook_source", "") or "")
+            page_size = int(self._orderbook_page_size or 0)
+            buy_truncated = (
+                bool(self._orderbook.get("buy_page_truncated"))
+                or len(buy_offers) >= page_size
+            )
+            sell_truncated = (
+                bool(self._orderbook.get("sell_page_truncated"))
+                or len(sell_offers) >= page_size
+            )
 
         our_buys = [offer for offer in buy_offers if offer.get("is_ours")]
         our_sells = [offer for offer in sell_offers if offer.get("is_ours")]
@@ -900,8 +987,8 @@ class MarketIntel:
             "our_buy_count": len(our_buys),
             "our_sell_count": len(our_sells),
             "page_size": int(self._orderbook_page_size or 0),
-            "buy_truncated": len(buy_offers) >= int(self._orderbook_page_size or 0),
-            "sell_truncated": len(sell_offers) >= int(self._orderbook_page_size or 0),
+            "buy_truncated": buy_truncated,
+            "sell_truncated": sell_truncated,
             "source": source,
             "our_best_bid": str(our_best_bid),
             "our_best_ask": str(our_best_ask),

@@ -2779,6 +2779,44 @@ def test_shutdown_rejection_keeps_native_window_open(page):
     )
 
 
+def test_shutdown_works_before_the_bot_has_been_created(page):
+    """Live 2026-12-29: startup recovery was waiting, so no bot existed."""
+    gui = Path(__file__).resolve().parents[2] / "bot_gui.html"
+    page.goto(gui.as_uri(), wait_until="domcontentloaded")
+    result = page.evaluate(
+        """async () => {
+            const calls = [];
+            const steps = [];
+            let closeCalls = 0;
+            document.getElementById('shutdownCancelOffers').checked = false;
+            addLogEntry = () => {};
+            startupWaitForBackendShutdown = async () => true;
+            closeDesktopWindowAfterShutdown = async () => {
+                closeCalls += 1;
+                return true;
+            };
+            setShutdownStep = (name, status, detail) => steps.push({name, status, detail});
+            apiFetch = async (path) => {
+                calls.push(path);
+                if (path.endsWith('/bot/stop')) {
+                    return new Response(JSON.stringify({
+                        status: 'stopped', bot_created: false
+                    }), {status: 200});
+                }
+                if (path.endsWith('/shutdown')) {
+                    return new Response(JSON.stringify({success: true}), {status: 200});
+                }
+                return new Response(JSON.stringify({error: 'Bot not initialised'}), {status: 500});
+            };
+            await confirmShutdown();
+            return {calls, steps, closeCalls};
+        }"""
+    )
+    assert not any(step["status"] == "error" for step in result["steps"])
+    assert "/api/shutdown" in result["calls"]
+    assert result["closeCalls"] == 1
+
+
 def test_shutdown_health_error_is_not_process_exit(page):
     gui = Path(__file__).resolve().parents[2] / "bot_gui.html"
     page.goto(gui.as_uri(), wait_until="domcontentloaded")

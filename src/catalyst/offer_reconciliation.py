@@ -1161,6 +1161,47 @@ def _validated_cancel_context(context: Any) -> dict[str, Any] | None:
     }
 
 
+def _merged_cancel_returns(
+    offer_inputs: list[tuple],
+    auxiliary_inputs: list[tuple],
+    outputs: list[tuple],
+    *,
+    allow_fee_merge: bool,
+) -> dict[str, tuple[str, int, int | None]]:
+    """Find the one coin per asset that Sage 0.14 returns for a whole batch.
+
+    Sage 0.14 cancels a batch in one spend, so offers of one asset come back as
+    a single coin holding their exact sum (live 2026-12-17, block 9725211).
+    When the fee coins went into that same XCH coin, it holds the sum less the
+    fee.  Returns ``{asset: (coin_id, amount, fee)}`` for assets whose inputs
+    did not come back one by one, with ``fee`` None unless the fee coins were
+    merged in too; anything short of a unique own coin with the
+    right amount is left out and so stays unproven.
+    """
+
+    merged: dict[str, tuple[str, int, int | None]] = {}
+    for asset in {flow[1] for flow in offer_inputs}:
+        amounts = [flow[2] for flow in offer_inputs if flow[1] == asset]
+        returned = [flow for flow in outputs if flow[1] == asset]
+        if not Counter(amounts) - Counter(flow[2] for flow in returned):
+            continue
+        own = [flow for flow in returned if flow[3] == "own"]
+        exact = [flow for flow in own if flow[2] == sum(amounts)]
+        if len(amounts) > 1 and exact:
+            if len(exact) == 1:
+                merged[asset] = (exact[0][0], exact[0][2], None)
+            continue
+        if asset == "xch" and auxiliary_inputs and allow_fee_merge:
+            total = sum(amounts) + sum(flow[2] for flow in auxiliary_inputs)
+            if (
+                len(returned) == 1
+                and len(own) == 1
+                and total - _MAX_CANCEL_FEE_MOJOS <= own[0][2] <= total
+            ):
+                merged[asset] = (own[0][0], own[0][2], total - own[0][2])
+    return merged
+
+
 def _cancel_proof(
     intent: dict[str, Any],
     offers: list[dict[str, Any]],
@@ -1268,7 +1309,15 @@ def _cancel_proof(
         expected_offer_inputs | set(auxiliary)
     ).issubset(spent_by_id):
         return None
-    if unrelated and auxiliary:
+    if (
+        unrelated
+        and auxiliary
+        and any(spent_by_id[coin_id][1] == "xch" for coin_id in unrelated)
+    ):
+        # The reserved fee coins pay the cancel's fee in XCH, so an extra XCH
+        # input could belong to that fee path. A CAT input cannot (live
+        # 2026-12-12 12:47: two MZ sells filled in the same block as a
+        # fee-paying 19-offer cancel), so only those are set aside.
         return None
     for member in members:
         selected = {_hex_id(value) for value in member["selected_coin_ids"]}
@@ -1366,8 +1415,30 @@ def _cancel_proof(
             )
     rebindings: list[dict[str, Any]] = []
     unmatched_xch_inputs: list[tuple[str, tuple[str, str, int, str, str, str]]] = []
+    merged_returns = _merged_cancel_returns(
+        [spent_by_id[coin_id] for coin_id in expected_offer_inputs],
+        [spent_by_id[coin_id] for coin_id in auxiliary],
+        list(available.values()),
+        allow_fee_merge=not unrelated,
+    )
+    # Set only when the reserved fee coins are inside the merged XCH coin.
+    merged_fee = merged_returns.get("xch", ("", 0, None))[2]
+    for return_id, _amount, _fee in merged_returns.values():
+        available.pop(return_id)
     for input_id in sorted(expected_offer_inputs):
         input_flow = spent_by_id[input_id]
+        if input_flow[1] in merged_returns:
+            return_id, amount, _fee = merged_returns[input_flow[1]]
+            rebindings.append(
+                {
+                    "input_coin_id": input_id,
+                    "return_coin_id": return_id,
+                    "asset_id": input_flow[1],
+                    "amount": amount,
+                    "merged": True,
+                }
+            )
+            continue
         candidates = sorted(
             coin_id
             for coin_id, flow in available.items()
@@ -1402,7 +1473,7 @@ def _cancel_proof(
             unmatched_xch_inputs.append((input_id, input_flow))
         else:
             return None
-    fee = 0
+    fee = merged_fee or 0
     unrelated_same_block_spend = bool(unrelated)
     if unmatched_xch_inputs:
         if len(unmatched_xch_inputs) != 1 or auxiliary:
@@ -1438,8 +1509,25 @@ def _cancel_proof(
         # The unrelated spend's own inputs and outputs (fills receive CAT,
         # combines pay fees) are not this cancel's flows; nothing of theirs
         # is balanced against or charged to the cancel.
+        if auxiliary:
+            # The cancel's fee is still exact: exactly one own XCH output
+            # sits just below the reserved fee coins' total, within the fee
+            # bound, and the commit checks it against the journalled fee.
+            auxiliary_in = sum(spent_by_id[coin_id][2] for coin_id in auxiliary)
+            change = [
+                flow
+                for flow in available.values()
+                if flow[1] == "xch"
+                and flow[3] == "own"
+                and auxiliary_in - _MAX_CANCEL_FEE_MOJOS <= flow[2] < auxiliary_in
+            ]
+            if len(change) != 1:
+                return None
+            fee = auxiliary_in - change[0][2]
         remaining_spent = []
         available = {}
+    elif merged_fee is not None:
+        remaining_spent = []
     else:
         remaining_spent = [spent_by_id[coin_id] for coin_id in auxiliary]
     if Counter(
@@ -4189,7 +4277,12 @@ def _derive_sage_bulk_cancel_context(
             for entry in transaction["spent"]
             if (flow := _flow(entry)) is not None
         }
-        if spent_ids != expected_spent_ids:
+        # Sage groups confirmed spends by block height, so an offer filled in
+        # the same block as the cancel adds its own inputs to this record
+        # (live 2026-12-12 12:47: two sells filled alongside a 19-offer
+        # cancel and the pause never cleared). The cancel must spend all of
+        # its coins; ``_cancel_proof`` vets every extra input.
+        if not expected_spent_ids.issubset(spent_ids):
             continue
         transaction_id = _hex_id(transaction.get("transaction_id")) or None
         spend_identity = transaction.get("spend_identity")

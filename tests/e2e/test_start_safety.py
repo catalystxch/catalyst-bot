@@ -71,27 +71,47 @@ def test_start_remains_disabled_while_previous_bot_cycle_is_stopping(page):
     expect(page.locator("#startupReadyCtaBtn")).to_be_disabled()
 
 
-def test_start_safety_failure_explains_reason_and_does_not_dispatch(page):
-    _ready_setup(page)
+@pytest.mark.parametrize("mode", ["blocked", "stale"])
+def test_start_safety_failure_explains_reason_and_does_not_dispatch(page, mode):
+    """Start re-reads /status first; a blocked answer must stop it and say why."""
+    _ready_setup(page, mode)
     result = page.evaluate(
         """async () => {
-            let dispatched = 0;
+            const requests = [];
             checkForResume = async () => false;
-            apiFetch = async () => {
-                dispatched++;
-                return new Response(JSON.stringify({success: false,
-                    error: 'mutation_gate_blocked', reason: 'COIN_PREP_EFFECT_UNKNOWN'}));
+            apiFetch = async (url, options = {}) => {
+                requests.push({url: String(url), method: options.method || 'GET'});
+                // Mirror a real /status reply: every successful branch sends
+                // stats, numeric pricing and offers. Omitting them makes the
+                // status render throw, and the GUI then discards the reply
+                // (and its reason) as an unverified safety state.
+                return new Response(JSON.stringify({
+                    running: false,
+                    runtime_safety: {allowed: false,
+                        reason_code: 'COIN_PREP_EFFECT_UNKNOWN'},
+                    stats: {loop_count: 0, uptime_seconds: 0, last_loop_time: 0,
+                        total_fills: 0, errors: 0},
+                    balances: {xch: {spendable: 0, total: 0},
+                        cat: {spendable: 0, total: 0}},
+                    pricing: {bid: 0, mid: 0, ask: 0},
+                    offers: {buy: [], sell: [], history: []},
+                    chia_health: {wallet_reachable: true, wallet_synced: true},
+                }));
             };
             await startBot();
-            return {dispatched, message: formatError({error:'mutation_gate_blocked',
+            return {requests, message: formatError({error:'mutation_gate_blocked',
                 reason: 'COIN_PREP_EFFECT_UNKNOWN'})};
         }"""
     )
-    assert result["dispatched"] == 0
+    requests = result["requests"]
+    assert any(request["url"].endswith("/status") for request in requests)
+    assert [r for r in requests if "/bot/start" in r["url"]] == []
+    assert [r for r in requests if r["method"] != "GET"] == []
     assert "COIN_PREP_EFFECT_UNKNOWN" in result["message"]
     expect(page.locator("#startupStepStart")).to_contain_text(
         "COIN_PREP_EFFECT_UNKNOWN"
     )
+    expect(page.locator("#startupReadyCtaBtn")).to_be_disabled()
 
 
 @pytest.mark.parametrize("failure", ["nonfresh", "network"])
@@ -381,6 +401,50 @@ def test_coin_prep_pool_rejects_verified_zero_balance(page):
     assert result["impossible"] is True
     assert result["valid"] is False
     assert "available after reserve" in result["warning"]
+
+
+@pytest.mark.parametrize("cat_reserve", [0, 50])
+@pytest.mark.parametrize("stale", [True, False])
+def test_an_out_of_date_sell_price_does_not_lock_save(page, stale, cat_reserve):
+    """After a restart the sell price is a guess, so it cannot prove a shortfall."""
+    _ready_setup(page, "allowed")
+    result = page.evaluate(
+        """({stale, catReserve}) => {
+            _pairDataReadyAssetId = currentCAT.asset_id;
+            _catSwitchTargetAssetId = '';
+            window._smartMidPrice = 0;
+            bot_state.balances = mergeVerifiedWalletBalances({
+                xch: {total: 10, confirmed: 10, spendable: 10},
+                cat: {total: 100, confirmed: 100, spendable: 100},
+            }, currentCAT.asset_id);
+            bot_state.pricing = {mid: 0.01, sell_price_stale: stale};
+            document.getElementById('configTradeXch').value = '1';
+            document.getElementById('configMaxBuy').value = '1';
+            document.getElementById('configMaxSell').value = '2';
+            document.getElementById('configTierEnabled').checked = false;
+            document.getElementById('configCoinPrepHeadroomPct').value = '10';
+            document.getElementById('configXchReserve').value = '0';
+            document.getElementById('configCatReserve').value = String(catReserve);
+            document.getElementById('configTransactionFeeEnabled').checked = false;
+            const sniper = document.getElementById('configSniperEnabled');
+            if (sniper) sniper.checked = false;
+            updateCoinPrepPreview();
+            checkReserveWarnings();
+            const at = id => document.getElementById(id);
+            return {
+                valid: validateSettingsForm(),
+                sell: at('maxSellWarning').textContent,
+                reserve: at('catReserveWarning').textContent,
+                prep: at('coinPrepWarning').textContent,
+            };
+        }""",
+        {"stale": stale, "catReserve": cat_reserve},
+    )
+    text = result["sell"] + result["reserve"] + result["prep"]
+    assert result["valid"] is stale
+    assert ("press Smart Settings" in result["reserve"]) is stale
+    assert ("press Smart Settings" in result["sell"]) is stale
+    assert ("Insufficient" in text or "impossible" in text) is not stale
 
 
 def test_save_recomputes_coin_prep_gate_before_cancelling_debounce(page):

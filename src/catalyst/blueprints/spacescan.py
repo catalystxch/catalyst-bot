@@ -14,6 +14,7 @@ from flask import Blueprint, jsonify, request
 import api_server
 from config import cfg
 from database import log_event
+from spacescan import spacescan_user_agent
 
 
 bp = Blueprint("spacescan", __name__)
@@ -121,7 +122,11 @@ def api_spacescan_setup():
 
             test_resp = _req.get(
                 f"https://pro-api.spacescan.io/address/xch-balance/{_NULL_XCH_ADDRESS}",
-                headers={"Accept": "application/json", "x-api-key": api_key},
+                headers={
+                    "Accept": "application/json",
+                    "User-Agent": spacescan_user_agent(),
+                    "x-api-key": api_key,
+                },
                 timeout=10,
             )
             validation_log_data = _spacescan_validation_log_data(test_resp, api_key)

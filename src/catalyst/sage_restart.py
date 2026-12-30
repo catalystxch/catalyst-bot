@@ -665,7 +665,7 @@ def _restart_locked(
     if str(identity.get("fingerprint") or "") != fingerprint:
         _set_status("logging_in")
         _set_startup_phase("starting")
-        if not sage_node._log_in_fingerprint(fingerprint):
+        if not sage_node._log_in_fingerprint(fingerprint, wait_for_safety=False):
             # Sage is up but on the wrong key: ask for the wallet again rather
             # than claim "ready" (mid-session recovery would adopt that key).
             _finish_startup_phase("waiting_fingerprint")

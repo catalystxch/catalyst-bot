@@ -302,6 +302,47 @@ class TestCheckResume(_FlaskBase):
         self.assertIn("buy_count", body)
         self.assertIn("sell_count", body)
 
+    def _saved_settings_with_pending(self, pending):
+        fake_offer = {"trade_id": "abc", "status": "PENDING_ACCEPT"}
+        cfg = api_server.cfg
+        with (
+            patch("chia_node.is_startup_authorised", return_value=True),
+            patch("wallet.get_all_offers", return_value=[fake_offer]),
+            patch(
+                "wallet.classify_offers_from_list", return_value=([fake_offer], [], [])
+            ),
+            patch("api_server.get_connection", return_value=MagicMock()),
+            patch("database.get_connection", return_value=MagicMock()),
+            patch("database.get_open_offers", return_value=[]),
+            patch.object(api_server, "bot", None),
+            patch.object(api_server, "_fresh_start_is_set", return_value=False),
+            patch.object(cfg, "MAX_ACTIVE_BUY_OFFERS", 40),
+            patch.object(cfg, "MAX_ACTIVE_SELL_OFFERS", 40),
+            patch.object(cfg, "pending_restart_values", return_value=pending),
+        ):
+            resp = self._get("/api/check-resume", environ_base=self._LOOPBACK)
+        return resp.get_json()["saved_settings"]
+
+    def test_resume_shows_limits_saved_while_the_bot_was_running(self):
+        """The next start uses the saved limits, so the pop-up must show them."""
+        saved = self._saved_settings_with_pending(
+            {
+                "MAX_ACTIVE_BUY": "50",
+                "MAX_ACTIVE_SELL": "51",
+                "DEFAULT_TRADE_XCH": "0.75",
+                "SPREAD_BPS": "900",
+            }
+        )
+        self.assertEqual(saved["max_buy"], 50)
+        self.assertEqual(saved["max_sell"], 51)
+        self.assertEqual(saved["trade_xch"], "0.75")
+        self.assertEqual(saved["spread_bps"], 900.0)
+
+    def test_resume_keeps_running_limits_when_a_pending_value_is_unreadable(self):
+        saved = self._saved_settings_with_pending({"MAX_ACTIVE_BUY": "lots"})
+        self.assertEqual(saved["max_buy"], 40)
+        self.assertEqual(saved["max_sell"], 40)
+
     def test_open_offers_refreshes_offer_manager_snapshot_for_status_ui(self):
         """Resume detection and the stopped status UI must share one live book."""
         fake_buy = {"trade_id": "live-buy", "status": "active", "side": "buy"}

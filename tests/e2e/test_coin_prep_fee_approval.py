@@ -362,6 +362,48 @@ def test_unavailable_fee_quote_blocks_approval_and_launch(page):
     expect(page.locator("#cpConfirmBtn")).to_be_disabled()
 
 
+def test_missing_price_explains_how_to_unblock_the_review(page):
+    _open_gui(page)
+    page.evaluate("showCoinPrepFeeUnavailable('FEE_PREP_PRICE_UNAVAILABLE')")
+    status = page.locator("#cpFeeStatus")
+    expect(status).to_contain_text("FEE_PREP_PRICE_UNAVAILABLE")
+    expect(status).to_contain_text("no live two-sided price")
+    expect(status).to_contain_text("Run Smart Settings again")
+    expect(page.locator("#cpConfirmBtn")).to_be_disabled()
+
+
+def test_saved_sizing_price_is_disclosed_with_its_save_time(page):
+    _open_gui(page)
+    text = page.evaluate(
+        """preview => {
+            const saved = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+            renderCoinPrepFeePreview({...preview, sizing_price: {
+                source: 'saved', price_xch: '0.00006093', saved_at: saved}});
+            return document.getElementById('cpFeeSizingPrice').textContent;
+        }""",
+        _preview(),
+    )
+    assert "saved price of 0.00006093 XCH" in text
+    assert "saved 5 minutes ago" in text
+    assert "price itself may be older" in text
+
+    page.evaluate("showCoinPrepFeeUnavailable('FEE_ESTIMATE_UNAVAILABLE')")
+    expect(page.locator("#cpFeeSizingPrice")).to_have_text("")
+
+
+def test_live_sizing_price_shows_no_saved_price_notice(page):
+    _open_gui(page)
+    text = page.evaluate(
+        """preview => {
+            renderCoinPrepFeePreview({...preview, sizing_price: {
+                source: 'live', price_xch: '0.01', saved_at: null}});
+            return document.getElementById('cpFeeSizingPrice').textContent;
+        }""",
+        _preview(),
+    )
+    assert text == ""
+
+
 def test_provider_outage_discloses_sources_and_reasons_without_enabling_approval(page):
     _open_gui(page)
     unavailable = {
@@ -563,11 +605,85 @@ def test_quote_expiring_during_history_choice_does_not_record_approval(page):
         }""",
         preview,
     )
-    assert result["calls"] == ["/api/coin-prep/fee-preview"]
+    # The expired estimate is refreshed for review, never approved.
+    assert result["calls"] == [
+        "/api/coin-prep/fee-preview",
+        "/api/coin-prep/fee-preview",
+    ]
     assert result["disabled"] is True
     # Nothing started: the button must not keep saying "Starting..." (live
     # 2026-11-28 06:39 it stayed stuck there after the refusal).
     assert "Starting" not in result["label"]
+
+
+def test_expiry_during_history_choice_refreshes_and_keeps_the_choice(page):
+    """Live 2026-12-04: Coin Prep was refused three times because the estimate
+    expired while the history question was open. The fresh estimate must be
+    shown for review, and approving it must not ask the question again."""
+    _open_gui(page)
+    preview = _preview()
+    result = page.evaluate(
+        """async preview => {
+            const originalDateNow = Date.now;
+            const now = Math.floor(Date.now() / 1000);
+            let clock = now;
+            Date.now = () => clock * 1000;
+            let previews = 0;
+            window.__feeCalls = [];
+            window.__historyAsked = 0;
+            window.apiFetch = async (path, options = {}) => {
+                const url = String(path);
+                window.__feeCalls.push(url);
+                if (url.includes('/coin-prep/fee-preview')) {
+                    previews += 1;
+                    return new Response(JSON.stringify({
+                        ...preview,
+                        preview_id: String(previews).repeat(64).slice(0, 64),
+                        observed_at: clock,
+                        expires_at: clock + 60,
+                    }), {status: 200});
+                }
+                if (url.includes('/coin-prep/fee-approval')) {
+                    window.__approvedPreview = JSON.parse(options.body).preview_id;
+                    throw new Error('stop after approval');
+                }
+                throw new Error(`Unexpected call: ${url}`);
+            };
+            window.askPrepHistoryChoice = async () => {
+                window.__historyAsked += 1;
+                clock += 75;  // the question outlasts the estimate
+                return {action: 'proceed', resets: {pnl: false, offers: false, counters: false}};
+            };
+            try {
+                await refreshCoinPrepFeePreview({coin_multiplier: '1'});
+                await startCoinPrepFromModal();
+                const afterExpiry = {
+                    calls: [...window.__feeCalls],
+                    enabled: !document.getElementById('cpConfirmBtn').disabled,
+                    status: document.getElementById('cpFeeStatus').textContent,
+                };
+                await startCoinPrepFromModal();
+                return {afterExpiry, calls: window.__feeCalls,
+                        historyAsked: window.__historyAsked,
+                        approvedPreview: window.__approvedPreview,
+                        rememberedAfterLaunch: _coinPrepHistoryChoice};
+            } finally {
+                Date.now = originalDateNow;
+            }
+        }""",
+        preview,
+    )
+    assert result["afterExpiry"]["calls"] == [
+        "/api/coin-prep/fee-preview",
+        "/api/coin-prep/fee-preview",
+    ]
+    assert result["afterExpiry"]["enabled"] is True
+    assert "history choice is kept" in result["afterExpiry"]["status"]
+    assert result["calls"][-1] == "/api/coin-prep/fee-approval"
+    assert result["historyAsked"] == 1
+    assert result["approvedPreview"] == "2" * 64
+    # The failed launch consumed the choice; a retry asks again.
+    assert result["rememberedAfterLaunch"] is None
 
 
 def test_fee_endpoints_have_native_desktop_bridge_equivalence(page):
@@ -1511,3 +1627,91 @@ def test_saving_with_live_offers_does_not_open_coin_prep(page):
     )
     assert result["loading"] == 0
     assert result["check"] == 0
+
+
+_STOPPED_SAVE_SCRIPT = """async resume => {
+    bot_state = {running: false, offers: {}};
+    const calls = {check: 0, resume: 0};
+    window.showCoinPrepConfirmLoading = () => {};
+    window.dismissCoinPrepConfirmLoading = () => {};
+    window.checkIfCoinPrepNeeded = () => { calls.check += 1; };
+    window.showStyledConfirm = async () => true;
+    window.apiFetch = async (path) => {
+        const p = String(path);
+        if (p.endsWith('/settings/validate')) {
+            return new Response(JSON.stringify({valid: true, errors: [], warnings: []}), {status: 200});
+        }
+        if (p.endsWith('/check-resume')) {
+            calls.resume += 1;
+            return new Response(JSON.stringify(resume), {status: 200});
+        }
+        if (p.endsWith('/config')) {
+            return new Response(JSON.stringify({success: true}), {status: 200});
+        }
+        return new Response(JSON.stringify({}), {status: 200});
+    };
+    try { await saveConfig(); } catch (e) { calls.error = String(e); }
+    calls.status = coinPrepStatus;
+    return calls;
+}"""
+
+
+def test_stopped_save_with_open_wallet_offers_does_not_open_coin_prep(page):
+    # Live 2026-12-10: a stopped bot's state carries no offer lists, so a
+    # settings save with 261 open offers opened a full re-split whose fee
+    # estimate failed with FEE_PREP_PRINCIPAL_UNFUNDED (coins were locked).
+    _open_gui(page)
+    result = page.evaluate(
+        _STOPPED_SAVE_SCRIPT,
+        {"can_resume": True, "buy_count": 141, "sell_count": 120},
+    )
+    assert "error" not in result
+    assert result["resume"] == 1
+    assert result["check"] == 0
+    assert result["status"] == "skipped-safe"
+    assert page.evaluate("hasResumedLiveBook()") is True
+
+
+def test_stopped_save_without_open_offers_still_checks_coin_prep(page):
+    _open_gui(page)
+    result = page.evaluate(
+        _STOPPED_SAVE_SCRIPT,
+        {"can_resume": False, "buy_count": 0, "sell_count": 0, "reason": "no offers"},
+    )
+    assert "error" not in result
+    assert result["check"] == 1
+
+
+def test_skip_with_stopped_bot_and_open_wallet_offers_is_safe(page):
+    _open_gui(page)
+    result = page.evaluate(
+        """async () => {
+            bot_state = {running: false, offers: {}};
+            window.apiFetch = async path => {
+                if (!String(path).endsWith('/check-resume')) throw new Error(`Unexpected request: ${path}`);
+                return new Response(JSON.stringify({can_resume: true, buy_count: 141, sell_count: 120}), {status: 200});
+            };
+            await handleSkipCoinPrep();
+            return {
+                status: coinPrepStatus,
+                warning: document.getElementById('skipCoinPrepModal').classList.contains('active'),
+            };
+        }"""
+    )
+    assert result == {"status": "skipped-safe", "warning": False}
+
+
+def test_unfunded_principal_explains_locked_coins(page):
+    _open_gui(page)
+    page.evaluate(
+        """() => {
+            document.getElementById('cpConfirmBtn').textContent = 'Estimating network fees…';
+            showCoinPrepFeeUnavailable('FEE_PREP_PRINCIPAL_UNFUNDED', [], '');
+        }"""
+    )
+    status = page.locator("#cpFeeStatus")
+    expect(status).to_contain_text("FEE_PREP_PRINCIPAL_UNFUNDED")
+    expect(status).to_contain_text("locked in open offers")
+    expect(status).not_to_contain_text("fee provider are ready")
+    expect(page.locator("#cpConfirmBtn")).to_be_disabled()
+    expect(page.locator("#cpConfirmBtn")).not_to_contain_text("Estimating")

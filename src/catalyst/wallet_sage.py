@@ -36,8 +36,11 @@ from decimal import Decimal, ROUND_DOWN
 from tx_fees import get_effective_transaction_fee_mojos
 from config import cfg
 import mutation_gate
+import sage_cancel_contract
 from cancel_outcomes import (
     CANCEL_FAILED,
+    CANCEL_SUBMITTED_UNCONFIRMED,
+    CANCEL_UNKNOWN,
     cancellation_result,
     normalize_cancel_response,
     validate_cancel_result,
@@ -1151,6 +1154,7 @@ session = None
 _TLS_VERIFY = False
 
 # --- Direct HTTPS connection (bypasses requests/urllib3 SSL quirks) ---
+import selectors
 import ssl
 import http.client
 import json as _json
@@ -1432,6 +1436,23 @@ def reload_connection_settings() -> None:
     _init_last_attempt = 0.0
 
 
+def _sage_socket_dropped(sock) -> bool:
+    """Has Sage closed this idle connection?
+
+    Nothing is owed to us between requests, so a readable idle socket means
+    the other end closed it. Wallet actions are never replayed, so sending one
+    on a dead connection would fail it even though Sage is running.
+    """
+    if not callable(getattr(sock, "fileno", None)):
+        return False
+    try:
+        with selectors.DefaultSelector() as selector:
+            selector.register(sock, selectors.EVENT_READ)
+            return bool(selector.select(timeout=0))
+    except (OSError, ValueError):
+        return True
+
+
 def _get_sage_connection(timeout: int = 10):
     """Get or create a thread-local HTTPS connection to Sage.
 
@@ -1443,8 +1464,10 @@ def _get_sage_connection(timeout: int = 10):
         try:
             sock = getattr(conn, "sock", None)
             if sock is not None:
-                conn.timeout = timeout
-                return conn
+                if not _sage_socket_dropped(sock):
+                    conn.timeout = timeout
+                    return conn
+                conn.close()
         except Exception:
             pass
 
@@ -1487,6 +1510,8 @@ _RETRYABLE_SAGE_READ_ENDPOINTS = frozenset(
         "get_derivations",
         "get_key",
         "get_keys",
+        "get_wallet",
+        "get_wallets",
         "get_offer",
         "get_offers",
         "get_peers",
@@ -1831,6 +1856,47 @@ def full_node_rpc(endpoint: str, payload: dict, timeout: int = 5):
 # ==================== KEY / FINGERPRINT MANAGEMENT ====================
 
 
+# Sage 0.14 split keys from wallets. ``get_key`` then needs a fingerprint and
+# returns only {fingerprint, kind, public_key, has_secrets}; the active wallet's
+# name, kind and network come from ``get_wallet``.  ``None`` means not yet known,
+# True means the 0.14 shape answered last, False means the 0.13 shape did.
+_sage_wallet_api_v014: Optional[bool] = None
+
+
+def _reset_sage_wallet_api_cache() -> None:
+    global _sage_wallet_api_v014
+    _sage_wallet_api_v014 = None
+
+
+def _sage_wallet_kind(kind) -> Optional[str]:
+    """Return a 0.13/0.14 wallet kind as a plain string ("bls", "watch")."""
+    if type(kind) is str:
+        return kind
+    if type(kind) is dict and len(kind) == 1:
+        (name,) = kind.keys()
+        if type(name) is str:
+            return name
+    return None
+
+
+def _sage_wallet_record(wallet: dict, key: Optional[dict]) -> dict:
+    """Merge a 0.14 WalletInfo with its KeyInfo into the 0.13 key shape."""
+    kind = _sage_wallet_kind(wallet.get("kind"))
+    has_secrets = key.get("has_secrets") if isinstance(key, dict) else None
+    if kind != "bls":
+        # Watch wallets can't sign, whatever a keychain record says.
+        has_secrets = False
+    return {
+        "name": wallet.get("name"),
+        "fingerprint": wallet.get("fingerprint"),
+        "public_key": key.get("public_key") if isinstance(key, dict) else None,
+        "kind": kind,
+        "has_secrets": has_secrets,
+        "network_id": wallet.get("network_id"),
+        "emoji": wallet.get("emoji"),
+    }
+
+
 def get_sage_keys() -> list:
     """Get all available keys/fingerprints from Sage wallet.
 
@@ -1840,10 +1906,28 @@ def get_sage_keys() -> list:
     """
     try:
         result = rpc("get_keys", {}, timeout=10)
-        if result and isinstance(result, dict):
-            return result.get("keys", [])
-        elif result and isinstance(result, list):
-            return result
+        keys = []
+        if _rpc_succeeded(result):
+            keys = result.get("keys", [])
+        elif isinstance(result, list):
+            keys = result
+        if not isinstance(keys, list):
+            keys = []
+        # 0.13 key records carry the wallet's name; 0.14 ones don't.
+        if keys and all(isinstance(k, dict) and "name" in k for k in keys):
+            return keys
+        wallets_result = rpc("get_wallets", {}, timeout=10)
+        if not _rpc_succeeded(wallets_result):
+            return keys
+        wallets = wallets_result.get("wallets")
+        if not isinstance(wallets, list):
+            return keys
+        by_fingerprint = {k.get("fingerprint"): k for k in keys if isinstance(k, dict)}
+        return [
+            _sage_wallet_record(w, by_fingerprint.get(w.get("fingerprint")))
+            for w in wallets
+            if isinstance(w, dict)
+        ]
     except Exception as e:
         _console(f"  [Sage] get_sage_keys error: {e}")
     return []
@@ -1858,14 +1942,51 @@ def get_current_key() -> dict:
     return _get_current_key_read_only()
 
 
+def _read_active_key_v013() -> tuple[bool, Optional[dict]]:
+    result = rpc("get_key", {}, timeout=5)
+    if _rpc_succeeded(result) and "key" in result:
+        key = result.get("key")
+        return True, key if isinstance(key, dict) else None
+    return False, None
+
+
+def _read_active_key_v014() -> tuple[bool, Optional[dict]]:
+    result = rpc("get_wallet", {}, timeout=5)
+    if not _rpc_succeeded(result) or "wallet" not in result:
+        return False, None
+    wallet = result.get("wallet")
+    if not isinstance(wallet, dict):
+        return True, None
+    key = None
+    fingerprint = wallet.get("fingerprint")
+    if _sage_wallet_kind(wallet.get("kind")) == "bls" and type(fingerprint) is int:
+        key_result = rpc("get_key", {"fingerprint": fingerprint}, timeout=5)
+        if not _rpc_succeeded(key_result) or not isinstance(
+            key_result.get("key"), dict
+        ):
+            # Without the key record, signing capability is unknown.
+            return True, None
+        key = key_result["key"]
+    return True, _sage_wallet_record(wallet, key)
+
+
 def _get_current_key_read_only() -> Optional[dict]:
     """Read Sage's active key without triggering session initialization."""
-    try:
-        result = rpc("get_key", {}, timeout=5)
-        if _rpc_succeeded(result) and isinstance(result.get("key"), dict):
-            return result["key"]
-    except Exception:
-        pass
+    global _sage_wallet_api_v014
+    # 0.14 is the minimum CATalyst starts with, so ask its way first and fall
+    # back to the 0.13 shape only once 0.13 has answered.
+    readers = [(True, _read_active_key_v014), (False, _read_active_key_v013)]
+    if _sage_wallet_api_v014 is False:
+        readers.reverse()
+    for is_v014, reader in readers:
+        try:
+            answered, key = reader()
+        except Exception:
+            # One shape failing must not hide the other.
+            continue
+        if answered:
+            _sage_wallet_api_v014 = is_v014
+            return key
     return None
 
 
@@ -3393,6 +3514,32 @@ def _unsigned_bundle_execution(result: Dict):
         return ("invalid", None)
 
 
+def cancel_transaction_expires_at(result: Any) -> Optional[int]:
+    """Earliest ASSERT_BEFORE_SECONDS_ABSOLUTE in an executed bundle, or None.
+
+    Sage 0.14 adds ``now + 3600`` (user-configurable, 0 = off) to every
+    non-offer transaction it builds, including offer cancels.  Past that
+    bound the cancel can never confirm and Sage drops it.  Read-only: the
+    bundle is executed, never signed or submitted.
+    """
+    try:
+        execution = _unsigned_bundle_conditions(result)
+        if execution is None:
+            return None
+        _spends, conditions = execution
+        bounds = [getattr(conditions, "before_seconds_absolute", None)]
+        if bounds[0] is None:
+            bounds = [
+                getattr(spend, "before_seconds_absolute", None)
+                for spend in getattr(conditions, "spends", None) or ()
+            ]
+        values = [int(bound) for bound in bounds if bound is not None]
+        values = [value for value in values if value > 0]
+        return min(values) if values else None
+    except Exception:
+        return None
+
+
 def estimate_unsigned_transaction_cost(result: Dict) -> Optional[int]:
     """Return executable cost only; this alone does not prove effect identity."""
     execution = _unsigned_bundle_conditions(result)
@@ -4898,12 +5045,28 @@ def create_offer(
     return result
 
 
+def _single_cancel_fee_is_plausible(result: Any, floor: int, rate: int) -> bool:
+    """Bound the fee Sage chose by twice CATalyst's own cost estimate."""
+    try:
+        summary = result["summary"]
+        ceiling = (
+            2
+            * rate
+            * sage_cancel_contract.estimated_cancel_cost(len(summary["inputs"]))
+        )
+        return floor <= _exact_summary_mojos(summary["fee"]) <= max(floor, ceiling)
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
 def cancel_offer(
     trade_id: str,
     secure: bool = True,
     timeout: int = 60,
     fee_mojos: Optional[int] = None,
     *,
+    fee_coin_id: Optional[str] = None,
+    fee_per_cost: Optional[int] = None,
     _identity_recheck=None,
 ):
     """Cancel an offer via Sage.
@@ -4911,9 +5074,10 @@ def cancel_offer(
     Sage's cancel_offer takes offer_id and optional fee.
     The 'secure' flag maps to whether we pay a fee for on-chain cancel.
 
-    NOTE: This single-offer compatibility endpoint does not accept coin_ids, so
-    any fee coin is auto-selected by Sage. Multi-offer cancellation uses Sage's
-    native ``cancel_offers`` endpoint below with an explicitly planned fee coin.
+    ``fee_coin_id`` (spent first for the fee) and ``fee_per_cost`` (mojos per
+    cost; Sage raises ``fee`` until it covers the real cost) need Sage 0.14;
+    0.13 ignores both and picks the fee coin itself. If Sage refuses them, or
+    picks an implausible fee, the cancel is rebuilt without them.
     The make_offer coin_ids parameter selects the offered tier coin; it is not
     a dedicated transaction-fee coin.
 
@@ -4949,14 +5113,44 @@ def cancel_offer(
     # on failure (rpc() swallows the error details)
     if _identity_recheck is not None:
         _identity_recheck("cancel_offer")
-    try:
-        result = _sage_post(
+    fee_options: Dict[str, Any] = {}
+    if resolved_fee > 0:
+        if fee_coin_id:
+            fee_options["coin_ids"] = [_canonical_hex(fee_coin_id)]
+        if fee_per_cost:
+            fee_options["fee_per_cost"] = int(fee_per_cost)
+
+    def _build(request):
+        return _sage_post(
             "cancel_offer",
-            payload,
+            request,
             timeout=timeout,
             retry_transport_error=False,
             _identity_recheck=_identity_recheck,
         )
+
+    try:
+        result = None
+        if fee_options:
+            # Nothing is signed or submitted yet, so rebuilding is free.
+            try:
+                result = _build({**payload, **fee_options})
+            except (SageHTTPError, SageOperationalError):
+                result = None
+            if not _single_cancel_fee_is_plausible(
+                result, resolved_fee, int(fee_per_cost or 1)
+            ):
+                from super_log import slog
+
+                slog(
+                    "WALLET",
+                    "Cost-priced cancel not usable; using the plain fee",
+                    {"offer_id": payload["offer_id"], "fee_mojos": resolved_fee},
+                    level="warn",
+                )
+                result = None
+        if result is None:
+            result = _build(payload)
         result = _submit_coin_spends_if_needed(
             result,
             "cancel_offer",
@@ -4964,7 +5158,17 @@ def cancel_offer(
             _track_pending_identity=True,
         )
 
-        return normalize_cancel_response(result, method="single_rpc")
+        normalized = normalize_cancel_response(result, method="single_rpc")
+        if normalized.get("outcome") in {
+            CANCEL_SUBMITTED_UNCONFIRMED,
+            CANCEL_UNKNOWN,
+        }:
+            expires_at = cancel_transaction_expires_at(result)
+            if expires_at is not None:
+                # Not part of the canonical result: OfferManager strips it
+                # and journals it as the cancel's transaction_expires_at.
+                normalized["_catalyst_transaction_expires_at"] = expires_at
+        return normalized
 
     except mutation_gate.MutationBlocked:
         raise
@@ -5834,6 +6038,90 @@ def _validate_cancel_unsigned_component(result, expected_fee, expected_root_ids=
     return result
 
 
+def _cancel_returns_are_merged(result, offer_count: int) -> bool:
+    """Did this unsigned batch give back fewer coins than it has offers?"""
+
+    inputs = result["summary"]["inputs"]
+    spent = {_canonical_hex(item.get("coin_id")) for item in inputs}
+    returned = {
+        _canonical_hex(output.get("coin_id"))
+        for item in inputs
+        for output in item.get("outputs") or ()
+    } - spent
+    return 0 < len(returned) < offer_count
+
+
+def _separate_cancel_returns(
+    result, trade_ids: list, source_coin_ids: Optional[list], *, _identity_recheck=None
+):
+    """Rebuild a fee-free cancel batch so that each offer's coin returns alone.
+
+    Sage 0.14 spends a whole batch at once and returns one coin per asset,
+    which would glue the ladder's ready-made coins together on every bulk
+    cancel (live 2026-12-17).  Building each offer's cancel and joining them is
+    still one atomic transaction.  ``result`` is returned unchanged when its
+    coins are separate already, or when the split cannot be built: taking the
+    offers down matters more than the coin sizes.
+    """
+
+    if (
+        not source_coin_ids
+        or len(trade_ids) < 2
+        or type(result) is not dict
+        or result.get("success") is False
+        or result.get("error")
+        or not result.get("coin_spends")
+        or not _cancel_returns_are_merged(result, len(trade_ids))
+    ):
+        return result
+    inputs: list = []
+    coin_spends: list = []
+    failure = None
+    try:
+        for trade_id, source_coin_id in zip(trade_ids, source_coin_ids):
+            single = _validate_cancel_unsigned_component(
+                _sage_post(
+                    "cancel_offers",
+                    {"offer_ids": [trade_id], "fee": "0", "auto_submit": False},
+                    timeout=60,
+                    retry_transport_error=False,
+                    _identity_recheck=_identity_recheck,
+                ),
+                0,
+                [source_coin_id],
+            )
+            if (
+                type(single) is not dict
+                or single.get("success") is False
+                or single.get("error")
+                or not single.get("coin_spends")
+            ):
+                failure = "REJECTED"
+                break
+            inputs.extend(single["summary"]["inputs"])
+            coin_spends.extend(single["coin_spends"])
+    except (SageHTTPError, SageOperationalError, ConnectionError) as exc:
+        failure = getattr(exc, "error_code", None) or type(exc).__name__
+    if failure is None:
+        separate = _validate_cancel_unsigned_component(
+            {"summary": {"fee": 0, "inputs": inputs}, "coin_spends": coin_spends},
+            0,
+            source_coin_ids,
+        )
+        if separate.get("success") is not False:
+            return separate
+        failure = "REJECTED"
+    from super_log import slog
+
+    slog(
+        "WALLET",
+        "Bulk cancel returns one merged coin; its offers could not be split",
+        {"offers": len(trade_ids), "reason": failure},
+        level="warn",
+    )
+    return result
+
+
 def build_cancel_offers_batch_unsigned(
     trade_ids: list,
     *,
@@ -5880,6 +6168,12 @@ def build_cancel_offers_batch_unsigned(
     )
     cancel_result = _validate_cancel_unsigned_component(
         cancel_result, 0, normalized_source_ids
+    )
+    cancel_result = _separate_cancel_returns(
+        cancel_result,
+        unique_trade_ids,
+        normalized_source_ids,
+        _identity_recheck=_identity_recheck,
     )
     if not (
         type(cancel_result) is dict
@@ -5999,6 +6293,20 @@ def cancel_offers_batch(
         except (TypeError, ValueError):
             typed = normalize_cancel_response(result, method="bulk_rpc")
         return {trade_id: dict(typed) for trade_id in unique_trade_ids}
+
+    def _submitted_members(result):
+        members = _for_every_member(
+            normalize_cancel_response(result, method="bulk_rpc")
+        )
+        expires_at = cancel_transaction_expires_at(result)
+        if expires_at is not None and members[unique_trade_ids[0]]["outcome"] in {
+            CANCEL_SUBMITTED_UNCONFIRMED,
+            CANCEL_UNKNOWN,
+        }:
+            # One bound for the one shared transaction. OfferManager strips
+            # it and journals it on every member.
+            members["_catalyst_transaction_expires_at"] = expires_at
+        return members
 
     def _unsigned_refusal():
         return {
@@ -6146,9 +6454,7 @@ def cancel_offers_batch(
                 _identity_recheck=_identity_recheck,
                 _track_pending_identity=True,
             )
-            return _for_every_member(
-                normalize_cancel_response(result, method="bulk_rpc")
-            )
+            return _submitted_members(result)
         result = _sage_post(
             "cancel_offers",
             payload,
@@ -6161,6 +6467,13 @@ def cancel_offers_batch(
             0 if composite_fee else resolved_fee,
             normalized_source_ids,
         )
+        if composite_fee or resolved_fee == 0:
+            result = _separate_cancel_returns(
+                result,
+                unique_trade_ids,
+                normalized_source_ids,
+                _identity_recheck=_identity_recheck,
+            )
         if composite_fee and not (
             type(result) is dict
             and result.get("success") is not False
@@ -6217,7 +6530,7 @@ def cancel_offers_batch(
             _identity_recheck=_identity_recheck,
             _track_pending_identity=True,
         )
-        return _for_every_member(normalize_cancel_response(result, method="bulk_rpc"))
+        return _submitted_members(result)
     except mutation_gate.MutationBlocked:
         raise
     except SageHTTPError as exc:

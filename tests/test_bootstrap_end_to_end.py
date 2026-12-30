@@ -387,6 +387,7 @@ def test_bootstrap_coin_prep_uses_exact_campaign_outputs_including_single_coins(
     assert tier_requires_split(2) is True
 
     precision_worker = object.__new__(CoinPrepWorker)
+    precision_worker.coin_prep_headroom_pct = Decimal("0")
     precision_worker.coin_prep_headroom_multiplier = Decimal("1")
     prepared_xch = {
         tier: precision_worker._apply_prep_headroom_xch(amount)
@@ -1141,7 +1142,7 @@ def test_live_bot_routes_bootstrap_before_follow_creation_and_requote():
     assert loop._create_offers_if_needed(Decimal("1"), 0, 0) is routed
 
     create_source = inspect.getsource(bot_loop.BotLoop._create_offers_if_needed)
-    requote_source = inspect.getsource(bot_loop.BotLoop._handle_requoting)
+    requote_source = inspect.getsource(bot_loop.BotLoop._requote_sides)
     assert create_source.index("_route_bootstrap_creation_if_active") < (
         create_source.index("_enter_runtime_effect_phase")
     )

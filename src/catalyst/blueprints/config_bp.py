@@ -16,12 +16,12 @@ from __future__ import annotations
 import json as _json
 import sys
 from datetime import datetime, timezone, timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
 from flask import Blueprint, current_app, jsonify, request
 
 import api_server
-from config import cfg
+from config import cfg, normalize_reserve_pct, setting_value_problem
 from database import log_event
 from tx_fees import get_fee_settings_snapshot
 
@@ -189,6 +189,9 @@ _KEY_MAP = {
     "tibet_shock_cancel_outer_pct": "TIBET_SHOCK_CANCEL_OUTER_PCT",
     "xch_reserve": "XCH_RESERVE",
     "cat_reserve": "CAT_RESERVE",
+    "xch_reserve_pct": "XCH_RESERVE_PCT",
+    "cat_reserve_pct": "CAT_RESERVE_PCT",
+    "keep_in_reserve_pct": "KEEP_IN_RESERVE_PCT",
     "dry_run": "DRY_RUN",
     "enable_buy": "ENABLE_BUY",
     "enable_sell": "ENABLE_SELL",
@@ -222,6 +225,7 @@ _KEY_MAP = {
     "inventory_enabled": "INVENTORY_ENABLED",
     "skew_intensity": "SKEW_INTENSITY",
     "max_position_xch": "MAX_POSITION_XCH",
+    "max_position_auto_xch": "MAX_POSITION_AUTO_XCH",
     "liquidity_mode": "LIQUIDITY_MODE",
     "tier_enabled": "TIER_ENABLED",
     "buy_ladder_reversed": "BUY_LADDER_REVERSED",
@@ -265,6 +269,7 @@ _KEY_MAP = {
     "dbx_max_spread_bps": "DBX_MAX_SPREAD_BPS",
     "coin_prep_multiplier": "COIN_PREP_MULTIPLIER",
     "coin_prep_headroom_pct": "COIN_PREP_HEADROOM_PCT",
+    "coin_prep_buy_headroom_pct": "COIN_PREP_BUY_HEADROOM_PCT",
     "transaction_fee_mode": "TRANSACTION_FEE_MODE",
     "transaction_fee_xch": "TRANSACTION_FEE_XCH",
     "transaction_fee_target_secs": "TRANSACTION_FEE_TARGET_SECS",
@@ -280,6 +285,7 @@ _KEY_MAP = {
     "enable_coin_prep": "ENABLE_COIN_PREP",
     "enable_runtime_coin_health": "ENABLE_RUNTIME_COIN_HEALTH",
     "sage_set_change_address": "SAGE_SET_CHANGE_ADDRESS",
+    "sage_priced_single_cancels": "SAGE_PRICED_SINGLE_CANCELS",
 }
 
 
@@ -299,6 +305,29 @@ _TRADE_BOUND_SIZE_KEYS = (
     "sell_extreme_size_xch",
     "sniper_size_xch",
 )
+
+
+def _check_form_values(data: dict) -> tuple[list[str], list[str]]:
+    """Return (problems, blank keys) for a settings form keyed by GUI name.
+
+    The form sends null for a number box that was cleared.  Saving that wrote
+    the text "None", which loaded as the default instead of what was there.
+    """
+    problems = []
+    blanks = []
+    for gui_key, value in data.items():
+        env_key = _KEY_MAP.get(gui_key, str(gui_key).upper())
+        if value is None:
+            blanks.append(env_key)
+            continue
+        problem = setting_value_problem(env_key, value)
+        if problem:
+            problems.append(problem)
+    return problems, blanks
+
+
+def _blank_notice(env_key: str) -> str:
+    return f"{env_key} is blank, so its current value will be kept"
 
 
 def _positive_decimal_or_none(value) -> Decimal | None:
@@ -513,6 +542,10 @@ def api_config_update():
                     }
                 ), 400
 
+        problem = setting_value_problem(key_text, value)
+        if problem:
+            return jsonify({"success": False, "error": problem}), 400
+
         ok = _write_setting(key, value)
         if ok:
             extra = None
@@ -565,10 +598,21 @@ def api_config_update():
             env_key = _KEY_MAP.get(gui_key, gui_key.upper())
             if env_key in _DEXIE_ONLY_BETA_KEYS:
                 return _dexie_only_beta_response(env_key)
+    problems, blanks = _check_form_values(data)
+    if problems:
+        return jsonify(
+            {
+                "success": False,
+                "error": problems[0],
+                "updated": [],
+                "errors": problems,
+            }
+        ), 400
+    data = {gui_key: value for gui_key, value in data.items() if value is not None}
     data = _with_coherent_trade_bounds(data, cfg)
     updated = []
     errors = []
-    validation_warnings = []
+    validation_warnings = [_blank_notice(env_key) for env_key in blanks]
     for gui_key, value in data.items():
         env_key = _KEY_MAP.get(gui_key, gui_key.upper())
         if env_key in _BLOCKED_KEYS:
@@ -589,6 +633,22 @@ def api_config_update():
                 errors.append(
                     "LIQUIDITY_MODE cannot be changed while bot is running — stop the bot first"
                 )
+                continue
+
+        if env_key in ("XCH_RESERVE_PCT", "CAT_RESERVE_PCT"):
+            try:
+                value = normalize_reserve_pct(value)
+            except ValueError as exc:
+                errors.append(f"{env_key}: {exc}")
+                continue
+
+        if env_key == "KEEP_IN_RESERVE_PCT":
+            try:
+                _keep = Decimal(str(value).strip())
+            except (InvalidOperation, ValueError):
+                _keep = Decimal("NaN")
+            if not (_keep.is_finite() and 5 <= _keep <= 50):
+                errors.append("KEEP_IN_RESERVE_PCT must be between 5 and 50")
                 continue
 
         if env_key == "TOXICITY_PROTECTION_LEVEL":
@@ -783,6 +843,10 @@ def api_config_live():
                 }
             ), 409
 
+    problem = setting_value_problem(key, value)
+    if problem:
+        return jsonify({"success": False, "error": problem}), 400
+
     ok = cfg.update(key, value, source="gui_live_control")
     if not ok:
         return jsonify({"success": False, "error": f"Failed to update {key}"}), 500
@@ -854,8 +918,9 @@ def api_settings_validate():
 
     if not isinstance(data, dict):
         return jsonify({"success": False, "error": "Invalid request body"}), 400
+    problems, blanks = _check_form_values(data)
     errors = []
-    warnings = []
+    warnings = [_blank_notice(env_key) for env_key in blanks]
 
     def _get_first(*keys):
         for key in keys:
@@ -868,9 +933,10 @@ def api_settings_validate():
         if raw in (None, ""):
             return None
         try:
-            return Decimal(str(raw))
+            parsed = Decimal(str(raw))
         except Exception:
             return None
+        return parsed if parsed.is_finite() else None
 
     def _bool_value(*keys):
         raw = _get_first(*keys)
@@ -893,7 +959,7 @@ def api_settings_validate():
                 )
             if spread > 2000 and not thin_market:
                 warnings.append("Spread above 20% — offers unlikely to fill")
-        except ValueError:
+        except (TypeError, ValueError):
             errors.append("SPREAD_BPS must be a number")
 
     if "NUM_OFFERS" in data:
@@ -903,7 +969,7 @@ def api_settings_validate():
                 errors.append("NUM_OFFERS must be at least 1")
             if n > 50:
                 warnings.append("More than 50 offers per side requires many coins")
-        except ValueError:
+        except (TypeError, ValueError):
             errors.append("NUM_OFFERS must be an integer")
 
     fee_mode = str(data.get("transaction_fee_mode", "auto") or "auto").strip().lower()
@@ -1148,6 +1214,9 @@ def api_settings_validate():
             "stay enabled, and offer-book confidence safeguards remain active"
         )
 
+    # Last, so the plainer messages above are the ones shown first.
+    errors.extend(problems)
+
     return jsonify(
         {
             "valid": len(errors) == 0,
@@ -1155,6 +1224,29 @@ def api_settings_validate():
             "warnings": warnings,
         }
     )
+
+
+def _apply_pending_resume_settings(cfg, saved: dict) -> None:
+    """Show Setup saves that the next start will use, not the last run's values.
+
+    A value the bot could not read is left as it was.
+    """
+    pending_reader = getattr(cfg, "pending_restart_values", None)
+    pending = pending_reader() if callable(pending_reader) else {}
+    if not isinstance(pending, dict):
+        return
+    for env_key, field, convert in (
+        ("DEFAULT_TRADE_XCH", "trade_xch", lambda raw: str(Decimal(raw))),
+        ("MAX_ACTIVE_BUY", "max_buy", int),
+        ("MAX_ACTIVE_SELL", "max_sell", int),
+        ("SPREAD_BPS", "spread_bps", float),
+    ):
+        if env_key not in pending:
+            continue
+        try:
+            saved[field] = convert(str(pending[env_key]).strip().strip("'\""))
+        except (ValueError, ArithmeticError):
+            continue
 
 
 @bp.route("/api/check-resume")
@@ -1269,6 +1361,7 @@ def api_check_resume():
             saved["max_sell"] = int(max_sell)
         if hasattr(cfg, "SPREAD_BPS"):
             saved["spread_bps"] = float(cfg.SPREAD_BPS)
+        _apply_pending_resume_settings(cfg, saved)
         saved["cat_name"] = active_cat.get("name") or getattr(cfg, "CAT_NAME", "CAT")
         saved["cat_asset_id"] = active_cat.get("asset_id") or getattr(
             cfg, "CAT_ASSET_ID", ""

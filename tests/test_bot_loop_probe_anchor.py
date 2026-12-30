@@ -1,3 +1,4 @@
+import importlib
 import sys
 import types
 import unittest
@@ -8,7 +9,11 @@ import threading
 from datetime import datetime, timezone
 from decimal import Decimal
 from unittest.mock import patch
-from reaction_strategy import RequoteSeverity
+
+
+def _reaction():
+    """The copy the bot uses now: other test files reload the module."""
+    return importlib.import_module("reaction_strategy")
 
 
 class _FakeCfg:
@@ -124,7 +129,7 @@ class _DummyOfferManager:
         return True
 
     def should_requote_graduated(self, side, current_price, last_price):
-        return RequoteSeverity.FULL
+        return _reaction().RequoteSeverity.FULL
 
     def requote_side(self, side, current_price, **kwargs):
         self.requote_calls.append((side, current_price, kwargs))
@@ -412,8 +417,16 @@ class ProbeAnchorTests(unittest.TestCase):
             bot_loop.BotLoop, "_enter_runtime_effect_phase", return_value=True
         )
         self._effect_gate_patcher.start()
+        # The real check reads a process-wide safety gate other tests may close.
+        self._cancel_wait_patcher = patch.object(
+            bot_loop.BotLoop,
+            "_wallet_mutations_wait_on_unresolved_operation",
+            return_value=False,
+        )
+        self._cancel_wait_patcher.start()
 
     def tearDown(self):
+        self._cancel_wait_patcher.stop()
         self._effect_gate_patcher.stop()
         self._cfg_patcher.stop()
 
@@ -1441,6 +1454,83 @@ class ProbeAnchorTests(unittest.TestCase):
             sell_call[1],
             Decimal("1.18") / Decimal("1.03"),
         )
+
+    def test_no_free_ladder_slot_means_no_create_attempt(self):
+        # Live 2026-12-17: an empty plan fell back to slots 0..n, which were
+        # all taken, so 7,060 creates failed overnight and the bot reported a
+        # stalled wallet every few hours.
+        loop = bot_loop.BotLoop()
+        loop.offer_manager.get_replenishment_slots = lambda *_a, **_k: []
+
+        with patch.object(bot_loop, "log_event") as logged:
+            loop._create_offers_if_needed(Decimal("1.10"), 0, 0)
+            loop._create_offers_if_needed(Decimal("1.10"), 0, 0)
+
+        self.assertEqual(loop.offer_manager.create_calls, [])
+        self.assertFalse(loop._recovery_state.get("cycle_create_stalled"))
+        waits = [c for c in logged.call_args_list if c.args[1] == "create_no_free_slot"]
+        self.assertEqual(len(waits), 2)  # once per side, not once per cycle
+
+    def _sell_refill(self, taken_down, mid):
+        """Refill three free sell slots on a ladder priced at 1.00."""
+        loop = bot_loop.BotLoop()
+        om = loop.offer_manager
+        om.get_replenishment_slots = lambda *_a, **_k: [3, 7, 9]
+        om.reprice_slots = lambda side: set(taken_down) if side == "sell" else set()
+        for name in ("_ladder_grid_mid", "_ladder_anchor_plain_mid"):
+            setattr(loop, name, {"buy": Decimal("1"), "sell": Decimal("1")})
+        live = {"s1"}
+        loop._create_offers_if_needed(
+            Decimal(mid), 1, 1, current_buy_ids=live, current_sell_ids=live
+        )
+        return [c for c in om.create_calls if c[0] == "sell"]
+
+    def test_slots_taken_down_for_repricing_refill_at_the_current_price(self):
+        # Also when the price has moved so far that ordinary refills are held:
+        # waiting for a requote that itself waits for these slots would leave
+        # them empty for good.
+        calls = self._sell_refill({7, 9}, "1.50")
+
+        self.assertEqual(len(calls), 1)
+        _side, price, kwargs = calls[0]
+        self.assertEqual(price, Decimal("1.50"))
+        self.assertLessEqual(set(kwargs["slot_sequence"]), {7, 9})
+        self.assertTrue(kwargs["slot_sequence"])
+        self.assertFalse(kwargs["interpolate_refill_prices"])
+
+    def test_a_repricing_refill_leaves_the_drift_baseline_alone(self):
+        # Moving it to each refill's own price hid a slow drift: early batches
+        # stayed at the first price and later refills were held for good.
+        loop = bot_loop.BotLoop()
+        om = loop.offer_manager
+        om.get_replenishment_slots = lambda *_a, **_k: [3]
+        om.reprice_slots = lambda side: {3} if side == "sell" else set()
+        om.create_ladder = lambda mid, side, **_k: [
+            {"offer_bech32": f"offer1{side}", "trade_id": f"new-{side}"}
+        ]
+        for name in (
+            "_ladder_grid_mid",
+            "_ladder_anchor_plain_mid",
+            "_last_quoted_price",
+            "_last_quoted_plain_mid",
+        ):
+            setattr(loop, name, {"buy": Decimal("1"), "sell": Decimal("1")})
+        live = {"s1"}
+        loop._create_offers_if_needed(
+            Decimal("1.004"), 1, 1, current_buy_ids=live, current_sell_ids=live
+        )
+
+        self.assertEqual(loop._last_quoted_price["sell"], Decimal("1"))
+        self.assertEqual(loop._last_quoted_plain_mid["sell"], Decimal("1"))
+
+    def test_an_ordinary_refill_is_still_held_after_a_big_move(self):
+        self.assertEqual(self._sell_refill(set(), "1.50"), [])
+
+    def test_an_ordinary_refill_keeps_its_grid_price(self):
+        ((_side, price, kwargs),) = self._sell_refill(set(), "1.001")
+
+        self.assertEqual(price, Decimal("1"))
+        self.assertTrue(kwargs["interpolate_refill_prices"])
 
     def test_create_offers_if_needed_passes_probe_boundaries(self):
         loop = bot_loop.BotLoop()

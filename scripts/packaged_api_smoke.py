@@ -94,7 +94,17 @@ def _mock_sage_payload(path: str) -> dict[str, Any]:
     if path == "/initialize":
         return {"success": True}
     if path == "/get_version":
-        return {"success": True, "version": "0.13.0"}
+        return {"success": True, "version": "0.14.0"}
+    if path in {"/get_wallet", "/get_wallets"}:
+        wallet = {
+            "fingerprint": 123456789,
+            "name": "Packaged Smoke Sage",
+            "kind": "bls",
+            "network_id": "mainnet",
+        }
+        if path == "/get_wallet":
+            return {"success": True, "wallet": wallet}
+        return {"success": True, "wallets": [wallet]}
     if path == "/get_key":
         return {
             "success": True,

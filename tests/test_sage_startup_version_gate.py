@@ -1,5 +1,6 @@
 import os
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 try:
@@ -27,20 +28,45 @@ class TestSageStartupVersionGate(unittest.TestCase):
             sage_node._start_triggered.clear()
 
     def test_minimum_supported_version_is_allowed(self):
-        with patch.object(
-            sage_node, "_load_current_sage_version", return_value="0.12.9"
-        ):
-            requirement = sage_node.get_sage_version_requirement()
-        self.assertTrue(requirement["supported"])
-        self.assertEqual(requirement["minimum_required_version"], "0.12.9")
+        for version in ("0.14.0", "0.14.1", "v0.15.0", "1.0.0"):
+            with (
+                self.subTest(version),
+                patch.object(
+                    sage_node, "_load_current_sage_version", return_value=version
+                ),
+            ):
+                requirement = sage_node.get_sage_version_requirement()
+                self.assertTrue(requirement["supported"])
+                self.assertEqual(requirement["minimum_required_version"], "0.14.0")
 
     def test_older_version_is_blocked(self):
         with patch.object(
-            sage_node, "_load_current_sage_version", return_value="0.12.8"
+            sage_node, "_load_current_sage_version", return_value="0.13.1"
         ):
             requirement = sage_node.get_sage_version_requirement()
         self.assertFalse(requirement["supported"])
-        self.assertIn("0.12.9", requirement["reason"])
+        self.assertIn("0.13.1 is too old", requirement["reason"])
+        self.assertIn("0.14.0", requirement["reason"])
+
+    def test_unreadable_version_is_not_treated_as_supported(self):
+        for version in ("unknown", "", "garbage"):
+            with (
+                self.subTest(version),
+                patch.object(
+                    sage_node, "_load_current_sage_version", return_value=version
+                ),
+            ):
+                requirement = sage_node.get_sage_version_requirement()
+                self.assertFalse(requirement["supported"])
+                self.assertEqual(requirement["installed_version"], "unknown")
+                self.assertIn("Could not verify", requirement["reason"])
+
+    def test_start_screen_uses_the_same_minimum(self):
+        gui = Path(__file__).resolve().parents[1] / "bot_gui.html"
+        self.assertIn(
+            f"const MIN_SUPPORTED_SAGE_VERSION = '{sage_node.MIN_SUPPORTED_SAGE_VERSION}';",
+            gui.read_text(encoding="utf-8"),
+        )
 
     def test_trigger_start_rejects_unsupported_sage_version(self):
         blocked_requirement = {

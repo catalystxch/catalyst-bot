@@ -589,6 +589,7 @@ def consume_fast_reconcile() -> bool:
 
 from tx_fees import (
     fee_pool_enabled,
+    fee_pool_urgent_floor,
     get_effective_transaction_fee_mojos,
     get_fee_coin_size_mojos,
     get_fee_coin_size_xch,
@@ -1447,6 +1448,7 @@ def _infer_designation_by_size(
 def _effective_tier_size_drift_bounds(
     low_ratio: Optional[float],
     high_ratio: Optional[float],
+    side: str = "sell",
 ) -> Tuple[float, float]:
     """Return usable bounds for already-prepared tier coins.
 
@@ -1462,11 +1464,9 @@ def _effective_tier_size_drift_bounds(
         default_low = float(DEFAULT_FLOOR_TOLERANCE)
     except Exception:
         default_low = 0.98
-    try:
-        headroom_pct = Decimal(str(getattr(cfg, "COIN_PREP_HEADROOM_PCT", "0") or "0"))
-    except Exception:
-        headroom_pct = Decimal("0")
-    headroom_pct = max(Decimal("0"), headroom_pct)
+    from coin_sizing import prep_headroom_pct
+
+    headroom_pct = prep_headroom_pct(side)
     if headroom_pct > 0:
         funded_floor = Decimal("1") / (Decimal("1") + (headroom_pct / Decimal("100")))
         default_low = min(default_low, float(funded_floor))
@@ -1509,11 +1509,13 @@ def check_tier_size_drift_standalone(
     """
     from database import get_coins_by_designation
 
-    low_ratio, high_ratio = _effective_tier_size_drift_bounds(low_ratio, high_ratio)
     findings: List[Dict] = []
     if not cfg.TIER_ENABLED:
         return findings
     for wallet_type, is_cat in (("xch", False), ("cat", True)):
+        low, high = _effective_tier_size_drift_bounds(
+            low_ratio, high_ratio, "sell" if is_cat else "buy"
+        )
         try:
             if allow_fresh_price:
                 live_sizes = get_tier_sizes_mojos_from_cfg(is_cat=is_cat)
@@ -1554,7 +1556,7 @@ def check_tier_size_drift_standalone(
                 else (amounts[n // 2 - 1] + amounts[n // 2]) / 2.0
             )
             ratio = float(median) / float(live_size)
-            if ratio < low_ratio or ratio > high_ratio:
+            if ratio < low or ratio > high:
                 findings.append(
                     {
                         "side": wallet_type,
@@ -1631,7 +1633,7 @@ def reclassify_tier_spare_coins(*, promote_reserve: bool = True) -> Dict[str, in
             current_target = int(live_sizes.get(current_tier, 0) or 0)
             if current_target > 0:
                 retention_low, retention_high = _effective_tier_size_drift_bounds(
-                    None, None
+                    None, None, "sell" if wallet_type == "cat" else "buy"
                 )
                 current_ratio = Decimal(amount) / Decimal(current_target)
                 if (
@@ -1759,17 +1761,9 @@ def get_tier_sizes_mojos_from_cfg(
     # so inner-sized coins classify as inner instead of drifting to mid.
     # Reading the non-existent `COIN_PREP_HEADROOM_MULT` key used to leave
     # prep_mult=1.0 and cause ~40 relabels per cycle.
-    try:
-        _raw = getattr(cfg, "COIN_PREP_HEADROOM_PCT", None)
-        # Explicit None / missing → default 10%. A legitimate PCT=0 (zero
-        # headroom) must pass through; the `or` short-circuit would treat
-        # it as missing and substitute the default — wrong.
-        headroom_pct = Decimal("10") if _raw is None else Decimal(str(_raw))
-        if headroom_pct < 0:
-            headroom_pct = Decimal("0")
-        prep_mult = Decimal("1") + (headroom_pct / Decimal("100"))
-    except Exception:
-        prep_mult = Decimal("1.10")
+    from coin_sizing import prep_headroom_pct
+
+    prep_mult = Decimal("1") + prep_headroom_pct(side) / Decimal("100")
 
     if is_cat:
         # Need a price to convert XCH-denominated tier sizes to CAT mojos.
@@ -1805,6 +1799,12 @@ def get_tier_sizes_mojos_from_cfg(
                     pass
         except Exception:
             pass
+        if price is None or price <= 0:
+            # The price this token's coins were prepared for. Following the
+            # live one instead would re-label good coins on every move.
+            from coin_sizing import recorded_sell_sizing_mid
+
+            price = recorded_sell_sizing_mid(getattr(cfg, "CAT_ASSET_ID", ""))
         if price is None or price <= 0:
             try:
                 p = Decimal(str(getattr(cfg, "LAST_QUOTED_MID", 0) or 0))
@@ -2620,7 +2620,10 @@ class CoinManager:
         return False
 
     def _optional_topup_source_available(
-        self, wallet_type: str, target_size_mojos: int = 0
+        self,
+        wallet_type: str,
+        target_size_mojos: int = 0,
+        include_excess_spares: bool = False,
     ) -> bool:
         """Return True when a drip-only optional pool has a cheap source to split.
 
@@ -2637,12 +2640,27 @@ class CoinManager:
             if any(_coin_amount(record) >= target_size_mojos for record in reserve):
                 return True
         small = inventory.get("small") or []
-        if len(small) < 2:
-            return False
-        if target_size_mojos <= 0:
-            return True
-        small_total = sum(_coin_amount(record) for record in small)
-        return small_total >= target_size_mojos * 2
+        if len(small) >= 2:
+            if target_size_mojos <= 0:
+                return True
+            small_total = sum(_coin_amount(record) for record in small)
+            if small_total >= target_size_mojos * 2:
+                return True
+        if include_excess_spares:
+            # Active offer tiers can also be refilled by a pool rebuild from
+            # stranded or surplus spares in other tiers (Strategy 3). Without
+            # this the inner tier sat empty while outer held ~450k MZ of
+            # spare coins (2026-12-04 live MZ run).
+            excess = sum(
+                int(_coin_amount(rec) or 0)
+                for rec in self._pool_rebuild_excess_records(
+                    inventory, wallet_type == "cat"
+                )
+            )
+            need = target_size_mojos * 2 if target_size_mojos > 0 else 1
+            if excess >= need:
+                return True
+        return False
 
     def _log_drip_source_unavailable(self, key: str, message: str) -> None:
         """Rate-limit calm no-source notices for optional drip pools."""
@@ -3369,6 +3387,10 @@ class CoinManager:
                 # Check DB designation first
                 db_info = db_desig_map.get(cid)
                 rec["_catalyst_policy_purpose"] = db_info[2] if db_info else None
+                # Lets the pool rebuild tell a stranded, already-recorded coin
+                # (no purpose, never offer-eligible) from a wallet coin that
+                # CATalyst has not registered yet.
+                rec["_catalyst_db_known"] = db_info is not None
                 if db_info and db_info[2] == "top_up":
                     # Purpose is the durable policy truth.  Repair rows written
                     # by older builds where a confirmed combined top-up output
@@ -5221,9 +5243,11 @@ class CoinManager:
         except Exception:
             return []
 
-        low_ratio, high_ratio = _effective_tier_size_drift_bounds(low_ratio, high_ratio)
         findings: List[Dict] = []
         for wallet_type, is_cat in (("xch", False), ("cat", True)):
+            low, high = _effective_tier_size_drift_bounds(
+                low_ratio, high_ratio, "sell" if is_cat else "buy"
+            )
             try:
                 live_sizes = get_tier_sizes_mojos_from_cfg(is_cat=is_cat)
             except Exception:
@@ -5254,7 +5278,7 @@ class CoinManager:
                 else:
                     median = (amounts[n // 2 - 1] + amounts[n // 2]) / 2.0
                 ratio = float(median) / float(live_size)
-                if ratio < low_ratio or ratio > high_ratio:
+                if ratio < low or ratio > high:
                     findings.append(
                         {
                             "side": wallet_type,
@@ -6179,6 +6203,8 @@ class CoinManager:
                     if self._optional_topup_source_available(
                         wallet_type,
                         target_size_mojos,
+                        include_excess_spares=tier_name
+                        in ("inner", "mid", "outer", "extreme"),
                     ):
                         source_ready_wallets.add(wallet_type)
                         continue
@@ -7417,7 +7443,33 @@ class CoinManager:
                         default_idx = 99
                     return (offer_deficit_rank, empty_rank, default_idx)
 
-                _tier_order = sorted(_default_tier_order, key=_empty_first_key)
+                # FEE POOL FIRST WHEN NEARLY EMPTY: every cancel spends one
+                # fee coin, so an empty pool stops requotes and Close the Gap
+                # outright (live 2026-12-10: 50 fee coins drained in ~4.5h
+                # while tier pool rebuilds kept winning the single action).
+                # Below its urgent floor the fee pool outranks the tiers.
+                _fee_refilled_first = False
+                if (
+                    not did_anything
+                    and self._fee_pool_enabled()
+                    and not xch_absorb_settling
+                ):
+                    fee_result = self._refill_fee_pool(
+                        xch_inv,
+                        absorb_deferral,
+                        threshold_pct=_topup_tier_pct("fees", "xch"),
+                        urgent_only=True,
+                    )
+                    if fee_result is not None:
+                        any_tier_needed = True
+                    if fee_result:
+                        did_anything = True
+                        _fee_refilled_first = True
+                _tier_order = (
+                    []
+                    if _fee_refilled_first
+                    else sorted(_default_tier_order, key=_empty_first_key)
+                )
                 _xch_split_done = False  # True only for real splits, not pool rebuilds
                 for tier_name in _tier_order:
                     if self._topup_should_stop():
@@ -7482,7 +7534,7 @@ class CoinManager:
                                         )
                                     )
                                 )
-                                * self._get_coin_prep_headroom_multiplier()
+                                * self._get_coin_prep_headroom_multiplier("buy")
                                 * xch_scale
                             )
                         # Buffer: 25% of spare allocation, min 1, max 2.
@@ -7676,7 +7728,7 @@ class CoinManager:
                     ):
                         sniper_xch_size = int(
                             sniper_xch_size_dec
-                            * self._get_coin_prep_headroom_multiplier()
+                            * self._get_coin_prep_headroom_multiplier("buy")
                             * xch_scale
                         )
                         if (
@@ -7764,6 +7816,7 @@ class CoinManager:
                 # SINGLE-ACTION: skip fee check if a split already ran.
                 if (
                     not did_anything
+                    and not _fee_refilled_first
                     and self._fee_pool_enabled()
                     and not xch_absorb_settling
                 ):
@@ -7774,59 +7827,15 @@ class CoinManager:
                             "Coin top-up stopped during fee replenishment",
                         )
                         return
-                    fee_target = get_fee_pool_count()
-                    fee_threshold = max(
-                        1, int(round(fee_target * _topup_tier_pct("fees", "xch")))
+                    fee_result = self._refill_fee_pool(
+                        xch_inv,
+                        absorb_deferral,
+                        threshold_pct=_topup_tier_pct("fees", "xch"),
+                        urgent_only=False,
                     )
-                    fee_xch_mojos = get_fee_coin_size_mojos()
-                    # Use the purpose-separated DB count that fired
-                    # ``needs_topup``.  The size-classified wallet bucket can
-                    # also contain legacy/unpurposed coins with the same amount
-                    # as fee coins (the live Sage 0.13 reproduction showed 98
-                    # size matches but only 47 authoritative ``fee_reserve``
-                    # coins).  Counting that mixed bucket here makes the worker
-                    # disagree with its trigger and falsely log
-                    # ``drip_adequate``.
-                    fee_xch_have = int(
-                        self._tier_spares.get("xch", {}).get("fees", 0) or 0
-                    )
-                    # While Close the Gap is running or a requote is retiring
-                    # offers, a fee refill would hold the single wallet-effect
-                    # gate for a block and stall live requotes (live
-                    # 2026-11-26: a 41/50 refill blocked a requote).  Refill
-                    # only when the pool is genuinely short.
-                    fee_urgent_floor = max(5, fee_target // 4)
-                    if (
-                        fee_xch_have < fee_threshold
-                        and fee_xch_mojos > 0
-                        and absorb_deferral is not None
-                        and fee_xch_have >= fee_urgent_floor
-                    ):
-                        log_event(
-                            "info",
-                            "topup_fees_deferred_for_requote",
-                            f"XCH fee pool {fee_xch_have}/{fee_target} is above its "
-                            f"urgent floor ({fee_urgent_floor}); refill waits while "
-                            f"{absorb_deferral}.",
-                        )
-                    elif fee_xch_have < fee_threshold and fee_xch_mojos > 0:
+                    if fee_result is not None:
                         any_tier_needed = True
-                        deficit = (fee_target - fee_xch_have) + 2
-                        log_event(
-                            "info",
-                            "topup_xch_fees",
-                            f"XCH fee pool low: {fee_xch_have}/{fee_threshold} threshold "
-                            f"(target {fee_target}) — need {deficit} at {_format_amount_xch(fee_xch_mojos)} each",
-                        )
-                        result = self._smart_topup_wallet(
-                            "XCH-fees",
-                            cfg.WALLET_ID_XCH,
-                            xch_inv,
-                            fee_xch_mojos,
-                            deficit,
-                            is_cat=False,
-                        )
-                        if result:
+                        if fee_result:
                             did_anything = True
 
             else:
@@ -8098,6 +8107,86 @@ class CoinManager:
                     "topup_post_inv_failed",
                     f"log_inventory after topup failed: {_inv_err}",
                 )
+
+    def fee_pool_urgent(self) -> Optional[dict]:
+        """Return the fee pool's counts when it is below its urgent floor.
+
+        Uses the same purpose-separated count and floor as
+        ``_refill_fee_pool`` so the cycle and the worker agree on "urgent".
+        Returns None when the pool is disabled or at/above the floor.
+        """
+
+        if not self._fee_pool_enabled() or get_fee_coin_size_mojos() <= 0:
+            return None
+        fee_target = get_fee_pool_count()
+        if fee_target <= 0:
+            return None
+        floor = fee_pool_urgent_floor(fee_target)
+        have = int(self._tier_spares.get("xch", {}).get("fees", 0) or 0)
+        if have >= floor:
+            return None
+        return {"have": have, "floor": floor, "target": fee_target}
+
+    def _refill_fee_pool(
+        self, xch_inv, absorb_deferral, *, threshold_pct: float, urgent_only: bool
+    ):
+        """Top up the XCH fee pool. Returns None when no refill was needed or
+        attempted, else the ``_smart_topup_wallet`` result.
+
+        ``urgent_only`` refills only below the urgent floor; that call runs
+        before the trading tiers so cancels never run out of fee coins.
+        """
+
+        fee_target = get_fee_pool_count()
+        fee_threshold = max(1, int(round(fee_target * threshold_pct)))
+        fee_xch_mojos = get_fee_coin_size_mojos()
+        # Use the purpose-separated DB count that fired ``needs_topup``.  The
+        # size-classified wallet bucket can also contain legacy/unpurposed
+        # coins with the same amount as fee coins (the live Sage 0.13
+        # reproduction showed 98 size matches but only 47 authoritative
+        # ``fee_reserve`` coins).
+        fee_xch_have = int(self._tier_spares.get("xch", {}).get("fees", 0) or 0)
+        # While Close the Gap is running or a requote is retiring offers, a
+        # fee refill holds the single wallet-effect gate for a block and
+        # stalls live requotes (live 2026-11-26: a 41/50 refill blocked a
+        # requote).  Above the urgent floor the refill waits; below it the
+        # pool is refilled regardless, since cancels need it.
+        fee_urgent_floor = fee_pool_urgent_floor(fee_target)
+        if fee_xch_mojos <= 0 or fee_xch_have >= fee_threshold:
+            return None
+        urgent = fee_xch_have < fee_urgent_floor
+        if urgent_only and not urgent:
+            return None
+        if absorb_deferral is not None and not urgent:
+            log_event(
+                "info",
+                "topup_fees_deferred_for_requote",
+                f"XCH fee pool {fee_xch_have}/{fee_target} is above its "
+                f"urgent floor ({fee_urgent_floor}); refill waits while "
+                f"{absorb_deferral}.",
+            )
+            return None
+        deficit = (fee_target - fee_xch_have) + 2
+        log_event(
+            "warning" if urgent else "info",
+            "topup_xch_fees",
+            f"XCH fee pool low: {fee_xch_have}/{fee_threshold} threshold "
+            f"(target {fee_target}) — need {deficit} at "
+            f"{_format_amount_xch(fee_xch_mojos)} each"
+            + (" — refilling before trading tiers" if urgent else ""),
+        )
+        return self._smart_topup_wallet(
+            "XCH-fees",
+            cfg.WALLET_ID_XCH,
+            xch_inv,
+            fee_xch_mojos,
+            deficit,
+            is_cat=False,
+            tier_is_empty=fee_xch_have == 0,
+            soft_budget_bypass_reason=(
+                "fee pool below its urgent floor" if urgent else None
+            ),
+        )
 
     def _smart_topup_wallet(
         self,
@@ -8585,27 +8674,12 @@ class CoinManager:
             # original behaviour (treat >_POOL_REBUILD_KEEP as excess).
             _per_tier_targets = {}
 
-        _pool_candidates = []
-        # Deliberately exclude "sniper" and "fees" from rebuild candidates:
-        # those tiers use different coin sizes and won't be replenished by the
-        # trading-tier split that follows. Consuming them here destroys the
-        # sniper/fee pools with no recovery path.
-        for _tname in ["inner", "mid", "outer", "extreme"]:
-            _bucket = inventory.get(_tname, [])
-            if not _bucket:
-                continue
-            _have = len(_bucket)
-            _target = int(_per_tier_targets.get(_tname, 0) or 0)
-            if _target > 0 and _have < _target:
-                # Tier is below its own target — do NOT poach. Rebuilding
-                # another tier from this would create an infinite
-                # split-then-steal loop. Skip silently; _pool_rebuild_none
-                # below will log if no candidates remain.
-                continue
-            # Keep the safety buffer AND never go below target.
-            _floor = max(_POOL_REBUILD_KEEP, _target)
-            _take = max(0, _have - _floor)
-            _pool_candidates.extend(_bucket[:_take])
+        # Stranded coins plus usable coins above each tier's own target.
+        # Never poaches a tier that is below target (split-then-steal loop)
+        # and never touches sniper/fees. See _pool_rebuild_excess_records.
+        _pool_candidates = self._pool_rebuild_excess_records(
+            inventory, is_cat, per_tier_targets=_per_tier_targets
+        )
 
         if pool_rebuild_extra_records:
             _seen_candidate_ids = {
@@ -9122,24 +9196,81 @@ class CoinManager:
         except Exception:
             per_tier_targets = {}
 
+        return sum(
+            int(_coin_amount(rec) or 0)
+            for rec in self._pool_rebuild_excess_records(
+                inventory, is_cat, per_tier_targets=per_tier_targets
+            )
+        )
+
+    def _pool_rebuild_excess_records(
+        self,
+        inventory: Optional[Dict[str, list]],
+        is_cat: bool,
+        per_tier_targets: Optional[Dict[str, int]] = None,
+    ) -> list:
+        """Return the free tier coins a pool rebuild may recycle.
+
+        Two kinds of coin qualify:
+
+        * **Stranded** coins: recorded in CATalyst's DB but without an
+          offer-eligible purpose. The offer selector never spends them, so
+          they are dead weight in their tier and always safe to recycle.
+        * **Excess usable** coins: offer-eligible coins beyond the tier's
+          own target.
+
+        Only usable coins count toward a tier's target. Counting stranded
+        coins as healthy spares made the CAT-outer rebuild steal the fresh
+        extreme coins the previous top-up had just made, in a loop
+        (2026-12-03 live MZ run).
+
+        ``sniper`` and ``fees`` are never touched: the trading-tier split
+        that follows can't replenish them.
+        """
+        if not inventory:
+            return []
+        if per_tier_targets is None:
+            try:
+                max_offers = int(
+                    getattr(
+                        cfg,
+                        "MAX_ACTIVE_SELL_OFFERS" if is_cat else "MAX_ACTIVE_BUY_OFFERS",
+                        25,
+                    )
+                    or 25
+                )
+                per_tier_targets = get_weighted_tier_prep_counts(
+                    max_offers,
+                    getattr(cfg, "COIN_PREP_MULTIPLIER", Decimal("1.0")),
+                    tier_sizes_xch=self._configured_tier_sizes_xch(
+                        side="sell" if is_cat else "buy"
+                    ),
+                    side="cat" if is_cat else "xch",
+                )
+            except Exception:
+                per_tier_targets = {}
+
         KEEP = 1  # safety buffer (matches Strategy 3 _POOL_REBUILD_KEEP)
-        total = 0
+        out = []
         for tname in ("inner", "mid", "outer", "extreme"):
             bucket = inventory.get(tname, []) or []
             if not bucket:
                 continue
-            have = len(bucket)
+            usable = []
+            for rec in bucket:
+                if _offer_eligible_tier_coin_count([rec]):
+                    usable.append(rec)
+                elif rec.get("_catalyst_db_known") is True:
+                    out.append(rec)  # stranded
+                # else: not registered yet — leave it alone.
+            have = len(usable)
             target = int(per_tier_targets.get(tname, 0) or 0)
             if target > 0 and have < target:
-                # Below own target — don't poach.
+                # Below own target — don't poach usable coins.
                 continue
-            floor = max(KEEP, target)
-            take = max(0, have - floor)
-            if take <= 0:
-                continue
-            for rec in bucket[:take]:
-                total += int(_coin_amount(rec) or 0)
-        return total
+            take = max(0, have - max(KEEP, target))
+            out.extend(usable[:take])
+        return out
 
     def _max_coins_within_topup_budget(
         self, is_cat: bool, trading_size_mojos: int
@@ -12244,7 +12375,9 @@ class CoinManager:
             # would be incorrectly flagged as a misfit — absorbed back into
             # the reserve on the very next cycle, causing an infinite loop.
             # Dividing by prep_mult restores the true offer sizes.
-            prep_mult = self._get_coin_prep_headroom_multiplier()
+            prep_mult = self._get_coin_prep_headroom_multiplier(
+                "sell" if is_cat else "buy"
+            )
             pm = (
                 Decimal(str(prep_mult)) if prep_mult and prep_mult > 1 else Decimal("1")
             )
@@ -12864,6 +12997,9 @@ class CoinManager:
             # Coin prep multiplier: prep up to N× coins for spare capacity
             multiplier = getattr(cfg, "COIN_PREP_MULTIPLIER", Decimal("1.0"))
             prep_headroom_pct = getattr(cfg, "COIN_PREP_HEADROOM_PCT", Decimal("10"))
+            from coin_sizing import prep_headroom_pct as _side_headroom_pct
+
+            buy_headroom_pct = _side_headroom_pct("buy")
 
             if cfg.TIER_ENABLED:
                 # Tier-aware coin prep: pass PER-SIDE tier sizes and counts so the
@@ -12966,6 +13102,7 @@ class CoinManager:
                 cmd.extend(["--tier-counts-cat", cat_counts_str])
                 cmd.extend(["--cat-target", str(cat_total_coins)])
                 cmd.extend(["--prep-headroom-pct", str(prep_headroom_pct)])
+                cmd.extend(["--prep-buy-headroom-pct", str(buy_headroom_pct)])
 
                 tier_detail = " + ".join(
                     f"{c} {t} × {buy_tier_sizes_for_coins.get(t, Decimal('0'))}"
@@ -12988,6 +13125,7 @@ class CoinManager:
                 cmd.extend(["--xch-size", str(target_xch_size)])
                 cmd.extend(["--cat-target", str(total_coins)])
                 cmd.extend(["--prep-headroom-pct", str(prep_headroom_pct)])
+                cmd.extend(["--prep-buy-headroom-pct", str(buy_headroom_pct)])
                 log_event(
                     "info",
                     "coin_prep_config",
@@ -13021,8 +13159,13 @@ class CoinManager:
                         _live_mid = _get_live_mid_price_str()
                     except Exception:
                         _live_mid = None
-                if _live_mid is not None and str(_live_mid).strip():
-                    cmd.extend(["--live-price", str(_live_mid)])
+                from coin_sizing import starting_sell_sizing_mid
+
+                _sizing_mid = starting_sell_sizing_mid(
+                    cfg.CAT_ASSET_ID, _live_mid, approval_id=fee_approval_id
+                )
+                if _sizing_mid is not None:
+                    cmd.extend(["--live-price", format(_sizing_mid, "f")])
             except Exception:
                 pass
 
@@ -13278,7 +13421,9 @@ class CoinManager:
         the shared legacy MID_SIZE_XCH. Callers that need the sell-side
         equivalent (CAT coin prep) pass side="sell".
         """
-        prep_mult = self._get_coin_prep_headroom_multiplier()
+        prep_mult = self._get_coin_prep_headroom_multiplier(
+            (side or "buy").strip().lower()
+        )
         if cfg.TIER_ENABLED:
             from config import get_buy_tier_size_xch, get_sell_tier_size_xch
 
@@ -13308,8 +13453,12 @@ class CoinManager:
         try:
             # CAT coins fund SELL offers, so use the sell-side mid size.
             xch_trade_size = self.get_target_xch_coin_size(side="sell")
-            # Try to get price from the price engine (cached last price)
-            price = self._get_current_price()
+            from coin_sizing import recorded_sell_sizing_mid
+
+            # The price the coins were prepared for, else the live one.
+            price = (
+                recorded_sell_sizing_mid(cfg.CAT_ASSET_ID) or self._get_current_price()
+            )
             if price and price > 0:
                 cat_per_offer = xch_trade_size / price
                 return round_cat_display_amount_up_to_mojo(
@@ -13324,17 +13473,11 @@ class CoinManager:
         # Fallback to config value
         return cfg.CAT_COIN_SIZE
 
-    def _get_coin_prep_headroom_multiplier(self) -> Decimal:
-        """Return the multiplier applied to prepared coin sizes."""
-        try:
-            headroom_pct = Decimal(
-                str(getattr(cfg, "COIN_PREP_HEADROOM_PCT", Decimal("10")))
-            )
-        except Exception:
-            headroom_pct = Decimal("10")
-        if headroom_pct < 0:
-            headroom_pct = Decimal("0")
-        return Decimal("1") + (headroom_pct / Decimal("100"))
+    def _get_coin_prep_headroom_multiplier(self, side: str = "sell") -> Decimal:
+        """Return the multiplier applied to one side's prepared coin sizes."""
+        from coin_sizing import prep_headroom_pct
+
+        return Decimal("1") + prep_headroom_pct(side) / Decimal("100")
 
     def _get_current_price(self) -> Optional[Decimal]:
         """Get current mid price for CAT size derivation.

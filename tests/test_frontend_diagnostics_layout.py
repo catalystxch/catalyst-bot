@@ -257,7 +257,7 @@ def test_coin_prep_preflight_verifies_trade_headroom_but_exact_fee_size():
     check_end = html.index("function showCoinPrepConfirm(config", check_start)
     check_block = html[check_start:check_end]
 
-    assert "const preparedBuyXch = buyXch * prepFactor;" in check_block
+    assert "const preparedBuyXch = buyXch * buyPrepFactor;" in check_block
     assert "params.set(`${t}_xch`, String(preparedBuyXch));" in check_block
     assert "const preparedSniperXch = sniperSize * prepFactor;" in check_block
     assert "params.set('sniper_xch', String(preparedSniperXch));" in check_block
