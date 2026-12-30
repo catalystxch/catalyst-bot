@@ -576,6 +576,72 @@ class UnclaimedDepositsTests(unittest.TestCase):
         )
 
     # ------------------------------------------------------------------
+    # The bot's own merge, still waiting for a block
+    # ------------------------------------------------------------------
+
+    def _check_with_pending_merge(self, *, coin_id="0xmerged", amount=750_000_000):
+        """Live 2026-12-30: an 11.1 XCH merge showed as a new deposit."""
+        import json
+
+        row = _FakeRow(
+            {
+                "coin_id": coin_id,
+                "amount_mojos": amount,
+                "first_seen": "2026-12-30 13:39:37",
+                "wallet_type": "cat",
+            }
+        )
+        operation = {
+            "operation_kind": self.merge_kind,
+            "target_contract_json": json.dumps(
+                {
+                    "wallet_type": self.merge_wallet,
+                    "outputs": [{"amount_mojos": 750_000_000}],
+                }
+            ),
+            "prepared_evidence_json": json.dumps({"pre_view_coin_ids": ["heldbefore"]}),
+        }
+        bus, cleanup = self._install(rows=[row])
+        try:
+            with (
+                patch(
+                    "database.get_submitted_coin_prep_awaiting_confirmation",
+                    lambda: [{"operation_id": "coin-prep:1"}],
+                    create=True,
+                ),
+                patch(
+                    "database.get_coin_prep_operation_for_observation",
+                    lambda operation_id: operation,
+                    create=True,
+                ),
+            ):
+                check = bot_health.check_unclaimed_deposits(auto_repair=True)
+        finally:
+            cleanup()
+        return check, bus
+
+    merge_kind = "combine"
+    merge_wallet = "cat"
+
+    def test_output_of_an_unconfirmed_merge_is_not_a_deposit(self):
+        check, bus = self._check_with_pending_merge()
+        self.assertEqual(check.status, "pass")
+        self.assertEqual(bus.alerts, {})
+
+    def test_other_coins_still_alert_while_a_merge_is_unconfirmed(self):
+        for kwargs in ({"amount": 750_000_001}, {"coin_id": "0xheldbefore"}):
+            with self.subTest(**kwargs):
+                check, bus = self._check_with_pending_merge(**kwargs)
+                self.assertEqual(check.anomaly_count, 1)
+                self.assertEqual(len(bus.alerts), 1)
+
+    def test_only_a_merge_of_the_same_wallet_type_counts(self):
+        for name, value in (("merge_kind", "split"), ("merge_wallet", "xch")):
+            with self.subTest(**{name: value}), patch.object(self, name, value):
+                check, _bus = self._check_with_pending_merge()
+                self.assertEqual(check.anomaly_count, 1)
+
+    # ------------------------------------------------------------------
     # Read-only mode: detects but doesn't emit
     # ------------------------------------------------------------------
 

@@ -5839,10 +5839,13 @@ class OfferManager:
             edge_slots = self._close_gap_edge_slot_set(side)
             if not getattr(self, "_close_gap_refill_at_edge", False):
                 use_cg_price = True
-            elif getattr(self, "_close_gap_requote_in_progress", False):
+            elif getattr(
+                self, "_close_gap_requote_in_progress", False
+            ) or self._taken_down_unfilled(side, slot):
                 # Paused: a requote keeps the unfilled inner offers at the
-                # Close the Gap price, but a slot refilled at the edge during
-                # this pause stays at the edge.
+                # Close the Gap price, whether it replaces them directly or
+                # cancels them first and posts them again. A slot refilled at
+                # the edge during this pause stays at the edge.
                 use_cg_price = slot not in edge_slots
             else:
                 # Paused refill of a filled slot: the normal edge price.
@@ -6297,6 +6300,30 @@ class OfferManager:
             for slot in [s for s in down if s >= ladder_size]:
                 del down[slot]
             return set(down)
+
+    def _taken_down_unfilled(self, side: str, slot: int) -> bool:
+        """Was this empty slot's offer cancelled for a new price, not filled?
+
+        False when that cannot be told: the caller then treats the slot as
+        filled, which is the price less likely to be taken again at once.
+        """
+        if not self.__dict__.get("_reprice_slots", {}).get(side):
+            return False
+        if slot not in self.reprice_slots(side):
+            return False
+        entry = (self._reprice_slots.get(side) or {}).get(slot)
+        if not entry:
+            return False
+        try:
+            offer = database.get_offer(entry[0])
+        except Exception as exc:
+            log_event(
+                "debug",
+                "reprice_slot_outcome_unavailable",
+                f"Could not read how {side} slot {slot} came down: {exc}",
+            )
+            return False
+        return bool(offer) and str(offer.get("status") or "").lower() != "filled"
 
     def _forget_reprice_slot(self, side: str, slot: int) -> None:
         with self._lock:
