@@ -34495,7 +34495,7 @@
                     throw new Error(stopResult.error || 'Could not request bot stop.');
                 }
                 setShutdownStep('Stop', 'active', 'Stop requested. Waiting for the bot to report completion.');
-                await waitForShutdownBotStop();
+                if (stopResult.bot_created !== false) await waitForShutdownBotStop();
                 setShutdownStep('Stop', 'done', 'Bot reports stop complete. Server shutdown will separately verify remaining cleanup.');
                 addLogEntry('success', '   Bot reports stop complete; server shutdown will verify remaining cleanup');
 
