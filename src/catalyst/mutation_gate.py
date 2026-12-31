@@ -11,6 +11,7 @@ from __future__ import annotations
 import atexit
 import hashlib
 import hmac
+import itertools
 import json
 import os
 import secrets
@@ -155,6 +156,13 @@ _TERMINAL_PROCESS_FENCES = frozenset(
 # within the 90-second process lease. The normal heartbeat cadence stays at
 # 10 seconds; worker authority retains a 30-second heartbeat-freshness limit.
 _HEARTBEAT_MAX_ATTEMPTS = 4
+# A backup snapshot can keep the database busy for longer than those attempts
+# (live 2026-12-31: over 20 seconds). Nobody else may take a lease that has not
+# expired, so a busy database is retried further, but never within this margin
+# of the expiry: the stop handler still has to finish while the lease is valid.
+_HEARTBEAT_BUSY_EXPIRY_MARGIN_SECONDS = 30
+_HEARTBEAT_BUSY_RETRY_PAUSE_SECONDS = 1.0
+_SQLITE_BUSY_CODES = frozenset({5, 6})  # SQLITE_BUSY, SQLITE_LOCKED
 _WORKER_PARENT_HEARTBEAT_MAX_AGE_SECONDS = 30
 
 
@@ -1366,6 +1374,7 @@ class MutationGate:
         self._wallet_lifecycle_transitioning = False
         self._quiescing = False
         self._lease_version: Optional[int] = None
+        self._lease_expires_at: Optional[datetime] = None
         self._lease_acquired_at: Optional[str] = None
         self._local_reason_code = ""
         self._local_latch_generation: Optional[int] = None
@@ -1603,6 +1612,7 @@ class MutationGate:
                 if result.get("acquired"):
                     lease = result["lease"]
                     self._lease_version = int(lease["lease_version"])
+                    self._lease_expires_at = _as_utc(lease["expires_at"])
                     self._lease_acquired_at = str(lease.get("acquired_at") or "")
                     if not _rotate_owner_identity_authority(self):
                         self._set_local_block("WALLET_IDENTITY_BINDING_INVALID")
@@ -1707,6 +1717,7 @@ class MutationGate:
                 if result["acquired"]:
                     lease = result["lease"]
                     self._lease_version = int(lease["lease_version"])
+                    self._lease_expires_at = _as_utc(lease["expires_at"])
                     self._lease_acquired_at = str(lease.get("acquired_at") or "")
                     self._read_only = False
                     if not _rotate_owner_identity_authority(self):
@@ -2313,6 +2324,28 @@ class MutationGate:
                 "status": self.status().to_dict(),
             }
 
+    def _may_keep_retrying_busy_heartbeat(
+        self, sqlite_errorcode: Any, retrying_since: float
+    ) -> bool:
+        """Wait out a busy database while the lease is safely unexpired.
+
+        The caller holds the gate lock, so no mutation can start meanwhile.
+        """
+        if (
+            type(sqlite_errorcode) is not int
+            or sqlite_errorcode & 0xFF not in _SQLITE_BUSY_CODES
+            or self._lease_expires_at is None
+            # Set when the app is closing; also ends the pause early.
+            or self._heartbeat_stop.wait(_HEARTBEAT_BUSY_RETRY_PAUSE_SECONDS)
+        ):
+            return False
+        margin = _HEARTBEAT_BUSY_EXPIRY_MARGIN_SECONDS
+        return (
+            self._now() + timedelta(seconds=margin) < self._lease_expires_at
+            # Keeps the wait bounded if the wall clock stops or goes back.
+            and time.monotonic() - retrying_since < self.lease_seconds - margin
+        )
+
     @_stop_callback_boundary
     def heartbeat(self) -> dict[str, Any]:
         started = time.monotonic()
@@ -2328,7 +2361,7 @@ class MutationGate:
                     outcome = "not_owned"
                     return {"heartbeat": False, "reason": outcome}
                 result = {"heartbeat": False, "reason": "durable_state_unavailable"}
-                for attempt in range(_HEARTBEAT_MAX_ATTEMPTS):
+                for attempt in itertools.count():
                     now = self._now()
                     attempt_started = time.monotonic()
                     try:
@@ -2399,12 +2432,17 @@ class MutationGate:
                         attempts.append(failure)
                         if attempt + 1 < _HEARTBEAT_MAX_ATTEMPTS:
                             continue
+                        if self._may_keep_retrying_busy_heartbeat(
+                            sqlite_errorcode, lock_acquired
+                        ):
+                            continue
                         result = {
                             "heartbeat": False,
                             "reason": "durable_state_unavailable",
                         }
                     if result.get("heartbeat"):
                         self._lease_version = int(result["lease"]["lease_version"])
+                        self._lease_expires_at = _as_utc(result["lease"]["expires_at"])
                         outcome = "heartbeat"
                         return result
                     break
