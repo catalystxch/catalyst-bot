@@ -242,12 +242,15 @@ def test_wallet_check_hides_previous_runs_expired_fee_approval(page):
     assert result["timerCleared"] is True
 
 
-@pytest.mark.parametrize("viewport", [{"width": 1280, "height": 720}, {"width": 800, "height": 600}])
+@pytest.mark.parametrize(
+    "viewport", [{"width": 1280, "height": 720}, {"width": 800, "height": 600}]
+)
 def test_fee_review_keeps_approval_visible_and_details_collapsed(page, viewport):
     _open_gui(page)
     page.add_style_tag(content="#startupOverlay { display: none !important; }")
     page.set_viewport_size(viewport)
-    page.evaluate("""preview => {
+    page.evaluate(
+        """preview => {
         document.getElementById('startupOverlay').style.display = 'none';
         const now = Math.floor(Date.now() / 1000);
         preview.observed_at = now;
@@ -255,7 +258,9 @@ def test_fee_review_keeps_approval_visible_and_details_collapsed(page, viewport)
         document.getElementById('coinPrepConfirmOverlay').classList.add('active');
         showCoinPrepView('confirm');
         renderCoinPrepFeePreview(preview);
-    }""", _preview())
+    }""",
+        _preview(),
+    )
     expect(page.locator("#cpFeeMaximumSummary")).to_have_text("0.000016 XCH")
     expect(page.locator("#cpFeeNetwork")).not_to_be_visible()
     expect(page.locator("#cpConfirmXchSize")).not_to_be_visible()
@@ -273,12 +278,15 @@ def test_fee_review_keeps_approval_visible_and_details_collapsed(page, viewport)
 
 def test_expired_review_names_refresh_instead_of_staying_estimating(page):
     _open_gui(page)
-    page.evaluate("""preview => {
+    page.evaluate(
+        """preview => {
         preview.observed_at = Date.now() / 1000 - 120;
         preview.expires_at = Date.now() / 1000 - 60;
         document.getElementById('cpConfirmBtn').textContent = 'Estimating network fees…';
         renderCoinPrepFeePreview(preview);
-    }""", _preview())
+    }""",
+        _preview(),
+    )
     expect(page.locator("#cpConfirmBtn")).to_be_disabled()
     expect(page.locator("#cpConfirmBtn")).to_have_text("Refresh fee estimate first")
 
@@ -291,7 +299,10 @@ def test_default_history_choice_keeps_everything_without_another_prompt(page):
         return {choice: await askPrepHistoryChoice(), calls};
     }""")
     assert result["calls"] == 0
-    assert result["choice"] == {"action": "proceed", "resets": {"pnl": False, "offers": False, "counters": False}}
+    assert result["choice"] == {
+        "action": "proceed",
+        "resets": {"pnl": False, "offers": False, "counters": False},
+    }
 
 
 def test_advanced_history_option_still_opens_existing_choice(page):
@@ -307,7 +318,8 @@ def test_advanced_history_option_still_opens_existing_choice(page):
     expect(page.locator("#prepHistoryChoiceModal")).to_be_visible()
     page.locator("#prepHistoryContinueBtn").click()
     assert page.evaluate("window.__choice") == {
-        "action": "proceed", "resets": {"pnl": False, "offers": False, "counters": False},
+        "action": "proceed",
+        "resets": {"pnl": False, "offers": False, "counters": False},
     }
 
 
