@@ -74,6 +74,8 @@ jobs:
           SOURCE_COMMIT: ${{ steps.release.outputs.source_commit }}
         run: |
           $tagCommit = $env:SOURCE_COMMIT
+          # Older tags do not contain the scan script, so keep main's copy.
+          Copy-Item scripts/defender_scan.ps1 $env:RUNNER_TEMP
           git checkout --detach $tagCommit
           if ($LASTEXITCODE -ne 0 -or (git rev-parse HEAD).Trim() -cne $tagCommit) {
             throw "Unable to check out the exact release tag commit"
@@ -123,19 +125,7 @@ jobs:
           if ($version -ne $env:RELEASE_VERSION) {
             throw "Installer product version $version does not match $($env:RELEASE_VERSION)"
           }
-          $defender = @(
-            (Join-Path $env:ProgramFiles "Windows Defender/MpCmdRun.exe")
-            Get-ChildItem "$env:ProgramData/Microsoft/Windows Defender/Platform" -Directory -ErrorAction SilentlyContinue |
-              Sort-Object Name -Descending |
-              ForEach-Object { Join-Path $_.FullName "MpCmdRun.exe" }
-          ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-          if (-not $defender) {
-            throw "Microsoft Defender command-line scanner is unavailable"
-          }
-          & $defender -Scan -ScanType 3 -File $installer
-          if ($LASTEXITCODE -ne 0) {
-            throw "Microsoft Defender rejected the installer with exit code $LASTEXITCODE"
-          }
+          & $env:RUNNER_TEMP/defender_scan.ps1 -Path $installer
 
       - name: Install and smoke test the downloaded release
         shell: pwsh
@@ -165,19 +155,7 @@ jobs:
           if ($signature.Status -ne "NotSigned") {
             throw "Unsigned beta payload requires NotSigned status; found $($signature.Status)"
           }
-          $defender = @(
-            (Join-Path $env:ProgramFiles "Windows Defender/MpCmdRun.exe")
-            Get-ChildItem "$env:ProgramData/Microsoft/Windows Defender/Platform" -Directory -ErrorAction SilentlyContinue |
-              Sort-Object Name -Descending |
-              ForEach-Object { Join-Path $_.FullName "MpCmdRun.exe" }
-          ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-          if (-not $defender) {
-            throw "Microsoft Defender command-line scanner is unavailable"
-          }
-          & $defender -Scan -ScanType 3 -File $installedExe
-          if ($LASTEXITCODE -ne 0) {
-            throw "Microsoft Defender rejected the installed app with exit code $LASTEXITCODE"
-          }
+          & $env:RUNNER_TEMP/defender_scan.ps1 -Path $installedExe
           python scripts/packaged_sage_rpc_smoke.py --exe $installedExe
           if ($LASTEXITCODE -ne 0) { throw "Packaged Sage RPC smoke failed" }
           python scripts/packaged_api_smoke.py --exe $installedExe

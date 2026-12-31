@@ -198,9 +198,9 @@ def test_installer_smoke_proves_installed_signature_hash_and_defender_result():
     assert smoke.count("verify_windows_authenticode.py") == 2
     assert smoke.count("installed Catalyst.exe hash does not match signed bundle") == 2
     assert "Get-FileHash" in smoke
-    assert "MpCmdRun.exe" in smoke
-    assert "Defender scan failed for installer" in smoke
-    assert "Defender scan failed for installed application" in smoke
+    assert "defender_scan.ps1 -Path $installer" in smoke
+    assert "defender_scan.ps1 -Path $cleanInstalledExe" in smoke
+    assert "defender_scan.ps1 -Path $installedExe" in smoke
 
     clean_verify = smoke.index("Verify clean installed CATalyst signature and hash")
     clean_launch = smoke.index("Smoke test Windows clean desktop first launch")

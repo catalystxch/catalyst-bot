@@ -76,7 +76,7 @@ def test_unsigned_bytes_are_proven_and_smoked_before_manifest_signing():
     assert "Get-AuthenticodeSignature" in proof
     assert 'Status -ne "NotSigned"' in proof
     assert "ProductVersion" in proof
-    assert "MpCmdRun.exe" in proof
+    assert "defender_scan.ps1 -Path $installer" in proof
 
     smoke = named_step("Install and smoke test the downloaded release")["run"]
     for script in (
@@ -87,7 +87,7 @@ def test_unsigned_bytes_are_proven_and_smoked_before_manifest_signing():
     ):
         assert script in smoke
     assert 'Status -ne "NotSigned"' in smoke
-    assert "MpCmdRun.exe" in smoke
+    assert "defender_scan.ps1 -Path $installedExe" in smoke
 
 
 def test_unsigned_beta_keeps_signed_updater_metadata_without_fake_signature_evidence():
