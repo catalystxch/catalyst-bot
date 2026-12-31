@@ -1832,6 +1832,144 @@ def test_heartbeat_survives_two_transient_database_lock_failures(
     assert gate.status().allowed is True
 
 
+def _ninety_second_gate(clock: Clock) -> mutation_gate.MutationGate:
+    return mutation_gate.MutationGate(
+        run_id="run-a",
+        owner_pid=111,
+        owner_host="test-host",
+        wallet_fingerprint_hash=WALLET_HASH,
+        network="mainnet",
+        lease_seconds=90,
+        clock=clock,
+        pid_liveness=lambda _pid, _host: False,
+    )
+
+
+def _busy_heartbeat(clock: Clock, monkeypatch, *, busy_until, errorcode):
+    """Fail like a locked database (5 s per try) until the clock passes a time."""
+    real_heartbeat = database.heartbeat_runtime_mutation_lease
+    started = []
+
+    def heartbeat(**kwargs):
+        started.append(clock())
+        if busy_until is None or clock() < busy_until:
+            clock.advance(5)
+            failure = sqlite3.OperationalError("database is locked")
+            failure.sqlite_errorcode = errorcode
+            raise failure
+        return real_heartbeat(**kwargs)
+
+    monkeypatch.setattr(database, "heartbeat_runtime_mutation_lease", heartbeat)
+    monkeypatch.setattr(mutation_gate, "_HEARTBEAT_BUSY_RETRY_PAUSE_SECONDS", 0.0)
+    return started
+
+
+def test_heartbeat_outlasts_a_backup_snapshot_disk_stall(
+    isolated_gate_database, monkeypatch
+):
+    # Live 2026-12-31 00:36: a backup snapshot kept the database busy for over
+    # 20 s, so the bot stopped with about a minute of its lease still to run.
+    _path, clock = isolated_gate_database
+    gate = _ninety_second_gate(clock)
+    assert gate.acquire()["acquired"] is True
+    clock.advance(10)
+    started = _busy_heartbeat(
+        clock,
+        monkeypatch,
+        busy_until=clock() + timedelta(seconds=35),
+        errorcode=sqlite3.SQLITE_BUSY,
+    )
+    stops = []
+    gate.register_stop_handler(stops.append)
+
+    result = gate.heartbeat()
+
+    assert result["heartbeat"] is True
+    assert len(started) == 8
+    assert stops == []
+    assert gate.require_allowed("offer.create").allowed is True
+
+
+def test_heartbeat_stops_the_bot_well_before_a_stalled_lease_expires(
+    isolated_gate_database, monkeypatch
+):
+    _path, clock = isolated_gate_database
+    gate = _ninety_second_gate(clock)
+    assert gate.acquire()["acquired"] is True
+    expires_at = clock() + timedelta(seconds=90)
+    clock.advance(10)
+    started = _busy_heartbeat(
+        clock, monkeypatch, busy_until=None, errorcode=sqlite3.SQLITE_BUSY
+    )
+    stops = []
+    gate.register_stop_handler(stops.append)
+
+    result = gate.heartbeat()
+
+    assert result == {"heartbeat": False, "reason": "durable_state_unavailable"}
+    assert stops == ["HEARTBEAT_FAILED"]
+    assert max(started) < expires_at - timedelta(seconds=30)
+    assert clock() < expires_at - timedelta(seconds=20)
+    with pytest.raises(mutation_gate.MutationBlocked):
+        gate.require_allowed("offer.create")
+
+
+def test_heartbeat_does_not_wait_longer_for_a_damaged_database(
+    isolated_gate_database, monkeypatch
+):
+    _path, clock = isolated_gate_database
+    gate = _ninety_second_gate(clock)
+    assert gate.acquire()["acquired"] is True
+    clock.advance(10)
+    started = _busy_heartbeat(
+        clock, monkeypatch, busy_until=None, errorcode=sqlite3.SQLITE_CORRUPT
+    )
+
+    assert gate.heartbeat()["heartbeat"] is False
+    assert len(started) == 4
+
+
+def test_heartbeat_does_not_wait_longer_while_the_app_is_closing(
+    isolated_gate_database, monkeypatch
+):
+    _path, clock = isolated_gate_database
+    gate = _ninety_second_gate(clock)
+    assert gate.acquire()["acquired"] is True
+    clock.advance(10)
+    started = _busy_heartbeat(
+        clock, monkeypatch, busy_until=None, errorcode=sqlite3.SQLITE_BUSY
+    )
+    gate.stop_heartbeat()
+
+    assert gate.heartbeat()["heartbeat"] is False
+    assert len(started) == 4
+
+
+def test_heartbeat_wait_is_bounded_when_the_wall_clock_stands_still(
+    isolated_gate_database, monkeypatch
+):
+    _path, clock = isolated_gate_database
+    gate = _ninety_second_gate(clock)
+    assert gate.acquire()["acquired"] is True
+    monkeypatch.setattr(mutation_gate, "_HEARTBEAT_BUSY_RETRY_PAUSE_SECONDS", 0.0)
+    ticks = [0.0]
+    calls = []
+
+    def busy(**_kwargs):
+        calls.append(1)
+        assert len(calls) < 50
+        ticks[0] += 5.0
+        failure = sqlite3.OperationalError("database is locked")
+        failure.sqlite_errorcode = sqlite3.SQLITE_BUSY
+        raise failure
+
+    monkeypatch.setattr(database, "heartbeat_runtime_mutation_lease", busy)
+    monkeypatch.setattr(mutation_gate.time, "monotonic", lambda: ticks[0])
+
+    assert gate.heartbeat()["heartbeat"] is False
+    assert len(calls) == 12
+
+
 def test_release_uses_exact_owner_and_version_and_cannot_be_reused(
     isolated_gate_database,
 ):
