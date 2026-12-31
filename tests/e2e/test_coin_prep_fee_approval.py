@@ -242,6 +242,87 @@ def test_wallet_check_hides_previous_runs_expired_fee_approval(page):
     assert result["timerCleared"] is True
 
 
+@pytest.mark.parametrize(
+    "viewport", [{"width": 1280, "height": 720}, {"width": 800, "height": 600}]
+)
+def test_fee_review_keeps_approval_visible_and_details_collapsed(page, viewport):
+    _open_gui(page)
+    page.add_style_tag(content="#startupOverlay { display: none !important; }")
+    page.set_viewport_size(viewport)
+    page.evaluate(
+        """preview => {
+        document.getElementById('startupOverlay').style.display = 'none';
+        const now = Math.floor(Date.now() / 1000);
+        preview.observed_at = now;
+        preview.expires_at = now + 60;
+        document.getElementById('coinPrepConfirmOverlay').classList.add('active');
+        showCoinPrepView('confirm');
+        renderCoinPrepFeePreview(preview);
+    }""",
+        _preview(),
+    )
+    expect(page.locator("#cpFeeMaximumSummary")).to_have_text("0.000016 XCH")
+    expect(page.locator("#cpFeeNetwork")).not_to_be_visible()
+    expect(page.locator("#cpConfirmXchSize")).not_to_be_visible()
+    button = page.locator("#cpConfirmBtn")
+    expect(button).to_be_enabled()
+    expect(button).to_be_in_viewport(ratio=1)
+    page.locator("#cpFeeAdvanced > summary").click()
+    expect(page.locator("#cpFeeMaximumInput")).to_be_visible()
+    page.locator("#cpFeeMaximumInput").fill("0.000020000001")
+    expect(page.locator("#cpFeeMaximumSummary")).to_have_text("0.000020000001 XCH")
+    page.locator("#cpFeeMaximumInput").fill("0.000001")
+    expect(button).to_be_disabled()
+    expect(page.locator("#cpFeeInputError")).to_contain_text("cap must retain")
+
+
+def test_expired_review_names_refresh_instead_of_staying_estimating(page):
+    _open_gui(page)
+    page.evaluate(
+        """preview => {
+        preview.observed_at = Date.now() / 1000 - 120;
+        preview.expires_at = Date.now() / 1000 - 60;
+        document.getElementById('cpConfirmBtn').textContent = 'Estimating network fees…';
+        renderCoinPrepFeePreview(preview);
+    }""",
+        _preview(),
+    )
+    expect(page.locator("#cpConfirmBtn")).to_be_disabled()
+    expect(page.locator("#cpConfirmBtn")).to_have_text("Refresh fee estimate first")
+
+
+def test_default_history_choice_keeps_everything_without_another_prompt(page):
+    _open_gui(page)
+    result = page.evaluate("""async () => {
+        let calls = 0;
+        window.apiFetch = async () => { calls += 1; throw new Error('History lookup should be opt-in'); };
+        return {choice: await askPrepHistoryChoice(), calls};
+    }""")
+    assert result["calls"] == 0
+    assert result["choice"] == {
+        "action": "proceed",
+        "resets": {"pnl": False, "offers": False, "counters": False},
+    }
+
+
+def test_advanced_history_option_still_opens_existing_choice(page):
+    _open_gui(page)
+    page.add_style_tag(content="#startupOverlay { display: none !important; }")
+    page.evaluate("""() => {
+        document.getElementById('cpReviewHistory').checked = true;
+        window.apiFetch = async () => new Response(JSON.stringify({
+            success: true, has_data: true, has_pnl_data: true, fills: 3,
+        }), {status: 200});
+        window.__choice = askPrepHistoryChoice();
+    }""")
+    expect(page.locator("#prepHistoryChoiceModal")).to_be_visible()
+    page.locator("#prepHistoryContinueBtn").click()
+    assert page.evaluate("window.__choice") == {
+        "action": "proceed",
+        "resets": {"pnl": False, "offers": False, "counters": False},
+    }
+
+
 def test_fee_preview_is_read_only_and_renders_lossless_operator_evidence(page):
     _open_gui(page)
     preview = _preview()
