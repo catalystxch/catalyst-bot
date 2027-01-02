@@ -36938,10 +36938,75 @@ def _market_evidence_timestamp(value: datetime, label: str) -> str:
     return value.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
+_REPEAT_OF_KEY = "repeat_of_observation_id"
+_MARKET_EVIDENCE_FULL_COPY_SECS = 86400
+
+
+def _repeated_market_observation_id(
+    conn: sqlite3.Connection, record: Dict[str, Any], identity_keys_json: str
+) -> Optional[str]:
+    """Id of the full copy that ``record`` repeats, or None to store it whole.
+
+    Live 2027-01-02: every check stored the whole order book again, 31 KB each
+    time, and 2001 stored books held only 45 different ones in a 4 GB database.
+    Looks only at the newest few readings, and wants a fresh full copy daily.
+    """
+    latest = conn.execute(
+        """
+        SELECT observation_id, payload_sha256, raw_evidence_json FROM (
+            SELECT * FROM market_provider_observations
+            WHERE asset_id=? ORDER BY observed_at DESC LIMIT 12
+        ) WHERE provider_id=? AND capability=? ORDER BY observed_at DESC LIMIT 1
+        """,
+        (record["asset_id"], record["provider_id"], record["capability"]),
+    ).fetchone()
+    if latest is None or latest["payload_sha256"] != record["payload_sha256"]:
+        return None
+    full_id = _market_repeat_target(latest["raw_evidence_json"])
+    full = conn.execute(
+        """
+        SELECT observation_id, observed_at, identity_keys_json
+        FROM market_provider_observations WHERE observation_id=?
+        """,
+        (full_id or latest["observation_id"],),
+    ).fetchone()
+    if full is None or full["identity_keys_json"] != identity_keys_json:
+        return None
+    age = (
+        _parse_iso_timestamp(
+            record["observed_at"], "observed_at", require_timezone=True
+        )
+        - _parse_iso_timestamp(
+            full["observed_at"], "observed_at", require_timezone=True
+        )
+    ).total_seconds()
+    if not 0 < age < _MARKET_EVIDENCE_FULL_COPY_SECS:
+        return None
+    return str(full["observation_id"])
+
+
+def _market_repeat_target(raw_evidence_json: str) -> Optional[str]:
+    if not raw_evidence_json.startswith('{"' + _REPEAT_OF_KEY + '"'):
+        return None
+    return str(json.loads(raw_evidence_json)[_REPEAT_OF_KEY])
+
+
 def record_market_provider_observation(record: Dict[str, Any]) -> str:
-    """Persist one immutable provider observation idempotently."""
+    """Persist one immutable provider observation idempotently.
+
+    A reading whose contents repeat the previous one is stored as a pointer to
+    the full copy; ``get_market_provider_observations`` fills it back in.
+    """
 
     conn = get_connection()
+    identity_keys_json = json.dumps(record["identity_keys"], separators=(",", ":"))
+    raw_evidence_json = record["raw_evidence_json"]
+    repeat_of = _repeated_market_observation_id(conn, record, identity_keys_json)
+    if repeat_of is not None:
+        identity_keys_json = "[]"
+        raw_evidence_json = json.dumps(
+            {_REPEAT_OF_KEY: repeat_of}, separators=(",", ":")
+        )
     conn.execute(
         """
         INSERT OR IGNORE INTO market_provider_observations (
@@ -36960,11 +37025,11 @@ def record_market_provider_observation(record: Dict[str, Any]) -> str:
             record.get("source_time"),
             record.get("source_height"),
             record["fresh_until"],
-            json.dumps(record["identity_keys"], separators=(",", ":")),
+            identity_keys_json,
             record["payload_sha256"],
             record["quality"],
             json.dumps(record["reason_codes"], separators=(",", ":")),
-            record["raw_evidence_json"],
+            raw_evidence_json,
             record["created_at"],
         ),
     )
@@ -36977,20 +37042,28 @@ def get_market_provider_observations(
 ) -> List[Dict[str, Any]]:
     if type(limit) is not int or limit < 1:
         raise ValueError("limit must be a positive integer")
-    rows = (
-        get_connection()
-        .execute(
-            """
+    conn = get_connection()
+    rows = conn.execute(
+        """
         SELECT * FROM market_provider_observations
         WHERE asset_id=? ORDER BY observed_at DESC, observation_id DESC LIMIT ?
         """,
-            (asset_id, limit),
-        )
-        .fetchall()
-    )
+        (asset_id, limit),
+    ).fetchall()
+    full_copies: Dict[str, Any] = {}
     result = []
     for row in rows:
         item = dict(row)
+        full_id = _market_repeat_target(item["raw_evidence_json"])
+        if full_id is not None:
+            if full_id not in full_copies:
+                full_copies[full_id] = conn.execute(
+                    "SELECT identity_keys_json, raw_evidence_json "
+                    "FROM market_provider_observations WHERE observation_id=?",
+                    (full_id,),
+                ).fetchone()
+            if full_copies[full_id] is not None:
+                item.update(dict(full_copies[full_id]))
         item["identity_keys"] = json.loads(item.pop("identity_keys_json"))
         item["reason_codes"] = json.loads(item.pop("reason_codes_json"))
         item["raw_evidence"] = json.loads(item.pop("raw_evidence_json"))
