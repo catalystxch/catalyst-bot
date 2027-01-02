@@ -269,7 +269,7 @@ def tick(
     return new
 
 
-def _filled_at_epoch(value) -> Optional[float]:
+def filled_at_epoch(value) -> Optional[float]:
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
@@ -299,7 +299,7 @@ def fill_predates_campaign(state: CloseGapState, filled_at) -> bool:
     """
     if state.armed_at is None:
         return False
-    occurred = _filled_at_epoch(filled_at)
+    occurred = filled_at_epoch(filled_at)
     return occurred is not None and occurred < state.armed_at
 
 

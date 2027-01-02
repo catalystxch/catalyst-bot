@@ -7015,6 +7015,8 @@ def test_normal_bot_start_restores_sweep_safety_after_runtime_reset(
 
     clock = {"now": "2099-08-20T12:00:00.000000Z"}
     monkeypatch.setattr(database, "_stability_wall_clock", lambda: clock["now"])
+    # The fixture's trades carry a fixed past date; this test is about a live sweep.
+    monkeypatch.setattr(database, "get_trade_fill_times", lambda _ids: {})
     epoch = datetime.fromisoformat(clock["now"].replace("Z", "+00:00")).timestamp()
     monkeypatch.setattr(bot_loop.time, "time", lambda: epoch)
     monkeypatch.setattr(
@@ -7163,6 +7165,8 @@ def test_real_bot_loop_sweep_effect_is_durable_and_fresh_process_idempotent(
     import sweep_coordinator
     import wallet_sage
 
+    # The fixture's trades carry a fixed past date; this test is about a live sweep.
+    monkeypatch.setattr(database, "get_trade_fill_times", lambda _ids: {})
     stored = _finalize_test_authoritative_sweep(monkeypatch)
     monkeypatch.setattr(
         wallet_sage,

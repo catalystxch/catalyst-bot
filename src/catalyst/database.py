@@ -19859,6 +19859,21 @@ def get_fill_times(fill_ids) -> Dict[int, str]:
     return {int(row["fill_id"]): row["filled_at"] for row in rows}
 
 
+def get_trade_fill_times(trade_ids) -> Dict[str, str]:
+    """``filled_at`` (on-chain time) of the newest fill for each trade id given."""
+    ids = sorted({str(tid) for tid in (trade_ids or []) if tid})
+    if not ids:
+        return {}
+    conn = get_connection()
+    marks = ",".join("?" for _ in ids)
+    rows = conn.execute(
+        f"SELECT trade_id, filled_at FROM fills WHERE trade_id IN ({marks}) "
+        "ORDER BY fill_id",
+        ids,
+    ).fetchall()
+    return {str(row["trade_id"]): row["filled_at"] for row in rows}
+
+
 def get_inner_fills_after(
     cat_asset_id: str, after_fill_id: int, limit: int = 50
 ) -> List[Dict]:
