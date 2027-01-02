@@ -109,6 +109,7 @@ def _public_fee_reason(exc: ValueError, fallback: str) -> str:
 
 
 _coin_prep_trigger_lock = threading.Lock()
+_preview_settlement_lock = threading.Lock()
 
 
 def _fee_json_amounts(value):
@@ -123,6 +124,39 @@ def _fee_json_amounts(value):
     if type(value) is list:
         return [_fee_json_amounts(item) for item in value]
     return value
+
+
+def _settle_finished_offers_for_preview() -> bool:
+    """Settle offers that ended while the bot was stopped; True if any were.
+
+    Their rows stay ``open`` until proof is applied, so their coins count as
+    locked. The Coin Prep start settles them, but it needs an approved fee,
+    which this refusal prevents. A running bot settles its own offers. Only
+    exact wallet proof changes a row; live offers are not examined.
+    """
+    bot = api_server.bot
+    if bot and not bot.is_stopped():
+        return False
+    with _preview_settlement_lock:
+        if _coin_prep_is_active(bot):
+            return False
+        live = {
+            row["trade_id"]
+            for row in get_open_offers(
+                include_pending_cancel=False,
+                include_mempool_observed=False,
+                include_elapsed=False,
+            )
+        }
+        finished = [
+            row
+            for row in get_open_offers(include_elapsed=True)
+            if row["trade_id"] not in live
+        ]
+        if not finished:
+            return False
+        summary = _reconcile_authoritative_open_offers_before_prep(finished)
+        return summary["terminal_applied"] > 0
 
 
 @bp.route("/api/coin-prep/fee-preview", methods=["POST"])
@@ -142,6 +176,17 @@ def api_coin_prep_fee_preview():
         ), 400
     try:
         result = preview_coin_prep_fees(body)
+        if (
+            result.get("reason") == "FEE_PREP_PRINCIPAL_UNFUNDED"
+            and _settle_finished_offers_for_preview()
+        ):
+            result = preview_coin_prep_fees(body)
+        if result["available"] is not True:
+            log_event(
+                "warning",
+                "coin_prep_fee_preview_refused",
+                f"Coin prep fee estimate unavailable: {result.get('reason')}",
+            )
         return jsonify(
             _fee_json_amounts({**result, "success": result["available"] is True})
         )
@@ -608,7 +653,9 @@ def _recover_legacy_open_offers_before_prep() -> dict:
     return result
 
 
-def _reconcile_authoritative_open_offers_before_prep() -> dict:
+def _reconcile_authoritative_open_offers_before_prep(
+    rows: list[dict] | None = None,
+) -> dict:
     """Resolve proof-backed terminal offers before the re-prep safety guard.
 
     A stopped bot cannot run its normal fill/expiry reconciler.  Sage may
@@ -617,11 +664,13 @@ def _reconcile_authoritative_open_offers_before_prep() -> dict:
     infer those rows, but it can ask the existing proof-bound authority to
     settle any result that is already fully proven.  Unknown/active/conflicted
     rows remain untouched and the reset guard continues to fail closed.
+    ``rows`` limits the check to those offers; the default is every open one.
     """
 
     import offer_reconciliation
 
-    rows = get_open_offers(include_elapsed=True)
+    if rows is None:
+        rows = get_open_offers(include_elapsed=True)
     summary = {
         "examined": len(rows),
         "terminal_applied": 0,
