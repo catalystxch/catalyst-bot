@@ -20507,6 +20507,12 @@
                 const src = data._data_sources || {};
                 debugLog('[SmartDefaults] Backend returned:', data);
 
+                // Smart Settings has just saved fresh market evidence. The
+                // stopped dashboard can still hold the previous stale-price
+                // flag and sizing quote; refresh those before validating the
+                // new plan instead of asking the operator to run Smart again.
+                await refreshSmartSettingsPricing(selectedCAT.asset_id);
+
                 // Update bot_state pricing for other GUI components
                 if (src.mid_price > 0) {
                     if (!bot_state.pricing) bot_state.pricing = {};
@@ -21436,6 +21442,28 @@
             // Buys share the sells' padding until their own is set.
             const own = window._coinPrepBuyHeadroomPct;
             return getCoinPrepHeadroomPct(own ?? sellHeadroomPct);
+        }
+
+        async function refreshSmartSettingsPricing(assetId) {
+            try {
+                const response = await apiFetch(`${API_URL}/status`, {
+                    signal: AbortSignal.timeout(10000), cache: 'no-store',
+                });
+                if (!response.ok) return;
+                const status = await response.json();
+                if (!assetId || currentCAT?.asset_id !== assetId
+                    || status?.current_cat?.asset_id !== assetId) return;
+                const pricing = status.pricing;
+                if (typeof pricing?.sell_price_stale !== 'boolean') return;
+                const quote = pricing.sell_sizing_mid;
+                if (quote !== null && !(Number.isFinite(Number(quote)) && Number(quote) > 0)) return;
+                bot_state.pricing = {...bot_state.pricing,
+                    sell_sizing_mid: quote, sell_price_stale: pricing.sell_price_stale};
+                // Keep prepared_sell_sizing_mid: existing coins must still be
+                // checked at the price they were actually prepared for.
+            } catch (error) {
+                debugWarn('[SmartDefaults] Sell pricing refresh unavailable:', formatError(error));
+            }
         }
 
         function coinPrepSellSizingMid(midPrice) {

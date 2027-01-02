@@ -131,6 +131,45 @@ def test_the_plan_is_applied_and_ready_to_save(app):
     assert app.evaluate("window._autoPositionLimitXch") == 141.8
 
 
+@pytest.mark.parametrize("reply_asset", ["a", "b"])
+def test_smart_settings_refreshes_its_tokens_stale_sell_pricing(app, reply_asset):
+    result = app.evaluate(
+        """async replyAsset => {
+        currentCAT = {asset_id: 'a'.repeat(64), wallet_id: 2, decimals: 3, name: 'TestCAT'};
+        document.getElementById('configCatSelector').innerHTML = '<option value="1" selected>TestCAT</option>';
+        getSettingsSelectedCAT = () => ({...currentCAT});
+        refreshBalances = async () => {};
+        _fetchDbxIncentiveInfo = async () => null;
+        isPairDataReadyFor = () => true;
+        getWalletBalance = () => 100;
+        bot_state = {pricing: {mid: 0.0001, sell_sizing_mid: '0.00009',
+            sell_price_stale: true, prepared_sell_sizing_mid: '0.00008'}, balances: {}};
+        let refreshed = 0;
+        apiFetch = async (url, options = {}) => {
+            if (String(url).includes('smart-defaults?')) return new Response(JSON.stringify({
+                smart_mid_price: 0.0001, _data_sources: {mid_price: 0.0001},
+                max_active_buy: 50, max_active_sell: 50,
+            }), {status: 200});
+            if (String(url).endsWith('/status') && options.cache === 'no-store') {
+                refreshed += 1;
+                return new Response(JSON.stringify({current_cat: {asset_id: replyAsset.repeat(64)},
+                    pricing: {sell_sizing_mid: '0.00015', sell_price_stale: false,
+                        prepared_sell_sizing_mid: '0.00007'}}), {status: 200});
+            }
+            throw new Error('offline');
+        };
+        await getSmartDefaults();
+        return {refreshed, stale: sellPriceIsStale(), price: coinPrepSellSizingMid(0.0001),
+            prepared: coinPrepPreparedSellMid(0.0001)};
+    }""",
+        reply_asset,
+    )
+    assert result["refreshed"] == 1
+    assert result["stale"] is (reply_asset != "a")
+    assert result["price"] == ("0.00015" if reply_asset == "a" else "0.00009")
+    assert result["prepared"] == "0.00008"
+
+
 def test_save_sends_the_reserve_and_the_buy_padding(app):
     saved = app.evaluate(
         """async () => {
