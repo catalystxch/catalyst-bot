@@ -133,7 +133,8 @@ def test_the_plan_is_applied_and_ready_to_save(app):
 
 @pytest.mark.parametrize("reply_asset", ["a", "b"])
 def test_smart_settings_refreshes_its_tokens_stale_sell_pricing(app, reply_asset):
-    result = app.evaluate("""async replyAsset => {
+    result = app.evaluate(
+        """async replyAsset => {
         currentCAT = {asset_id: 'a'.repeat(64), wallet_id: 2, decimals: 3, name: 'TestCAT'};
         document.getElementById('configCatSelector').innerHTML = '<option value="1" selected>TestCAT</option>';
         getSettingsSelectedCAT = () => ({...currentCAT});
@@ -160,7 +161,9 @@ def test_smart_settings_refreshes_its_tokens_stale_sell_pricing(app, reply_asset
         await getSmartDefaults();
         return {refreshed, stale: sellPriceIsStale(), price: coinPrepSellSizingMid(0.0001),
             prepared: coinPrepPreparedSellMid(0.0001)};
-    }""", reply_asset)
+    }""",
+        reply_asset,
+    )
     assert result["refreshed"] == 1
     assert result["stale"] is (reply_asset != "a")
     assert result["price"] == ("0.00015" if reply_asset == "a" else "0.00009")
