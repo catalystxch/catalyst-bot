@@ -65,6 +65,94 @@ def test_provider_observation_round_trip_is_idempotent(isolated_db):
     assert rows[0]["reason_codes"] == ["empty_book"]
 
 
+def _book(observed_at, *, bids=(), asset_id=ASSET_ID):
+    raw = canonical_evidence_json(
+        {"asset_id": asset_id, "bids": list(bids), "asks": ["x" * 2000]}
+    )
+    return ProviderObservation(
+        provider_id="dexie",
+        capability=Capability.ORDER_BOOK,
+        observed_at=observed_at,
+        source_time=None,
+        source_height=None,
+        fresh_until=observed_at + timedelta(seconds=20),
+        identity_keys=(asset_id, "offer-1"),
+        payload_sha256=evidence_digest(raw),
+        quality=ObservationQuality.VALID,
+        reason_codes=(),
+        raw_evidence_json=raw,
+    )
+
+
+def _stored_sizes():
+    return [
+        row[0]
+        for row in database.get_connection().execute(
+            "SELECT length(raw_evidence_json) + length(identity_keys_json) "
+            "FROM market_provider_observations ORDER BY observed_at"
+        )
+    ]
+
+
+def test_an_unchanged_book_is_stored_once(isolated_db):
+    """Live 2027-01-02: 2001 saved books held 45 different ones, 31 KB each."""
+    for second in range(0, 90, 30):
+        persist_provider_observation(_book(NOW + timedelta(seconds=second)))
+
+    full, *repeats = _stored_sizes()
+    assert full > 2000
+    assert len(repeats) == 2 and max(repeats) < 200
+
+
+def test_readers_see_repeats_exactly_as_before(isolated_db):
+    books = [_book(NOW + timedelta(seconds=s)) for s in (0, 30, 60)]
+    for book in books:
+        persist_provider_observation(book)
+
+    rows = database.get_market_provider_observations(ASSET_ID, limit=10)
+
+    assert [row["observed_at"][17:19] for row in rows] == ["00", "30", "00"]
+    assert len({row["fresh_until"] for row in rows}) == 3
+    for row in rows:
+        assert row["identity_keys"] == [ASSET_ID, "offer-1"]
+        assert row["raw_evidence"]["asks"] == ["x" * 2000]
+        assert row["payload_sha256"] == books[0].payload_sha256
+
+
+def test_a_changed_book_is_stored_in_full(isolated_db):
+    persist_provider_observation(_book(NOW))
+    persist_provider_observation(_book(NOW + timedelta(seconds=30), bids=["b"]))
+    persist_provider_observation(_book(NOW + timedelta(seconds=60)))
+
+    assert min(_stored_sizes()) > 2000
+
+
+def test_an_unchanged_book_is_stored_in_full_again_after_a_day(isolated_db):
+    for hours in (0, 12, 25, 26):
+        persist_provider_observation(_book(NOW + timedelta(hours=hours)))
+
+    assert [size > 2000 for size in _stored_sizes()] == [True, False, True, False]
+
+
+def test_repeats_of_another_asset_are_not_shared(isolated_db):
+    persist_provider_observation(_book(NOW))
+    persist_provider_observation(_book(NOW + timedelta(seconds=30), asset_id="c9" * 32))
+
+    assert min(_stored_sizes()) > 2000
+
+
+def test_a_repeat_still_reads_after_its_full_copy_is_cleaned_up(isolated_db):
+    persist_provider_observation(_book(NOW))
+    persist_provider_observation(_book(NOW + timedelta(hours=1)))
+    database.compact_market_provider_evidence(
+        before=NOW + timedelta(minutes=30), summarized_at=NOW + timedelta(days=30)
+    )
+
+    (row,) = database.get_market_provider_observations(ASSET_ID, limit=10)
+    assert row["quality"] == "valid"
+    assert row["identity_keys"] == []
+
+
 def test_confidence_snapshot_survives_connection_restart(isolated_db):
     snapshot = MarketConfidenceSnapshot(
         asset_id=ASSET_ID,
