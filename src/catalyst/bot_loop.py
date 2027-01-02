@@ -509,6 +509,10 @@ def _cat_prep_tier_sizes_mojos() -> dict:
         return {}
 
 
+# A sweep scores as live market pressure for this long after it happened.
+SWEEP_LIVE_WINDOW_SECS = 600
+
+
 class BotLoop:
     """Main bot orchestrator — runs one trading cycle per LOOP_SECONDS.
 
@@ -5852,7 +5856,7 @@ class BotLoop:
                 orderbook_snapshot = {}
 
             recent_sweeps = []
-            cutoff = now_ts - 600
+            cutoff = now_ts - SWEEP_LIVE_WINDOW_SECS
             for event in list(getattr(self, "_recent_sweep_events", []) or []):
                 if float(event.get("timestamp", 0) or 0) >= cutoff:
                     recent_sweeps.append(event)
@@ -11285,13 +11289,36 @@ class BotLoop:
         text = value[:-1] + "+00:00" if value.endswith("Z") else value
         return datetime.fromisoformat(text).astimezone(timezone.utc).timestamp()
 
+    def _sweep_recording_lag_seconds(self, effect: dict) -> float:
+        """How long after its trades a sweep was processed, if not live.
+
+        A sweep is dated by its processing time. Live 2027-01-02: 10 buys
+        taken while CATalyst was stopped were recorded two days later and
+        paused and throttled new buys as if the sweep had just happened.
+        Returns 0 (treat as live) up to 10 minutes, and whenever any trade's
+        on-chain time is unknown.
+        """
+        try:
+            trade_ids = effect.get("trade_ids") or []
+            times = database.get_trade_fill_times(trade_ids) if trade_ids else {}
+            occurred = [
+                close_gap.filled_at_epoch(times.get(trade_id)) for trade_id in trade_ids
+            ]
+            if not occurred or any(at is None for at in occurred):
+                return 0.0
+            lag = self._sweep_timestamp_epoch(effect["effect_at"]) - max(occurred)
+        except Exception:
+            return 0.0
+        return lag if lag > SWEEP_LIVE_WINDOW_SECS else 0.0
+
     def _apply_authoritative_sweep_downstream_effect(self, effect: dict) -> None:
         """Idempotently materialize one already-durable effect in this process."""
 
         event_id = effect["event_id"]
+        lag = self._sweep_recording_lag_seconds(effect)
         for protected in effect["protected_sides"]:
             side = protected["side"]
-            expiry = self._sweep_timestamp_epoch(protected["expires_at"])
+            expiry = self._sweep_timestamp_epoch(protected["expires_at"]) - lag
             self._sweep_protection[side] = max(
                 float(self._sweep_protection.get(side, 0.0)), expiry
             )
@@ -11305,12 +11332,14 @@ class BotLoop:
             if identity in existing_identities:
                 continue
             materialized = dict(recent)
-            materialized["timestamp"] = self._sweep_timestamp_epoch(recent["timestamp"])
+            materialized["timestamp"] = (
+                self._sweep_timestamp_epoch(recent["timestamp"]) - lag
+            )
             self._recent_sweep_events.append(materialized)
             existing_identities.add(identity)
         self._recent_sweep_events = self._recent_sweep_events[-20:]
 
-        effect_epoch = self._sweep_timestamp_epoch(effect["effect_at"])
+        effect_epoch = self._sweep_timestamp_epoch(effect["effect_at"]) - lag
         dynamic_window_seconds = max(
             0.0, float(getattr(cfg, "DYNAMIC_BUFFER_WINDOW_MINS", 60)) * 60.0
         )
