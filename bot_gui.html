@@ -21412,6 +21412,16 @@
         // Track whether trading settings are impossible (blocks save)
         let tradingSettingsImpossible = false;
 
+        function getDbxMaxSpreadBpsForSave() {
+            const box = document.getElementById('configDbxMaxSpreadBps');
+            // Smart Settings hides and blanks this box when Dexie pays no
+            // rewards on the pair. undefined leaves it out of the save, so
+            // the user isn't warned about a blank box they can't see.
+            const hidden = box.closest('.form-group')?.style.display === 'none';
+            if (hidden && box.value.trim() === '') return undefined;
+            return Math.round(parseFloat(box.value) * 100);
+        }
+
         function getCoinPrepHeadroomPct(value, fallback = 10) {
             const parsed = parseFloat(value);
             if (!Number.isFinite(parsed)) return fallback;
@@ -35865,7 +35875,7 @@
 
                 // V2: Market Intelligence
                 competitor_aware_enabled: document.getElementById('configCompetitorEnabled').checked,
-                dbx_max_spread_bps: Math.round(parseFloat(document.getElementById('configDbxMaxSpreadBps').value) * 100),
+                dbx_max_spread_bps: getDbxMaxSpreadBpsForSave(),
 
                 // V2: Coin Prep
                 // coin_prep_multiplier is pinned to 1.0 (one full backup ladder).
